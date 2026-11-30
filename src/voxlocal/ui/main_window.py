@@ -1199,9 +1199,18 @@ class MainWindow(QMainWindow):
                         data["status"] = "verified_success"
                         data["verified_version"] = str(__version__)
                         status_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                        backup_dir = status_p.parent.parent.parent / ".update_backup"
-                        if backup_dir.exists():
-                            shutil.rmtree(backup_dir, ignore_errors=True)
+                        backup_dirs: List[Path] = []
+                        tgt_exe_str = str(data.get("target_exe") or "").strip()
+                        if tgt_exe_str:
+                            backup_dirs.append(Path(tgt_exe_str).resolve().parent / ".update_backup")
+                        backup_dirs.append(get_app_root() / ".update_backup")
+                        backup_dirs.append(status_p.parent.parent.parent / ".update_backup")
+                        for backup_dir in backup_dirs:
+                            try:
+                                if backup_dir.exists():
+                                    shutil.rmtree(backup_dir, ignore_errors=True)
+                            except Exception:
+                                pass
                         msg = (
                             f"Updated from v{from_ver} to v{__version__}."
                             if from_ver and from_ver != str(__version__)

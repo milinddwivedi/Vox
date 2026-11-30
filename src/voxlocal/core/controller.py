@@ -6083,6 +6083,9 @@ class AppController(QObject):
                 "suggestions": ["Sign in with Google" if gate_reason == "auth_required" else "Upgrade to VOX Pro (₹199/mo)"],
             }
 
+        if self.llm_engine is not None and hasattr(self.llm_engine, "set_preferred_device"):
+            self.llm_engine.set_preferred_device(getattr(self.config, "llm_device", "auto"))
+
         local_user_name = self._resolve_local_user_name()
         try:
             try:
@@ -6161,6 +6164,9 @@ class AppController(QObject):
                 self.ask_vox_status_changed.emit(current_qid, "failed")
             self.ask_vox_stream_finished.emit(current_qid, err_dict)
             return current_qid
+
+        if self.llm_engine is not None and hasattr(self.llm_engine, "set_preferred_device"):
+            self.llm_engine.set_preferred_device(getattr(self.config, "llm_device", "auto"))
 
         local_user_name = self._resolve_local_user_name()
         if hasattr(self, "ask_vox_status_changed"):

@@ -495,6 +495,7 @@ def test_reanalyze_meeting_intelligence_preserves_transcript():
         ctrl._safe_emit = lambda *a, **k: None
         ctrl._safe_emit_finalization_progress = lambda *a, **k: None
         ctrl._resolve_local_user_name = lambda: "Milind"
+        ctrl.can_use_ai_summary_feature = lambda: (True, "pro", "")
         ctrl.meeting_completed = SimpleNamespace()
         ctrl.notification_requested = SimpleNamespace()
         ctrl.meetings_changed = SimpleNamespace()

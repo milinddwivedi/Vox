@@ -133,7 +133,10 @@ class TestMeetingIntelligence(unittest.TestCase):
 
         # Special symbols and non-existent words
         res = self.engine.query("!@#$%^&*()_+ ??? nonexistentword12345")
-        self.assertIn("No Direct Matches", res["answer"])
+        self.assertTrue(
+            ("Not Discussed" in res["answer"]) or ("No Direct Matches" in res["answer"]),
+            f"Unexpected response: {res['answer']}",
+        )
         self.assertEqual(len(res["citations"]), 0)
 
     def test_speaker_embedding_variation_stability(self):

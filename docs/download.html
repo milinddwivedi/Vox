@@ -342,7 +342,7 @@
         <div>
           <div style="font-weight:700; font-size:20px; margin-bottom:4px; display:flex; align-items:center; gap:10px;">
             <span>VoxLocal-Setup.exe</span>
-            <span class="version-badge" id="relVersionBadge">Latest v2.4.1</span>
+            <span class="version-badge" id="relVersionBadge">Latest v2.4.2</span>
           </div>
           <div id="relMetaLine" style="font-size:13px; color:var(--text-muted);">
             Windows 10 / 11 (64-bit x64) · 217.0 MB · Released 2026-11-30
@@ -412,7 +412,7 @@
       </div>
 
       <div class="checksum-bar">
-        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">d8547366704238f5c2257366704238f5c2257366704238f5c2257366704238f5</span>
+        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">ea9094398f6b1d8d31e44a9be97728edf67c61cf6fd95e6d32288be1fd2abd83</span>
       </div>
 
       <div class="meta-grid">
@@ -431,11 +431,11 @@
       </div>
 
       <div class="notes-box">
-        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.4.1</span></b>
+        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.4.2</span></b>
         <ul id="relNotesList">
-          <li>Seamless v1.x -&gt; v2.4 Direct In-Place Upgrade: Fixed Setup bundling of data_migration.py and v1.x data migration, cleanly clears stale v1 _internal/ files and legacy Inno Setup entries, and updates Windows Installed apps to v2.4.1 without requiring manual uninstall.</li>
-          <li>Bulletproof Automatic Call Detection: Stopped false auto-starts on browser docs/developer portals, Google Meet/Teams landing &amp; pre-join tabs, and silent browser pages without active mic audio; consent prompt cards now wait for explicit user approval.</li>
-          <li>Redesigned Meetings Sidebar &amp; Full Folder Controls: Flat Material 3 dropdown controls without native bevels, Create / Rename / Delete folders (preserving all meetings), working Comfortable vs Compact density views, 10-day trial gating, In-App Dictation &amp; Dynamic Drawer.</li>
+          <li>Audit Reliability &amp; Polish Fixes (v2.4.2): Clean Brief Executive Summary in Follow-Up Emails &amp; Markdown/HTML/TXT exports without legacy MoM metadata leakage, immediate runtime CPU/Vulkan GPU switching for Qwen3.5-4B, honest Vulkan GPU health detection, friendly onboarding component labels, and automatic .update_backup cleanup.</li>
+          <li>Seamless v1.x -&gt; v2.4 Direct In-Place Upgrade: Fixed Setup bundling of data_migration.py and v1.x data migration, cleanly clears stale v1 _internal/ files and legacy Inno Setup entries, and updates Windows Installed apps without requiring manual uninstall.</li>
+          <li>Bulletproof Automatic Call Detection &amp; Redesigned Meetings Library: Stopped false auto-starts on browser docs portals, pre-join tabs, and silent pages; Material 3 flat controls, full folder management, Comfortable vs Compact density views, 10-day Google trial, In-App Dictation &amp; Dynamic Drawer.</li>
         </ul>
       </div>
     </div>
@@ -465,7 +465,7 @@
 
   <script>
     let _currentUserSession = null;
-    let _latestManifest = { version: '2.4.1', artifact: 'releases/2.4.1/VoxLocal-Setup.exe' };
+    let _latestManifest = { version: '2.4.2', artifact: 'releases/2.4.2/VoxLocal-Setup.exe' };
 
     function handleGoogleSignIn() {
       const btn = document.getElementById('btnGoogleAuth');
@@ -514,7 +514,7 @@
       _setDownloadStatus('ok', 'Verifying Google account authorization...');
 
       try {
-        const artifact = 'releases/' + (_latestManifest.version || '2.4.1') + '/VoxLocal-Setup.exe';
+        const artifact = 'releases/' + (_latestManifest.version || '2.4.2') + '/VoxLocal-Setup.exe';
         const res = await fetch('/api/download/authorize', {
           method: 'POST',
           headers: {
@@ -535,7 +535,7 @@
           return;
         }
         if (btnText) btnText.textContent = 'Downloading VoxLocal-Setup.exe...';
-        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.4.1') + '). Starting browser download...');
+        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.4.2') + '). Starting browser download...');
         window.location.href = data.download_url;
       } catch (err) {
         _setDownloadStatus('err', 'Network error authorizing download. Please check your connection and retry.');

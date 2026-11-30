@@ -184,6 +184,11 @@ def format_timestamp_vtt(seconds: float) -> str:
     return format_timestamp_srt(seconds).replace(",", ".")
 
 
+def _is_legacy_mom_dump(text: Any) -> bool:
+    s = str(text or "").lstrip()
+    return s.startswith("📋 MINUTES OF MEETING") or s.startswith("MINUTES OF MEETING (MoM)")
+
+
 class TranscriptExporter:
     """Exports meeting transcripts to TXT, Markdown, SRT, and VTT formats."""
 
@@ -432,10 +437,15 @@ class TranscriptExporter:
                         )
                 lines.extend([t_summary.strip(), ""])
         else:
+            has_structured_sum = bool(
+                str(meeting.get("brief_summary") or "").strip()
+                or str(meeting.get("detailed_summary") or "").strip()
+            )
             if meeting.get("brief_summary"):
                 lines.extend(["EXECUTIVE BRIEF:", str(meeting["brief_summary"]).strip(), ""])
-            if meeting.get("summary"):
-                lines.extend(["SUMMARY:", str(meeting["summary"]).strip(), ""])
+            raw_sum = str(meeting.get("summary") or "").strip()
+            if raw_sum and not (has_structured_sum and _is_legacy_mom_dump(raw_sum)):
+                lines.extend(["SUMMARY:", raw_sum, ""])
             if meeting.get("detailed_summary"):
                 lines.extend(["DETAILED SUMMARY:", str(meeting["detailed_summary"]).strip(), ""])
             if meeting.get("decisions"):
@@ -532,12 +542,15 @@ class TranscriptExporter:
                 lines.extend([t_summary.strip(), ""])
         else:
             brief_txt = str(meeting.get("brief_summary") or "").strip()
+            det_txt = str(meeting.get("detailed_summary") or "").strip()
+            has_structured_sum = bool(brief_txt or det_txt)
             if brief_txt:
                 lines.extend(["## Executive Brief", "", brief_txt, ""])
-            if meeting.get("summary"):
-                lines.extend(["## Executive Summary", "", str(meeting["summary"]).strip(), ""])
-            if meeting.get("detailed_summary"):
-                lines.extend(["## Detailed Summary", "", str(meeting["detailed_summary"]).strip(), ""])
+            raw_sum = str(meeting.get("summary") or "").strip()
+            if raw_sum and not (has_structured_sum and _is_legacy_mom_dump(raw_sum)):
+                lines.extend(["## Executive Summary", "", raw_sum, ""])
+            if det_txt:
+                lines.extend(["## Detailed Summary", "", det_txt, ""])
             if meeting.get("decisions"):
                 dec_val = meeting["decisions"]
                 if isinstance(dec_val, list):
@@ -737,7 +750,12 @@ class TranscriptExporter:
         if not summary_text and template_name:
             summary_text = cls.render_templated_summary(meeting, template_name)
         if not summary_text:
-            summary_text = str(meeting.get("summary") or "").strip()
+            raw_sum = str(meeting.get("summary") or "").strip()
+            brief_sum = str(meeting.get("brief_summary") or "").strip()
+            if brief_sum and (not raw_sum or _is_legacy_mom_dump(raw_sum)):
+                summary_text = brief_sum
+            else:
+                summary_text = raw_sum
 
         detailed_summary = str(meeting.get("detailed_summary") or "").strip()
 

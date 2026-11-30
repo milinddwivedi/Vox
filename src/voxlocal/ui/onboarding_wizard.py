@@ -332,7 +332,21 @@ class VoxOnboardingWizard(QDialog):
             if report.get("overall_ready"):
                 self.lbl_readiness_title.setText("System Check Complete — 100% Local AI Ready")
             else:
-                missing = ", ".join(report.get("missing_components") or [])
+                friendly_map = {
+                    "meeting_asr": "Meeting Transcription",
+                    "meeting_diarization": "Speaker Identification",
+                    "meeting_llm": "Meeting Intelligence",
+                    "meeting_embeddings": "Knowledge Search",
+                    "dictation_whisper_turbo": "Voice Dictation",
+                    "dictation_whisper_small": "Voice Dictation",
+                    "runtime/llama_cpp": "Local AI Runtime",
+                }
+                missing_labels: List[str] = []
+                for comp in (report.get("missing_components") or []):
+                    lbl = friendly_map.get(str(comp), str(comp).replace("_", " ").title())
+                    if lbl not in missing_labels:
+                        missing_labels.append(lbl)
+                missing = ", ".join(missing_labels)
                 self.lbl_readiness_title.setText(
                     f"System Check — Optional/Missing Components: {missing or 'Check Settings → Models'}"
                 )

@@ -366,13 +366,18 @@ class AppConfig:
                 cfg.notetaker_live_transcript = False
                 cfg.live_preview_enabled = False
                 cfg.progressive_transcription = False
+                cfg.enable_hf_asr_rc = False
                 cfg.enable_phase2_asr_pipeline = False
+                cfg.live_asr_backend = "auto"
+                cfg.offline_asr_backend = "auto"
                 cfg.asr_session_mode = "english"
                 cfg.live_english_backend = "disabled"
                 cfg.live_hinglish_backend = "disabled"
                 cfg.offline_english_backend = "cohere_transcribe"
                 cfg.offline_hinglish_backend = "disabled"
+                cfg.selective_second_pass_enabled = False
                 cfg.selective_enable_hinglish_cue_routing = False
+                cfg.post_call_adaptive_english_parakeet = False
                 if not cfg.timezone or str(cfg.timezone).strip().upper() == "UTC":
                     cfg.timezone = "local"
                 # Self-heal if primary data/config.json was previously polluted by a test_mtg_* storage_dir

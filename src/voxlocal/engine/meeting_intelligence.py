@@ -348,6 +348,47 @@ def resolve_relative_due_date(
     }
 
 
+def _extract_email_executive_summary(m_info: Dict[str, Any], title: str) -> str:
+    """Select clean user-perspective prose for follow-up emails without leaking MoM metadata."""
+    for field_name in ("brief_summary", "detailed_summary"):
+        cand = str(m_info.get(field_name) or "").strip()
+        if cand and not cand.startswith(("📋 MINUTES OF MEETING", "MINUTES OF MEETING (MoM)")):
+            return cand
+
+    summary_text = str(m_info.get("summary") or "").strip()
+    is_legacy_mom = summary_text.startswith(("📋 MINUTES OF MEETING", "MINUTES OF MEETING (MoM)"))
+    exec_paragraphs: List[str] = []
+    if summary_text:
+        in_exec_section = not is_legacy_mom
+        for raw_ln in summary_text.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if ln.startswith(("#", "=", "-", "*", "📋")):
+                continue
+            if re.match(r"^\d+\.\s+[A-Z0-9 &/_-]+$", ln):
+                in_exec_section = ln.upper().startswith("2. EXECUTIVE SUMMARY")
+                continue
+            if is_legacy_mom:
+                if not in_exec_section:
+                    continue
+                if re.match(r"^•\s*(?:Meeting Title|Platform\s*/\s*Surface|Session ID|Duration|Evidence Grounding)\s*:", ln, re.IGNORECASE):
+                    continue
+            ln_clean = ln.lstrip("•").strip()
+            if len(ln_clean) > 25:
+                exec_paragraphs.append(ln_clean)
+            if len(exec_paragraphs) >= 2:
+                break
+
+    if not exec_paragraphs:
+        topics = m_info.get("topics") or "project milestones and operational alignment"
+        exec_paragraphs = [
+            f"Thank you everyone for taking the time to sync on {title}. "
+            f"We reviewed {topics} and aligned on key deliverables."
+        ]
+    return " ".join(exec_paragraphs)
+
+
 class MeetingIntelligenceEngine:
     """
     100% Offline Cognitive Synthesis Engine for Single & Cross-Meeting Question Answering.
@@ -1331,25 +1372,7 @@ class MeetingIntelligenceEngine:
             participants = ["Team"]
 
         # 5. Extract concise executive summary
-        summary_text = m_info.get("summary") or ""
-        exec_paragraphs: List[str] = []
-        if summary_text:
-            lines = [ln.strip() for ln in summary_text.splitlines() if ln.strip()]
-            for ln in lines:
-                if ln.startswith(("#", "=", "-", "*", "📋", "1.", "2.")):
-                    continue
-                if len(ln) > 25:
-                    exec_paragraphs.append(ln)
-                if len(exec_paragraphs) >= 2:
-                    break
-        if not exec_paragraphs:
-            topics = m_info.get("topics") or "project milestones and operational alignment"
-            exec_paragraphs = [
-                f"Thank you everyone for taking the time to sync on {title}. "
-                f"We reviewed {topics} and aligned on key deliverables."
-            ]
-
-        exec_summary = " ".join(exec_paragraphs)
+        exec_summary = _extract_email_executive_summary(m_info, title)
 
         # 6. Format decisions
         decisions_list: List[Dict[str, str]] = []
@@ -4085,25 +4108,7 @@ class MeetingMinutesPipeline:
             participants = ["Team"]
 
         # 5. Extract concise executive summary
-        summary_text = m_info.get("summary") or ""
-        exec_paragraphs: List[str] = []
-        if summary_text:
-            lines = [ln.strip() for ln in summary_text.splitlines() if ln.strip()]
-            for ln in lines:
-                if ln.startswith(("#", "=", "-", "*", "📋", "1.", "2.")):
-                    continue
-                if len(ln) > 25:
-                    exec_paragraphs.append(ln)
-                if len(exec_paragraphs) >= 2:
-                    break
-        if not exec_paragraphs:
-            topics = m_info.get("topics") or "project milestones and operational alignment"
-            exec_paragraphs = [
-                f"Thank you everyone for taking the time to sync on {title}. "
-                f"We reviewed {topics} and aligned on key deliverables."
-            ]
-
-        exec_summary = " ".join(exec_paragraphs)
+        exec_summary = _extract_email_executive_summary(m_info, title)
 
         # 6. Format decisions
         decisions_list: List[Dict[str, str]] = []

@@ -12,8 +12,8 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.4.1",
-    "build_number": 241,
+    "version": "2.4.2",
+    "build_number": 242,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
@@ -21,8 +21,8 @@ module.exports = async function handler(req, res) {
     "product_name": "VOX \u2014 Local AI Voice Assistant",
     "release_date": "2026-11-30",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 227495722,
-    "sha256": "d8547366704238f5c22573a6944160bc6540723e18a06488160d2acab85f3851",
+    "installer_size_bytes": 227499737,
+    "sha256": "ea9094398f6b1d8d31e44a9be97728edf67c61cf6fd95e6d32288be1fd2abd83",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,9 +35,9 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
-      "Seamless v1.x -> v2.4 Direct In-Place Upgrade: Fixed Setup bundling of data_migration.py and v1.x data migration, cleanly clears stale v1 _internal/ files and legacy Inno Setup entries, and updates Windows Installed apps to v2.4.1 without requiring manual uninstall.",
-      "Bulletproof Automatic Call Detection: Stopped false auto-starts on browser docs/developer portals, Google Meet/Teams landing & pre-join tabs, and silent browser pages without active mic audio; consent prompt cards wait for explicit user approval.",
-      "Redesigned Meetings Sidebar & Full Folder Controls: Flat Material 3 dropdown controls, Create / Rename / Delete folders (preserving all meetings), working Comfortable vs Compact density views, 10-day Google trial, In-App Dictation, Dynamic Drawer & Zoom OAuth."
+      "Audit Reliability & Polish Fixes (v2.4.2): Clean Brief Executive Summary in Follow-Up Emails & Markdown/HTML/TXT exports without legacy MoM metadata leakage, immediate runtime CPU/Vulkan GPU switching for Qwen3.5-4B, honest Vulkan GPU health detection in frozen builds, friendly onboarding component labels, automatic .update_backup cleanup, and retired v1 flag enforcement.",
+      "Seamless v1.x -> v2.4 Direct In-Place Upgrade: Fixed Setup bundling of data_migration.py and v1.x data migration, cleanly clears stale v1 _internal/ files and legacy Inno Setup entries, and updates Windows Installed apps without requiring manual uninstall.",
+      "Bulletproof Automatic Call Detection & Redesigned Meetings Library: Stopped false auto-starts on browser docs portals, pre-join tabs, and silent pages; added Material 3 flat controls, full folder management, Comfortable vs Compact density views, 10-day Google trial, In-App Dictation, Dynamic Drawer & Zoom OAuth."
     ]
   };
 

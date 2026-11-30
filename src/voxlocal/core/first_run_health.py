@@ -112,6 +112,25 @@ def run_first_run_health_check(
     llm_ok = bool(model_statuses.get("meeting_llm", {}).get("installed")) and llama_runtime_ok
     emb_ok = bool(model_statuses.get("meeting_embeddings", {}).get("installed"))
 
+    vulkan_gpu_detected = bool(hw.cuda_available)
+    if srv_gpu is not None and not vulkan_gpu_detected:
+        try:
+            from voxlocal.engine.llama_server_engine import LlamaServerManager
+
+            if LlamaServerManager._get_free_vram_mb() is not None:
+                vulkan_gpu_detected = True
+        except Exception:
+            pass
+    if srv_gpu is not None and not vulkan_gpu_detected and sys.platform == "win32":
+        if "cpu only" not in hw.gpu_type.lower() and "software" not in hw.gpu_name.lower():
+            try:
+                import ctypes
+
+                ctypes.WinDLL("vulkan-1.dll")
+                vulkan_gpu_detected = True
+            except Exception:
+                pass
+
     features = {
         "vox_installed": runtime_ok and install_manifest_ok and manifest_compatible,
         "voice_dictation_ready": runtime_ok and (turbo_ok or small_ok),
@@ -119,7 +138,7 @@ def run_first_run_health_check(
         "speaker_identification_ready": runtime_ok and dia_ok,
         "meeting_intelligence_ready": runtime_ok and llm_ok,
         "knowledge_ready": runtime_ok and emb_ok,
-        "vulkan_acceleration_available": bool(srv_gpu is not None and hw.cuda_available),
+        "vulkan_acceleration_available": bool(srv_gpu is not None and vulkan_gpu_detected),
         "cpu_fallback_ready": bool(srv_cpu is not None and asr_ok and dia_ok),
     }
     missing_components: List[str] = []

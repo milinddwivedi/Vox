@@ -83,6 +83,19 @@ class LlamaServerManager:
 
         atexit.register(self.stop)
 
+    def set_preferred_device(self, device: str) -> None:
+        """Update requested LLM compute device (`auto`/`gpu`/`vulkan`/`cpu`) and bounce running server on conflict."""
+        norm = str(device or "auto").strip().lower()
+        if norm not in ("auto", "gpu", "vulkan", "cuda", "cpu"):
+            norm = "auto"
+        with self._lock:
+            self.requested_device = norm
+            if self.is_running:
+                if norm == "cpu" and self._active_device != "cpu":
+                    self.stop()
+                elif norm in ("gpu", "vulkan", "cuda") and self._active_device == "cpu":
+                    self.stop()
+
     def is_available(self) -> bool:
         if not self.model_path.is_file() or self.model_path.stat().st_size < 100_000_000:
             return False

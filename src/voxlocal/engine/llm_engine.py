@@ -255,6 +255,12 @@ class LocalLLMEngine:
     def _get_free_vram_mb() -> Optional[int]:
         return LlamaServerManager._get_free_vram_mb()
 
+    def set_preferred_device(self, device: str) -> None:
+        """Propagate runtime LLM device preference (`auto`/`gpu`/`vulkan`/`cpu`) to LlamaServerManager."""
+        self.requested_device = str(device or "auto")
+        if hasattr(self._server, "set_preferred_device"):
+            self._server.set_preferred_device(self.requested_device)
+
     def is_available(self) -> bool:
         return self._server.is_available()
 
@@ -343,8 +349,8 @@ class LocalLLMEngine:
             f"TASK:\nWrite an executive, user-perspective synthesis for this {platform} meeting (Duration: {dur_str}).\n"
             "STRICT QUALITY RULES:\n"
             "- Write as a senior chief of staff for someone who missed the meeting — NEVER copy raw transcript lines, speaker prefixes, greetings ('Hi Amar', 'Good morning', 'How are you'), or [MM:SS] timestamps into prose.\n"
-            "- brief_summary: 3-4 crisp sentences summarizing the core purpose, key agreements, and primary outcome.\n"
-            "- detailed_summary: 2-4 coherent editorial paragraphs covering context, key discussions, decisions made, risks raised, and next steps — 100% synthesized, never stitched conversation quotes.\n"
+            "- brief_summary: 2-3 crisp sentences (~55-90 words) summarizing the core purpose, key agreements, and primary outcome.\n"
+            "- detailed_summary: 2-4 richer editorial paragraphs (~160-320 words, always deeper than brief_summary) covering context, key discussions, decisions made, risks raised, and next steps — 100% synthesized, never stitched conversation quotes.\n"
             "- key_discussion_points: 3-6 concise factual takeaways written clearly from the reader's perspective (no greetings, no timestamps, no 'Speaker said' framing).\n"
             "- topics: 2-5 distinct thematic topics with clean descriptive titles (2-6 words, NEVER sentence fragments like 'Hi Amar' or 'Today's meeting'), a 1-2 sentence synthesized summary, and clean bullets.\n"
             "- Keep internal timestamp_str in MM:SS format accurately for backend grounding only."
@@ -368,7 +374,7 @@ class LocalLLMEngine:
             "- RISKS/BLOCKERS: Separate EACH risk or blocker into its own individual item cleanly. NEVER merge multiple risks into one paragraph and NEVER include labels like 'RISKImpact:'.\n"
             "- OPEN QUESTIONS: Include ONLY genuinely unanswered questions, pending external confirmations (e.g., finance/customer approval), or unfulfilled information requests. "
             "NEVER include greetings ('How are you'), context statements ('For context...'), clarification requests ('can you repeat'), or questions already answered yes/no in the meeting.\n"
-            "- Keep risks <= 6, open_questions <= 6, follow_ups <= 7, with verbatim evidence_quote and MM:SS timestamp_str."
+            "- Keep description, mitigation, and evidence_quote concise (<= 15 words each); keep risks <= 6, open_questions <= 6, follow_ups <= 7, with verbatim evidence_quote and MM:SS timestamp_str."
         )
         risk_q_data, tel1b = self._chat_json_with_retry(
             call_name="call1b_risks_questions",
@@ -376,7 +382,7 @@ class LocalLLMEngine:
                 {"role": "system", "content": _SHARED_MEETING_SYSTEM_PROMPT},
                 {"role": "user", "content": f"{base_prefix}\n\n{task1b_risks_questions}"},
             ],
-            max_tokens=min(call_max_tokens, 1400),
+            max_tokens=1400 if ctx_now <= 8192 else min(call_max_tokens, 1800),
             temperature=0.05,
             required_keys=("risks", "open_questions"),
             json_schema=CALL1B_RISKS_QUESTIONS_SCHEMA,
