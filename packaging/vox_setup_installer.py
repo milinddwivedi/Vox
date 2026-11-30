@@ -35,6 +35,11 @@ import zipfile
 APP_NAME = "VOX Voice Assistant"
 EXE_NAME = "VoxLocal.exe"
 UNINSTALL_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VOXVoiceAssistant"
+LEGACY_INNO_UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D6E7B9C-4B28-4C31-98E2-2F19D8B6E4A1}_is1"
+LEGACY_UNINSTALL_KEYS = (
+    LEGACY_INNO_UNINSTALL_KEY,
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VoxLocal",
+)
 
 MB_OK = 0x00000000
 MB_OKCANCEL = 0x00000001
@@ -243,13 +248,28 @@ def register_startup(target_exe: Path, enable: bool = True) -> None:
 def register_windows_uninstaller(install_dir: Path, uninstaller_exe: Path, version: str) -> None:
     import winreg
 
+    est_kb = 655000
+    try:
+        if install_dir.is_dir():
+            total_b = sum(
+                p.stat().st_size
+                for p in install_dir.rglob("*")
+                if p.is_file() and ".update_backup" not in p.parts
+            )
+            if total_b > 0:
+                est_kb = max(1024, int(total_b // 1024))
+    except Exception:
+        pass
+
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY) as key:
             winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
-            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version or "2.1.0")
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version or "2.4.1")
             winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "VOX Local AI")
             winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(install_dir))
             winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(install_dir / EXE_NAME))
+            winreg.SetValueEx(key, "InstallDate", 0, winreg.REG_SZ, datetime.now().strftime("%Y%m%d"))
+            winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, est_kb)
             winreg.SetValueEx(
                 key,
                 "UninstallString",
@@ -266,10 +286,36 @@ def register_windows_uninstaller(install_dir: Path, uninstaller_exe: Path, versi
 def unregister_windows_uninstaller() -> None:
     import winreg
 
-    try:
-        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY)
-    except Exception:
-        pass
+    for subkey in (UNINSTALL_REG_KEY, *LEGACY_UNINSTALL_KEYS):
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
+        except Exception:
+            pass
+
+
+def _cleanup_legacy_v1_artifacts(install_dir: Path, is_default_install: bool = True) -> None:
+    """Remove legacy v1.x Inno Setup uninstaller files, duplicate registry keys, and stale Start Menu folder."""
+    for fname in ("unins000.exe", "unins000.dat"):
+        p = install_dir / fname
+        if p.exists():
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    if is_default_install:
+        import winreg
+
+        for subkey in LEGACY_UNINSTALL_KEYS:
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
+            except Exception:
+                pass
+        start_menu_folder = (
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / APP_NAME
+        )
+        if start_menu_folder.is_dir():
+            shutil.rmtree(start_menu_folder, ignore_errors=True)
 
 
 def parse_cli_args(argv: List[str]) -> Dict[str, Any]:
@@ -526,6 +572,8 @@ def _copy_tree_with_backup(
 def _restore_from_backup(install_dir: Path, backup_dir: Path, created_rel: List[str]) -> bool:
     ok = True
     log_line(f"Restoring previous installation from {backup_dir}...")
+    if (backup_dir / "_internal").is_dir() and (install_dir / "_internal").exists():
+        shutil.rmtree(install_dir / "_internal", ignore_errors=True)
     for rel in created_rel:
         p = install_dir / rel
         if p.exists():
@@ -621,22 +669,41 @@ def install_bundled_components(
 
     tar_payload = base_dir / "bundled_payload" / "app_payload.tar.xz"
     if tar_payload.is_file():
-        legacy_src = install_dir / "src"
-        if legacy_src.is_dir():
-            log_line("Backing up and removing legacy uncompiled src/ directory so frozen v2.1 runtime loads cleanly...")
-            removed_src_files = 0
-            for item in legacy_src.rglob("*"):
-                if item.is_file():
-                    rel = str(item.relative_to(install_dir)).replace("\\", "/")
-                    if backup_dir is not None:
-                        bk = backup_dir / rel
-                        bk.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(item, bk)
-                    if rel not in overwritten_rel:
-                        overwritten_rel.append(rel)
-                    removed_src_files += 1
-            shutil.rmtree(legacy_src, ignore_errors=True)
-            copied_counts["removed_legacy_src"] = removed_src_files
+        for legacy_dir_name in ("src", "VoxLocal"):
+            legacy_dir = install_dir / legacy_dir_name
+            if legacy_dir.is_dir():
+                log_line(f"Backing up and removing legacy {legacy_dir_name}/ directory so frozen v2 runtime loads cleanly...")
+                removed_files = 0
+                for item in legacy_dir.rglob("*"):
+                    if item.is_file():
+                        rel = str(item.relative_to(install_dir)).replace("\\", "/")
+                        if backup_dir is not None:
+                            bk = backup_dir / rel
+                            bk.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(item, bk)
+                        if rel not in overwritten_rel:
+                            overwritten_rel.append(rel)
+                        removed_files += 1
+                shutil.rmtree(legacy_dir, ignore_errors=True)
+                copied_counts[f"removed_legacy_{legacy_dir_name}"] = removed_files
+
+        existing_internal = install_dir / "_internal"
+        if existing_internal.is_dir():
+            log_line("Backing up and clearing previous _internal/ runtime to prevent stale v1 DLL/module conflicts...")
+            if backup_dir is not None:
+                bk_internal = backup_dir / "_internal"
+                for item in existing_internal.rglob("*"):
+                    if item.is_file():
+                        rel = str(item.relative_to(install_dir)).replace("\\", "/")
+                        if rel not in overwritten_rel:
+                            overwritten_rel.append(rel)
+                try:
+                    shutil.move(str(existing_internal), str(bk_internal))
+                except Exception:
+                    shutil.copytree(existing_internal, bk_internal, dirs_exist_ok=True)
+                    shutil.rmtree(existing_internal, ignore_errors=True)
+            else:
+                shutil.rmtree(existing_internal, ignore_errors=True)
 
         log_line(f"Extracting compressed application archive -> {install_dir}...")
         copied_counts["payload_archive"] = _extract_tar_payload_with_backup(
@@ -802,6 +869,7 @@ def run_uninstall(install_dir: Path, purge_data: bool = False) -> int:
     is_default_install = install_dir == get_install_dir().resolve()
 
     _stop_target_vox_processes(install_dir, force_all_if_default=is_default_install)
+    _cleanup_legacy_v1_artifacts(install_dir, is_default_install=is_default_install)
     if is_default_install:
         register_startup(install_dir / EXE_NAME, enable=False)
         unregister_windows_uninstaller()
@@ -1052,7 +1120,9 @@ def run_install(
 
         _emit(98, "[7/7] Configuring shortcuts & uninstaller...", "Finalizing Start Menu, Desktop & Uninstall registration...", 98, 100)
         default_dir = get_install_dir().resolve()
-        if install_dir_override is None or install_dir == default_dir or register_uninstall:
+        is_default_install = (install_dir_override is None) or (install_dir == default_dir)
+        _cleanup_legacy_v1_artifacts(install_dir, is_default_install=is_default_install)
+        if is_default_install or register_uninstall:
             uninst_exe = install_dir / "Uninstall-VOX.exe"
             if getattr(sys, "frozen", False):
                 try:
@@ -1133,8 +1203,17 @@ def main() -> int:
             (base / "src" / "voxlocal" / "core" / "entitlement.py").exists()
         )
         has_manifest = (base / "packaging" / "model_manifest.json").is_file() or (base / "model_manifest.json").is_file()
-        print(f"SMOKE_OK install_dir={p} has_payload={has_payload} has_manifest={has_manifest}")
-        return 0
+        has_data_migration = False
+        try:
+            from voxlocal.core.data_migration import migrate_legacy_install_data  # noqa: F401
+            has_data_migration = True
+        except Exception:
+            has_data_migration = (base / "src" / "voxlocal" / "core" / "data_migration.py").is_file()
+        print(
+            f"SMOKE_OK install_dir={p} has_payload={has_payload} "
+            f"has_manifest={has_manifest} has_data_migration={has_data_migration}"
+        )
+        return 0 if (has_payload and has_manifest and has_data_migration) else 2
     if "--version" in sys.argv:
         ver = _read_source_version(base) or "2.1.0"
         print(ver)

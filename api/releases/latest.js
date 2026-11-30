@@ -12,17 +12,17 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.4.0",
-    "build_number": 240,
+    "version": "2.4.1",
+    "build_number": 241,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
     "arch": "x64",
     "product_name": "VOX \u2014 Local AI Voice Assistant",
-    "release_date": "2026-11-28",
+    "release_date": "2026-11-30",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 227483814,
-    "sha256": "0f7a36b3d470efddf8247b25daed39bd9c9ae4e09c8378f350ffe4ba17878ad4",
+    "installer_size_bytes": 227495722,
+    "sha256": "d8547366704238f5c22573a6944160bc6540723e18a06488160d2acab85f3851",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,9 +35,9 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
-      "Bulletproof Automatic Call Detection: Stopped false auto-starts on browser docs/developer portals, Google Meet/Teams landing & pre-join tabs, and silent browser pages without active mic audio; consent prompt cards now wait for explicit user approval.",
-      "Redesigned Meetings Sidebar & Full Folder Controls: Flat Material 3 dropdown controls without native bevels, Create / Rename / Delete folders (preserving all meetings), working Comfortable vs Compact library density views, and dynamic Rescued filter.",
-      "10-Day Free Trial, In-App Dictation, Dynamic Drawer & Zoom OAuth: Server-verified 10-day Google trial with Pro upgrade gating, voice dictation inside My Notes & Scratchpad, dynamic 3-mode Meeting Drawer, auto-dismissing Upcoming popover, and Zoom Calendar OAuth."
+      "Seamless v1.x -> v2.4 Direct In-Place Upgrade: Fixed Setup bundling of data_migration.py and v1.x data migration, cleanly clears stale v1 _internal/ files and legacy Inno Setup entries, and updates Windows Installed apps to v2.4.1 without requiring manual uninstall.",
+      "Bulletproof Automatic Call Detection: Stopped false auto-starts on browser docs/developer portals, Google Meet/Teams landing & pre-join tabs, and silent browser pages without active mic audio; consent prompt cards wait for explicit user approval.",
+      "Redesigned Meetings Sidebar & Full Folder Controls: Flat Material 3 dropdown controls, Create / Rename / Delete folders (preserving all meetings), working Comfortable vs Compact density views, 10-day Google trial, In-App Dictation, Dynamic Drawer & Zoom OAuth."
     ]
   };
 

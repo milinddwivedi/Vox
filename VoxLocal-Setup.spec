@@ -12,6 +12,7 @@ _setup_datas = [
     ('licenses/THIRD_PARTY_NOTICES.md', 'licenses'),
     ('packaging/version.json', 'packaging'),
     ('packaging/model_manifest.json', 'packaging'),
+    ('src/voxlocal/core/data_migration.py', 'src/voxlocal/core'),
     ('src/voxlocal/engine/model_manifest.py', 'src/voxlocal/engine'),
     ('src/voxlocal/engine/model_provisioner.py', 'src/voxlocal/engine'),
 ]
@@ -37,6 +38,7 @@ a = Analysis(
     datas=_setup_datas,
     hiddenimports=[
         'installer_wizard',
+        'voxlocal.core.data_migration',
         'voxlocal.engine.model_manifest',
         'voxlocal.engine.model_provisioner',
     ],

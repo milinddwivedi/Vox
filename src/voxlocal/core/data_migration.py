@@ -206,11 +206,14 @@ def migrate_legacy_install_data(
                 pass
 
     install_root = Path(install_dir).resolve()
-    # CRITICAL SAFETY GUARD: Never migrate or delete data/ inside a source repository or dev build
+    # CRITICAL SAFETY GUARD: Never migrate or delete data/ inside a source repository or dev build.
+    # Note: legacy v1.x Windows installs placed an uncompiled `src/voxlocal` alongside `VoxLocal.exe`;
+    # allow migration when `VoxLocal.exe` is present and no repo markers (`main.py`, `.git`, `VoxLocal.spec`) exist.
     if (
         (install_root / "main.py").is_file()
-        or (install_root / "src" / "voxlocal").is_dir()
         or (install_root / ".git").exists()
+        or (install_root / "VoxLocal.spec").is_file()
+        or ((install_root / "src" / "voxlocal").is_dir() and not (install_root / "VoxLocal.exe").is_file())
     ):
         return {"migrated": False, "reason": "refused_source_workspace"}
 
