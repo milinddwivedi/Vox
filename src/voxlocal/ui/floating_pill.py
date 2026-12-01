@@ -2836,7 +2836,7 @@ class VoxFlowBar(QWidget):
         # Safety fallback timer in case finishing spinner misses completion signal
         self._finishing_fallback_timer = QTimer(self)
         self._finishing_fallback_timer.setSingleShot(True)
-        self._finishing_fallback_timer.setInterval(15000)
+        self._finishing_fallback_timer.setInterval(3500)
         self._finishing_fallback_timer.timeout.connect(self._clear_finishing_state)
 
         self.setWindowFlags(
@@ -3488,9 +3488,15 @@ class VoxFlowBar(QWidget):
                 self.lbl_countdown_timer.setText(txt)
 
     def _on_controller_call_detected(self, platform: str, title: str) -> None:
-        if self._state not in (PillState.LISTENING, PillState.ACTIVE_RECORDING):
+        can_prompt = self._state != PillState.LISTENING and (
+            self._state != PillState.ACTIVE_RECORDING or not self._meeting_active
+        )
+        if can_prompt:
             if self._state == PillState.CARD_NOTIFICATION and self._auto_start_timer.isActive():
                 return
+            self._meeting_finishing = False
+            self._finishing_fallback_timer.stop()
+            self.active_recording_capsule.set_finishing(False)
             self.set_pill_state(
                 PillState.CARD_NOTIFICATION,
                 metadata={"platform": platform, "title": title},
@@ -3560,15 +3566,20 @@ class VoxFlowBar(QWidget):
             if self._contextual_panel_open:
                 self._refresh_contextual_panel()
         elif lc == "finalizing":
-            self._meeting_finishing = True
-            self._pending_safeguard_check = True
-            self.active_recording_capsule.set_finishing(True)
-            self.satellite_chevron.hide()
-            self.hover_tooltip.hide()
-            self._finishing_fallback_timer.start()
-            self._sync_geometry()
+            self._meeting_active = False
+            if self._state == PillState.ACTIVE_RECORDING and not self._meeting_finishing:
+                self._meeting_finishing = True
+                self._pending_safeguard_check = True
+                self.active_recording_capsule.set_finishing(True)
+                self.satellite_chevron.hide()
+                self.hover_tooltip.hide()
+                self._finishing_fallback_timer.start()
+                self._sync_geometry()
         elif lc in ("meeting_detected", "awaiting_confirmation"):
-            if self._state not in (PillState.LISTENING, PillState.ACTIVE_RECORDING):
+            can_prompt = self._state != PillState.LISTENING and (
+                self._state != PillState.ACTIVE_RECORDING or not self._meeting_active
+            )
+            if can_prompt:
                 title = self._meeting_title or "Meeting"
                 plat = self._meeting_platform or "generic_meeting"
                 if self.controller:
@@ -3576,6 +3587,9 @@ class VoxFlowBar(QWidget):
                     if s_info:
                         title = getattr(s_info, "clean_title", None) or getattr(s_info, "title", title)
                         plat = getattr(s_info, "platform", plat)
+                self._meeting_finishing = False
+                self._finishing_fallback_timer.stop()
+                self.active_recording_capsule.set_finishing(False)
                 self.set_pill_state(
                     PillState.CARD_NOTIFICATION,
                     metadata={"title": title, "platform": plat},
@@ -4435,13 +4449,15 @@ class VoxFlowBar(QWidget):
     def _on_controller_meeting_state(self, state: str, _msg: str) -> None:
         s = (state or "").lower().strip()
         if s == "transcribing":
-            self._meeting_finishing = True
-            self._pending_safeguard_check = True
-            self.active_recording_capsule.set_finishing(True)
-            self.satellite_chevron.hide()
-            self._finishing_fallback_timer.start()
-            self._sync_pill_visuals()
-            self._sync_geometry()
+            self._meeting_active = False
+            if self._state == PillState.ACTIVE_RECORDING and not self._meeting_finishing:
+                self._meeting_finishing = True
+                self._pending_safeguard_check = True
+                self.active_recording_capsule.set_finishing(True)
+                self.satellite_chevron.hide()
+                self._finishing_fallback_timer.start()
+                self._sync_pill_visuals()
+                self._sync_geometry()
             return
         self._meeting_active = s in ("recording", "paused")
         if self._meeting_active:

@@ -342,10 +342,10 @@
         <div>
           <div style="font-weight:700; font-size:20px; margin-bottom:4px; display:flex; align-items:center; gap:10px;">
             <span>VoxLocal-Setup.exe</span>
-            <span class="version-badge" id="relVersionBadge">Latest v2.4.2</span>
+            <span class="version-badge" id="relVersionBadge">Latest v2.4.3</span>
           </div>
           <div id="relMetaLine" style="font-size:13px; color:var(--text-muted);">
-            Windows 10 / 11 (64-bit x64) · 217.0 MB · Released 2026-11-30
+            Windows 10 / 11 (64-bit x64) · 217.0 MB · Released 2026-12-02
           </div>
         </div>
         <div id="platformWarnBadge" style="display:none; font-size:12px; color:#FBBF24; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.3); border-radius:999px; padding:4px 12px;">
@@ -412,7 +412,7 @@
       </div>
 
       <div class="checksum-bar">
-        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">ea9094398f6b1d8d31e44a9be97728edf67c61cf6fd95e6d32288be1fd2abd83</span>
+        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">950513d11c5f996627076370b4d961149597ae7fd6749491c5decc2fd1b7616a</span>
       </div>
 
       <div class="meta-grid">
@@ -431,11 +431,11 @@
       </div>
 
       <div class="notes-box">
-        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.4.2</span></b>
+        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.4.3</span></b>
         <ul id="relNotesList">
+          <li>Consecutive Meetings, Delete Protection &amp; Owner Attribution Fixes (v2.4.3): Fixed left-panel meeting list freezing on cancelled Ask VOX requests, added active recording/finalizing delete guard + automatic recovery on save, unblocked consecutive Microsoft Teams / Zoom floating pill prompts during background finalization (with Windows tray call alerts), and enforced strict muted-user owner attribution &amp; anti-hallucination deadline grounding.</li>
           <li>Audit Reliability &amp; Polish Fixes (v2.4.2): Clean Brief Executive Summary in Follow-Up Emails &amp; Markdown/HTML/TXT exports without legacy MoM metadata leakage, immediate runtime CPU/Vulkan GPU switching for Qwen3.5-4B, honest Vulkan GPU health detection, friendly onboarding component labels, and automatic .update_backup cleanup.</li>
-          <li>Seamless v1.x -&gt; v2.4 Direct In-Place Upgrade: Fixed Setup bundling of data_migration.py and v1.x data migration, cleanly clears stale v1 _internal/ files and legacy Inno Setup entries, and updates Windows Installed apps without requiring manual uninstall.</li>
-          <li>Bulletproof Automatic Call Detection &amp; Redesigned Meetings Library: Stopped false auto-starts on browser docs portals, pre-join tabs, and silent pages; Material 3 flat controls, full folder management, Comfortable vs Compact density views, 10-day Google trial, In-App Dictation &amp; Dynamic Drawer.</li>
+          <li>Seamless v1.x -&gt; v2.4 Direct In-Place Upgrade &amp; Bulletproof Call Detection: Bundled data_migration.py, stops false triggers on browser docs portals and silent pages; Material 3 flat controls, folder management, Comfortable vs Compact density views, 10-day Google trial, In-App Dictation &amp; Dynamic Drawer.</li>
         </ul>
       </div>
     </div>
@@ -465,7 +465,7 @@
 
   <script>
     let _currentUserSession = null;
-    let _latestManifest = { version: '2.4.2', artifact: 'releases/2.4.2/VoxLocal-Setup.exe' };
+    let _latestManifest = { version: '2.4.3', artifact: 'releases/2.4.3/VoxLocal-Setup.exe' };
 
     function handleGoogleSignIn() {
       const btn = document.getElementById('btnGoogleAuth');
@@ -514,7 +514,7 @@
       _setDownloadStatus('ok', 'Verifying Google account authorization...');
 
       try {
-        const artifact = 'releases/' + (_latestManifest.version || '2.4.2') + '/VoxLocal-Setup.exe';
+        const artifact = 'releases/' + (_latestManifest.version || '2.4.3') + '/VoxLocal-Setup.exe';
         const res = await fetch('/api/download/authorize', {
           method: 'POST',
           headers: {
@@ -535,7 +535,7 @@
           return;
         }
         if (btnText) btnText.textContent = 'Downloading VoxLocal-Setup.exe...';
-        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.4.2') + '). Starting browser download...');
+        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.4.3') + '). Starting browser download...');
         window.location.href = data.download_url;
       } catch (err) {
         _setDownloadStatus('err', 'Network error authorizing download. Please check your connection and retry.');

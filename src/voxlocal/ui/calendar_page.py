@@ -1318,7 +1318,7 @@ class CalendarPage(QWidget):
 
     def _refresh_meetings_only(self) -> None:
         """Re-render only the filtered meetings panel without rebuilding accounts, KPIs, or Daily Pulse."""
-        if getattr(self.controller, "_cancel_ask_vox", False):
+        if getattr(self.controller, "_shutting_down", False):
             return
         accounts = self._get_accounts()
         meetings = self._get_all_meetings()
@@ -1362,7 +1362,7 @@ class CalendarPage(QWidget):
             return {}
 
     def refresh(self) -> None:
-        if getattr(self.controller, "_cancel_ask_vox", False):
+        if getattr(self.controller, "_shutting_down", False):
             return
         accounts = self._get_accounts()
         health = self._get_sync_health()

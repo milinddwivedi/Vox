@@ -342,13 +342,26 @@ class LocalLLMEngine:
         dur_min, dur_rem = divmod(max(0, int(duration_sec)), 60)
         dur_str = f"{dur_min}m {dur_rem}s" if dur_min > 0 else f"{dur_rem}s"
         date_hint = f"Meeting Date: {str(meeting_timestamp)[:16]}\n" if meeting_timestamp else ""
-        self_hint = f"Local mic speaker ('You (Mic)') is {local_user_name}.\n" if local_user_name else ""
+        has_local_mic_turns = any(
+            "you (mic)" in str(s.get("speaker") or "").lower()
+            for s in (segments or [])
+        )
+        if local_user_name and has_local_mic_turns:
+            self_hint = f"Local mic speaker ('You (Mic)') is {local_user_name}.\n"
+        elif local_user_name:
+            self_hint = (
+                f"Note: Local user ({local_user_name}) was muted and did not speak on the microphone; "
+                f"NEVER assign action items to {local_user_name} unless explicitly named by another speaker.\n"
+            )
+        else:
+            self_hint = ""
         base_prefix = f"Meeting: {title}\n{date_hint}{self_hint}\nTRANSCRIPT:\n{transcript}"
 
         task1a_summary = (
             f"TASK:\nWrite an executive, user-perspective synthesis for this {platform} meeting (Duration: {dur_str}).\n"
             "STRICT QUALITY RULES:\n"
             "- Write as a senior chief of staff for someone who missed the meeting — NEVER copy raw transcript lines, speaker prefixes, greetings ('Hi Amar', 'Good morning', 'How are you'), or [MM:SS] timestamps into prose.\n"
+            "- NEVER invent deadlines or timeframes (like 'by end of week') that were not explicitly spoken in the transcript.\n"
             "- brief_summary: 2-3 crisp sentences (~55-90 words) summarizing the core purpose, key agreements, and primary outcome.\n"
             "- detailed_summary: 2-4 richer editorial paragraphs (~160-320 words, always deeper than brief_summary) covering context, key discussions, decisions made, risks raised, and next steps — 100% synthesized, never stitched conversation quotes.\n"
             "- key_discussion_points: 3-6 concise factual takeaways written clearly from the reader's perspective (no greetings, no timestamps, no 'Speaker said' framing).\n"
@@ -391,8 +404,12 @@ class LocalLLMEngine:
 
         owner_rule = (
             f"3. OWNER RULE: 'You (Mic)' is {local_user_name}. "
-            if local_user_name
+            if (local_user_name and has_local_mic_turns)
             else "3. OWNER RULE: "
+        ) + (
+            f"Since {local_user_name} had zero microphone turns (muted), NEVER assign actions to {local_user_name} unless explicitly named by another speaker. "
+            if (local_user_name and not has_local_mic_turns)
+            else ""
         ) + (
             "Assign an explicit single owner ONLY when a participant clearly commits (e.g. 'I will / I'll / Let me...') or explicitly accepts a direct assignment. "
             "If an action uses collective 'we' without a clear single assignee or no owner is stated, set \"owner\": null. NEVER guess organizer or last speaker.\n"
@@ -401,7 +418,7 @@ class LocalLLMEngine:
             "TASK:\nExtract ONLY genuine decisions and genuine actionable commitments/next steps from the transcript above.\n"
             "CRITICAL RULES:\n"
             "1. DECISIONS vs PROPOSALS: Distinguish 'confirmed' (explicitly agreed) from 'proposed', 'under_discussion', 'pending_confirmation' (subject to validation/approval), or 'rejected'. Never turn individual tasks or general discussion into a confirmed decision.\n"
-            "2. ATOMIC ACTIONS: Each action_items description MUST be a single concise verb-led task (max 22 words), NEVER merged tasks and NEVER greetings/farewells.\n"
+            "2. ATOMIC ACTIONS: Each action_items description MUST be a single concise verb-led task (max 22 words), NEVER merged tasks, NEVER greetings/farewells, and NEVER create action items for items explicitly stated as already approved or completed in a previous call.\n"
             f"{owner_rule}"
             "4. DUE DATES: Put the exact spoken deadline phrase into \"due_date_text\" (e.g. 'today EOD', 'Monday', 'Tuesday', 'Wednesday', 'next week Thursday', '4th of December'); set null when not explicitly spoken.\n"
             "5. Keep rationale, context, and evidence_quote crisp (<= 15 words each). Extract up to 8 decisions and 12 action_items with MM:SS timestamp_str."

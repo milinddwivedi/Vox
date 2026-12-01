@@ -856,9 +856,14 @@ def verify_and_normalize_intelligence(
                 owner_s = ""
                 report["owner_downgrades"] += 1
             elif owner_s.lower() == self_owner_label.lower():
-                has_self = bool(_EXPLICIT_SELF_COMMIT_RE.search(window_blob))
-                has_direct_req = bool(re.search(r"\b(?:want you to|you should|you can share)\b", window_blob, re.IGNORECASE)) and (
-                    "you (mic)" in window_blob.lower() or "yeah" in window_blob.lower()
+                is_mic_turn = ("you (mic)" in seg_spk.lower()) or any(
+                    "you (mic):" in ln.lower() and bool(_EXPLICIT_SELF_COMMIT_RE.search(ln))
+                    for ln in window_txts
+                )
+                has_self = bool(_EXPLICIT_SELF_COMMIT_RE.search(window_blob)) and is_mic_turn
+                has_direct_req = (
+                    bool(re.search(r"\b(?:want you to|you should|you can share)\b", window_blob, re.IGNORECASE))
+                    and ("you (mic)" in window_blob.lower())
                 )
                 has_named_assign = bool(
                     re.search(rf"\b{re.escape(self_owner_label.lower())}\s+(?:will|shall|needs?\s+to|to)\b", window_blob, re.IGNORECASE)

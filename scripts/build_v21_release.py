@@ -136,10 +136,10 @@ def main() -> int:
 
     notes = (
         f"# VOX v{version} Release Notes ({ver_data['release_date']})\n\n"
+        "- **v2.4.3 Consecutive Meetings, Delete Protection & Action Attribution Fixes**: Fixed left-panel meeting list freezing whenever `_cancel_ask_vox` cancelled an Ask VOX stream, added active recording/finalizing protection + automatic deleted-row recovery during Select-All & Delete, cleared hiding filters on meeting save, fixed `created_at` date subtitles, unblocked consecutive Teams/Zoom detection prompts on the floating pill during background finalization (plus Windows system tray call alerts), and enforced strict muted-user owner attribution & anti-hallucination deadline grounding in meeting summaries.\n"
         "- **v2.4.2 Audit Reliability & Polish Fixes**: Clean Brief Executive Summary in Follow-Up Emails & Markdown/HTML/TXT exports (no legacy MoM metadata leakage), immediate runtime CPU/Vulkan GPU switching for Qwen3.5-4B without restart, honest GTX/Vulkan health detection in frozen builds, friendly onboarding component labels, post-update `.update_backup` cleanup, and full legacy v1 config cleanup.\n"
         "- **Seamless v1.x -> v2.4 Direct In-Place Upgrade**: Bundled `data_migration.py` inside `VoxLocal-Setup.exe`, safely migrates legacy `VoxLocal.exe` + `src/` + `data/` into `%LOCALAPPDATA%\\VOX`, cleanly replaces stale `_internal/` and Inno Setup entries, and updates Windows Apps & Features without requiring manual uninstall.\n"
         "- **Bulletproof Automatic Call Detection**: Eliminated false meeting triggers from browser developer/docs portals (`developers.zoom.us`, `marketplace.zoom.us`), landing pages, pre-join/waiting rooms, Teams Chat/Calendar tabs, and silent tabs without active microphone calls; consent prompts wait for explicit user approval.\n"
-        "- **Redesigned Meetings Library, 10-Day Trial, In-App Dictation, Dynamic Drawer & Zoom OAuth**: Flat Material 3 dropdown controls, Create/Rename/Delete folders, Comfortable vs Compact density views, 10-day Google trial gating, live dictation in My Notes & Scratchpad, 3-mode Meeting Drawer, and Zoom Calendar OAuth.\n"
         f"\n**Installer Size:** {setup_size:,} bytes ({setup_size/(1024*1024):.1f} MB)  \n"
         f"**Installer SHA-256:** `{setup_sha}`\n"
     )

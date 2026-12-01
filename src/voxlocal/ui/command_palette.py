@@ -273,7 +273,7 @@ class VoxCommandPaletteDialog(QDialog):
 
     def _append_debounced_db_matches(self) -> None:
         query = self._pending_db_query
-        if not query or not self._controller or getattr(self._controller, "_cancel_ask_vox", False):
+        if not query or not self._controller or getattr(self._controller, "_shutting_down", False):
             return
         db = getattr(self._controller, "db", None)
         db_path = getattr(db, "db_path", None) if db is not None else None

@@ -1475,7 +1475,7 @@ class VoxNotetakerDrawer(QWidget):
 
     def _persist_meeting_notes(self) -> None:
         m_id = self._notes_meeting_id or self.current_meeting_id
-        if m_id is None or not self.controller or getattr(self.controller, "_cancel_ask_vox", False):
+        if m_id is None or not self.controller or getattr(self.controller, "_shutting_down", False):
             return
         db = getattr(self.controller, "db", None)
         db_path = getattr(db, "db_path", None) if db is not None else None

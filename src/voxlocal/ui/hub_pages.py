@@ -324,7 +324,7 @@ class HomePage(QWidget):
         self._kpi_saved_val.setText(f"{int(round(saved_min))} min" if saved_min < 120 else f"{saved_min / 60.0:.1f} hr")
 
     def _refresh_upcoming(self, meetings: Optional[List[Any]] = None) -> None:
-        if getattr(self.controller, "_cancel_ask_vox", False):
+        if getattr(self.controller, "_shutting_down", False):
             return
         if meetings is None:
             meetings = []
@@ -476,7 +476,7 @@ class HomePage(QWidget):
     def _refresh_recent_meetings(self) -> None:
         if not hasattr(self, "recent_meetings_lay"):
             return
-        if getattr(self.controller, "_cancel_ask_vox", False):
+        if getattr(self.controller, "_shutting_down", False):
             return
         db = getattr(self.controller, "db", None)
         db_path = getattr(db, "db_path", None) if db is not None else None
@@ -595,7 +595,7 @@ class HomePage(QWidget):
         self.recent_meetings_section.setVisible(True)
 
     def refresh_feed(self, force: bool = False) -> None:
-        if getattr(self.controller, "_cancel_ask_vox", False):
+        if getattr(self.controller, "_shutting_down", False):
             return
         db = getattr(self.controller, "db", None)
         db_path = getattr(db, "db_path", None) if db is not None else None

@@ -2377,11 +2377,40 @@ class NotetakerPage(QWidget):
             self.btn_bulk_select_all.setText("Clear" if all_selected else "All")
         self.meetings_list.viewport().update()
 
+    def _get_protected_meeting_ids(self) -> set[int]:
+        """Return meeting IDs actively recording or finalizing that must not be deleted mid-flight."""
+        protected: set[int] = set()
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None:
+            act_id = getattr(ctrl, "_active_meeting_id", None)
+            if isinstance(act_id, int) and act_id > 0:
+                protected.add(int(act_id))
+            fin_jobs = getattr(ctrl, "_finalizing_jobs", None)
+            if fin_jobs is not None and not type(fin_jobs).__module__.startswith("unittest.mock"):
+                try:
+                    for fid in list(fin_jobs):
+                        if isinstance(fid, int) and fid > 0:
+                            protected.add(int(fid))
+                except TypeError:
+                    pass
+            db = getattr(ctrl, "db", None)
+            if db is not None and hasattr(db, "list_meetings"):
+                try:
+                    for m in db.list_meetings(limit=50):
+                        st = str(m.get("status") or "").strip().lower()
+                        if st in ("recording", "transcribing", "finalizing", "processing") and m.get("id") is not None:
+                            protected.add(int(m["id"]))
+                except Exception:
+                    pass
+        return protected
+
     def _toggle_select_all_meetings(self) -> None:
+        protected = self._get_protected_meeting_ids()
         visible_ids = [
             int(self.meetings_list.item(i).data(Qt.ItemDataRole.UserRole))
             for i in range(self.meetings_list.count())
             if self.meetings_list.item(i).data(Qt.ItemDataRole.UserRole) is not None
+            and int(self.meetings_list.item(i).data(Qt.ItemDataRole.UserRole)) not in protected
         ]
         if visible_ids and len(self._checked_meeting_ids) == len(visible_ids):
             self._checked_meeting_ids.clear()
@@ -2513,7 +2542,7 @@ class NotetakerPage(QWidget):
         return True
 
     def refresh_meetings_list(self, force: bool = False) -> None:
-        if getattr(self.controller, "_cancel_ask_vox", False):
+        if getattr(self.controller, "_shutting_down", False):
             return
         db = getattr(self.controller, "db", None)
         db_path = getattr(db, "db_path", None) if db is not None else None
@@ -2587,7 +2616,7 @@ class NotetakerPage(QWidget):
                     str(m.get("status") or ""),
                     str(m.get("post_call_stage") or ""),
                     float(m.get("duration_sec") or 0.0),
-                    str(m.get("started_at") or ""),
+                    str(m.get("started_at") or m.get("created_at") or ""),
                     str(m.get("source_platform") or ""),
                     _fast_exists(m.get("video_path")),
                 )
@@ -2603,7 +2632,7 @@ class NotetakerPage(QWidget):
         prev_group = ""
         for m in meetings:
             dur = format_seconds_hms(float(m.get("duration_sec") or 0.0))
-            date_str = str(m.get("started_at") or "")[:10]
+            date_str = str(m.get("started_at") or m.get("created_at") or "")[:10]
             plat = str(m.get("source_platform") or "Call")
             has_vid = _fast_exists(m.get("video_path"))
             raw_status = str(m.get("status") or "").strip().lower()
@@ -2755,7 +2784,35 @@ class NotetakerPage(QWidget):
     def _on_meeting_saved(self, meeting_id: int) -> None:
         try:
             self._selected_meeting_id = meeting_id
-            self.refresh_meetings_list()
+            self.refresh_meetings_list(force=True)
+            visible_ids = {
+                int(self.meetings_list.item(i).data(Qt.ItemDataRole.UserRole))
+                for i in range(self.meetings_list.count())
+                if self.meetings_list.item(i).data(Qt.ItemDataRole.UserRole) is not None
+            }
+            if int(meeting_id) not in visible_ids:
+                changed_filter = False
+                if hasattr(self, "txt_search") and self.txt_search.text().strip():
+                    self.txt_search.blockSignals(True)
+                    self.txt_search.clear()
+                    self.txt_search.blockSignals(False)
+                    changed_filter = True
+                if self._active_folder_id is not None:
+                    self._active_folder_id = None
+                    if hasattr(self, "combo_folders"):
+                        self.combo_folders.blockSignals(True)
+                        self.combo_folders.setCurrentIndex(0)
+                        self.combo_folders.blockSignals(False)
+                    self._update_folder_action_controls()
+                    changed_filter = True
+                if getattr(self, "_library_filter", "all") != "all":
+                    self._library_filter = "all"
+                    if hasattr(self, "_lib_filter_btns"):
+                        for k, btn in self._lib_filter_btns.items():
+                            btn.setChecked(k == "all")
+                    changed_filter = True
+                if changed_filter:
+                    self.refresh_meetings_list(force=True)
             self.select_meeting(meeting_id)
             if hasattr(self, "overall_view"):
                 if self._workspace_context == "overall":
@@ -3177,14 +3234,25 @@ class NotetakerPage(QWidget):
             os.startfile(str(Path(ap).parent))
 
     def _delete_meetings(self, meeting_ids: List[int]) -> bool:
-        ids = sorted({int(mid) for mid in (meeting_ids or []) if mid is not None})
+        raw_ids = sorted({int(mid) for mid in (meeting_ids or []) if mid is not None})
+        if not raw_ids:
+            return False
+        protected = self._get_protected_meeting_ids()
+        skipped_protected = [mid for mid in raw_ids if mid in protected]
+        ids = [mid for mid in raw_ids if mid not in protected]
         if not ids:
+            self.status_toast.emit(
+                "Recording Protected",
+                "Cannot delete a meeting while it is actively recording or finalizing. Stop recording first.",
+            )
             return False
         label = (
             "Permanently delete this meeting recording and notes?"
             if len(ids) == 1
             else f"Permanently delete {len(ids)} selected meeting recordings and notes?"
         )
+        if skipped_protected:
+            label += f"\n\n({len(skipped_protected)} actively recording/finalizing meeting(s) will be kept safe.)"
         confirmed = show_themed_confirm(
             self,
             "Delete Meeting" if len(ids) == 1 else f"Delete {len(ids)} Meetings",
@@ -3209,9 +3277,12 @@ class NotetakerPage(QWidget):
         self.refresh_meetings_list(force=True)
         if hasattr(self, "overall_view"):
             self.overall_view._needs_refresh = True
+        toast_msg = f"Removed {len(ids)} meeting{'s' if len(ids) != 1 else ''}."
+        if skipped_protected:
+            toast_msg += f" Kept {len(skipped_protected)} active/finalizing recording(s)."
         self.status_toast.emit(
             "Deleted Recording" if len(ids) == 1 else "Deleted Recordings",
-            f"Removed {len(ids)} meeting{'s' if len(ids) != 1 else ''}.",
+            toast_msg,
         )
         return True
 

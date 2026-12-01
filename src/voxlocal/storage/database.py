@@ -2034,6 +2034,12 @@ class LocalDatabase:
                             pass
         with self._lock, self._connect() as conn:
             with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM rag_chunks WHERE meeting_id = ?", (meeting_id,))
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM knowledge_sources WHERE meeting_id = ?", (meeting_id,))
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM finalization_jobs WHERE meeting_id = ?", (meeting_id,))
+            with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM ask_vox_messages WHERE meeting_id = ?", (meeting_id,))
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM meeting_markers WHERE meeting_id = ?", (meeting_id,))

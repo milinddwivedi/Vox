@@ -3735,10 +3735,19 @@ class AppController(QObject):
                 self.meeting_state_changed.emit("idle", "Meeting stopped")
                 return
 
-            # Recover meeting indexing if ID was missed due to startup exception
+            # Recover meeting indexing if ID was missed or deleted mid-flight
             current_mid = meeting_id
-            if current_mid is None:
+            missing_in_db = False
+            if current_mid is not None and getattr(self, "db", None) is not None:
                 try:
+                    missing_in_db = self.db.get_meeting(current_mid) is None
+                except Exception:
+                    missing_in_db = False
+            if current_mid is None or missing_in_db:
+                try:
+                    if current_mid is not None and missing_in_db:
+                        with self._state_lock:
+                            self._finalizing_jobs.discard(current_mid)
                     current_mid = self.db.create_meeting(
                         title=clean_title,
                         capture_mode=getattr(self.config, "meeting_capture_mode", "both"),
@@ -3748,7 +3757,7 @@ class AppController(QObject):
                     )
                     with self._state_lock:
                         self._finalizing_jobs.add(current_mid, session_cancel_event)
-                    logger.info("Successfully recovered and indexed unindexed meeting #%d", current_mid)
+                    logger.info("Successfully recovered and indexed missing/unindexed meeting #%d", current_mid)
                 except Exception as exc:
                     logger.error("Error creating recovery index for stopped meeting: %s", exc)
 
@@ -5684,6 +5693,10 @@ class AppController(QObject):
                         if sess:
                             self.show_meeting_prompt_popup(sess)
                         self.call_detected.emit(app_name, title)
+                        self.notification_requested.emit(
+                            "Active Call Detected",
+                            f"{title} ({app_name}) — Click Record on VOX FlowBar to start notes.",
+                        )
                     else:
                         target_hwnd = sess.window_hwnd if sess else None
                         ok, msg = self.start_meeting_recording(title=title, target_hwnd=target_hwnd, is_auto_detected=True)

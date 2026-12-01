@@ -12,17 +12,17 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.4.2",
-    "build_number": 242,
+    "version": "2.4.3",
+    "build_number": 243,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
     "arch": "x64",
     "product_name": "VOX \u2014 Local AI Voice Assistant",
-    "release_date": "2026-11-30",
+    "release_date": "2026-12-02",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 227499737,
-    "sha256": "ea9094398f6b1d8d31e44a9be97728edf67c61cf6fd95e6d32288be1fd2abd83",
+    "installer_size_bytes": 227502791,
+    "sha256": "950513d11c5f996627076370b4d961149597ae7fd6749491c5decc2fd1b7616a",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,9 +35,9 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
-      "Audit Reliability & Polish Fixes (v2.4.2): Clean Brief Executive Summary in Follow-Up Emails & Markdown/HTML/TXT exports without legacy MoM metadata leakage, immediate runtime CPU/Vulkan GPU switching for Qwen3.5-4B, honest Vulkan GPU health detection in frozen builds, friendly onboarding component labels, automatic .update_backup cleanup, and retired v1 flag enforcement.",
-      "Seamless v1.x -> v2.4 Direct In-Place Upgrade: Fixed Setup bundling of data_migration.py and v1.x data migration, cleanly clears stale v1 _internal/ files and legacy Inno Setup entries, and updates Windows Installed apps without requiring manual uninstall.",
-      "Bulletproof Automatic Call Detection & Redesigned Meetings Library: Stopped false auto-starts on browser docs portals, pre-join tabs, and silent pages; added Material 3 flat controls, full folder management, Comfortable vs Compact density views, 10-day Google trial, In-App Dictation, Dynamic Drawer & Zoom OAuth."
+      "Consecutive Meetings, Delete Protection & Owner Attribution Fixes (v2.4.3): Fixed left-panel meeting list freezing on cancelled Ask VOX requests, added active recording/finalizing delete guard + automatic recovery on save, unblocked consecutive Microsoft Teams / Zoom floating pill prompts during background finalization (with Windows tray call alerts), and enforced strict muted-user owner attribution & anti-hallucination deadline grounding.",
+      "Audit Reliability & Polish Fixes (v2.4.2): Clean Brief Executive Summary in Follow-Up Emails & Markdown/HTML/TXT exports without legacy MoM metadata leakage, immediate runtime CPU/Vulkan GPU switching for Qwen3.5-4B, honest Vulkan GPU health detection in frozen builds, friendly onboarding component labels, and automatic .update_backup cleanup.",
+      "Seamless v1.x -> v2.4 Direct In-Place Upgrade & Bulletproof Call Detection: Bundled data_migration.py, cleans stale v1 files, stops false triggers on browser docs portals and silent pages, Material 3 flat controls, folder management, 10-day trial, In-App Dictation, Dynamic Drawer & Zoom OAuth."
     ]
   };
 
