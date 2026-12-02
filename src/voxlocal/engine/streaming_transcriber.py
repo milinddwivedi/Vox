@@ -135,6 +135,7 @@ class LiveMeetingStreamingTranscriber:
         self.config = config
 
         self._lock = threading.RLock()
+        self._engine_lock = threading.RLock()
         self._active = False
         self._paused = False
         self._meeting_id: Optional[int] = None
@@ -378,14 +379,15 @@ class LiveMeetingStreamingTranscriber:
             self._paused = False
 
     def _unload_phase2_live_engine(self) -> None:
-        with self._lock:
-            eng = self._phase2_engine
-            self._phase2_engine = None
-        if eng is not None and hasattr(eng, "unload_model"):
-            try:
-                eng.unload_model()
-            except Exception:
-                pass
+        with self._engine_lock:
+            with self._lock:
+                eng = self._phase2_engine
+                self._phase2_engine = None
+            if eng is not None and hasattr(eng, "unload_model"):
+                try:
+                    eng.unload_model()
+                except Exception:
+                    pass
 
     def _fallback_to_whisper(self, reason: str) -> None:
         with self._lock:
@@ -567,7 +569,7 @@ class LiveMeetingStreamingTranscriber:
             self._audio_cursor_sec = max(self._audio_cursor_sec, float(st["cursor_sec"]))
             self._last_flush_cursor_sec = max(self._last_flush_cursor_sec, float(st["cursor_sec"]))
 
-            if sl.size < int(0.05 * TARGET_SAMPLE_RATE):
+            if sl.size < int(0.05 * TARGET_SAMPLE_RATE) and not is_flush:
                 continue
 
             backlog = max(0.0, now_sec - actual_s)
@@ -584,12 +586,16 @@ class LiveMeetingStreamingTranscriber:
                 st["turn_start_sec"] = actual_s
 
             try:
-                res = eng.feed_audio(trk, normalize_speech_audio(sl) if rms >= rms_thresh else sl)
-                if is_flush:
-                    flush_txt = eng.flush_track_stream(trk)
-                    if flush_txt:
-                        res["text"] = flush_txt
-                        res["is_endpoint"] = True
+                with self._engine_lock:
+                    if sl.size > 0:
+                        res = eng.feed_audio(trk, normalize_speech_audio(sl) if rms >= rms_thresh else sl)
+                    else:
+                        res = {"text": "", "is_endpoint": False}
+                    if is_flush:
+                        flush_txt = eng.flush_track_stream(trk)
+                        if flush_txt:
+                            res["text"] = flush_txt
+                            res["is_endpoint"] = True
             except Exception as inf_exc:
                 self._fallback_to_whisper(f"Nemotron incremental inference error: {inf_exc}")
                 return
@@ -707,7 +713,7 @@ class LiveMeetingStreamingTranscriber:
                 self._max_backlog_sec = backlog
 
             max_backlog = float(getattr(self.config, "live_preview_max_backlog_sec", 8.0) or 8.0)
-            if backlog > max_backlog:
+            if backlog > max_backlog and not st["speech_active"]:
                 st["cursor_sec"] = max(c_sec, now_sec - 2.0)
                 st["speech_active"] = False
                 st["turn_start_sec"] = st["cursor_sec"]
@@ -734,13 +740,14 @@ class LiveMeetingStreamingTranscriber:
             if trk == "mic" and 0.0005 < tail_rms < speech_thresh and tail.size:
                 self._mic_low_level_samples += int(tail.size)
 
+            utterance_cap_sec = min(14.0, max(6.0, max_backlog))
             if tail_rms >= speech_thresh:
                 if not st["speech_active"]:
                     st["speech_active"] = True
                     st["turn_start_sec"] = actual_s
                     st["active_partial_mono"] = time.monotonic()
                 st["last_speech_sec"] = now_sec
-                if (now_sec - float(st["turn_start_sec"])) >= 14.0:
+                if (now_sec - float(st["turn_start_sec"])) >= utterance_cap_sec:
                     self._flush_endpointed_track_utterance(eng, trk, spk, actual_s, now_sec, sl)
                     st["cursor_sec"] = now_sec
                     st["speech_active"] = False
@@ -777,7 +784,8 @@ class LiveMeetingStreamingTranscriber:
         vocab = self.db.list_vocabulary(active_only=True) if self.db else []
         t_inf0 = time.monotonic()
         try:
-            res = eng.transcribe_array(audio_slice, vocabulary=vocab, output_script="roman")
+            with self._engine_lock:
+                res = eng.transcribe_array(audio_slice, vocabulary=vocab, output_script="roman")
         except Exception as exc:
             self._fallback_to_whisper(f"{self._live_backend} inference error: {exc}")
             return

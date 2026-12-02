@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -47,10 +48,13 @@ from PyQt6.QtWidgets import (
 
 from voxlocal.core.controller import AppController
 from voxlocal.core.logger import get_logger
-from voxlocal.storage.exporter import TranscriptExporter, format_seconds_hms
+from voxlocal.storage.exporter import TranscriptExporter, format_meeting_local_datetime, format_seconds_hms
 from voxlocal.ui.icons import VectorCompatIconButton, VectorCompatPushButton, get_icon
 from voxlocal.ui.theme import (
+    get_dialog_qss,
     get_html_font_family,
+    get_scrollbar_qss,
+    get_theme_palette,
     get_theme_stylesheet,
     get_theme_tokens,
     get_ui_font,
@@ -747,9 +751,12 @@ class VoxNotetakerDrawer(QWidget):
             return
         title = txt.splitlines()[0][:60].strip() or "Quick Drawer Note"
         try:
+            updated = False
             if self._quick_note_id is not None:
-                self.controller.db.update_note(self._quick_note_id, title=title, content=txt, plain_text=txt)
-            else:
+                updated = bool(
+                    self.controller.db.update_note(self._quick_note_id, title=title, content=txt, plain_text=txt)
+                )
+            if not updated:
                 self._quick_note_id = int(self.controller.db.create_note(title, txt, txt))
             if hasattr(self.controller, "notes_updated"):
                 self.controller.notes_updated.emit()
@@ -841,7 +848,7 @@ class VoxNotetakerDrawer(QWidget):
         if aid is None:
             return
         checked = item.checkState() == Qt.CheckState.Checked
-        new_status = "completed" if checked else "open"
+        new_status = "completed" if checked else "pending"
         try:
             db = self.controller.db
             if hasattr(db, "update_action_item_status"):
@@ -1066,9 +1073,17 @@ class VoxNotetakerDrawer(QWidget):
         self.txt_title.setCursorPosition(0)
         self.txt_title.blockSignals(False)
 
-        # Participants / Title initial pill & Folder pill
+        # Participants / Title initial pill, Date pill & Folder pill
         initials = self._extract_initials_from_title(title)
         self.lbl_avatar_pill.setText(initials)
+        if hasattr(self, "lbl_date_pill"):
+            raw_dt = str(m.get("created_at") or m.get("started_at") or "").strip()
+            tz_str = str(m.get("timezone") or "").strip()
+            dt_label = format_meeting_local_datetime(raw_dt, tz_str) if raw_dt else "Today"
+            self.lbl_date_pill.setText(dt_label or "Today")
+        active_mid = getattr(self.controller, "active_meeting_id", None) if self.controller else None
+        if active_mid is None or int(meeting_id) != int(active_mid):
+            self._elapsed_sec = float(m.get("duration_sec") or 0.0)
         folder_name = str(m.get("folder_name") or "").strip()
         self.btn_folder_pill.setText(folder_name if folder_name else "Add folder")
 
@@ -1410,6 +1425,8 @@ class VoxNotetakerDrawer(QWidget):
             m_id = self.controller.active_meeting_id if self.controller else None
             self._clear_live_transcript(m_id)
             self._display_meeting(m_id)
+        if hasattr(self, "_refresh_dynamic_context_panels"):
+            self._refresh_dynamic_context_panels()
 
     def _on_meeting_tick(
         self,
@@ -1454,6 +1471,8 @@ class VoxNotetakerDrawer(QWidget):
         )
         if ctrl_state not in ("recording", "paused"):
             self._sync_controls_state("idle")
+        if hasattr(self, "_refresh_dynamic_context_panels"):
+            self._refresh_dynamic_context_panels()
 
     def _save_meeting_title(self) -> None:
         m_id = self.current_meeting_id
@@ -1486,6 +1505,11 @@ class VoxNotetakerDrawer(QWidget):
             self._notes_dirty = False
         except Exception as exc:
             logger.warning("Failed persisting drawer notes for meeting %s: %s", m_id, exc)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if not getattr(self, "_notes_dirty", False):
+            self.refresh_from_active_meeting()
 
     def hideEvent(self, event: Any) -> None:
         self.flush_pending_notes()
@@ -1566,7 +1590,13 @@ class VoxNotetakerDrawer(QWidget):
             db.assign_meeting_folder(int(m_id), fid)
             self.btn_folder_pill.setText(fname)
         elif chosen == act_new:
-            new_name, ok = QInputDialog.getText(self, "New Folder", "Folder name:")
+            inp_dlg = QInputDialog(self)
+            inp_dlg.setWindowTitle("New Folder")
+            inp_dlg.setLabelText("Folder name:")
+            inp_dlg.setPalette(get_theme_palette(self._theme))
+            inp_dlg.setStyleSheet(get_dialog_qss(self._theme))
+            ok = inp_dlg.exec() == QDialog.DialogCode.Accepted
+            new_name = inp_dlg.textValue()
             if ok and new_name and new_name.strip():
                 fid = db.create_folder(new_name.strip())
                 db.assign_meeting_folder(int(m_id), fid)
@@ -1582,7 +1612,7 @@ class VoxNotetakerDrawer(QWidget):
         act_export = menu.addAction("Export Markdown...")
         chosen = menu.exec(self.btn_more.mapToGlobal(self.btn_more.rect().bottomLeft()))
         if chosen == act_studio and self.on_open_meeting_studio:
-            self.on_open_meeting_studio()
+            self._open_current_in_studio()
         elif chosen == act_speakers:
             self._on_manage_speakers()
         elif chosen == act_copy_sum:
@@ -1604,13 +1634,13 @@ class VoxNotetakerDrawer(QWidget):
         elif chosen == act_tx:
             self._copy_meeting_transcript()
         elif chosen == act_studio and self.on_open_meeting_studio:
-            self.on_open_meeting_studio()
+            self._open_current_in_studio()
         elif chosen == act_export:
             self._export_meeting_markdown()
 
     def _on_manage_speakers(self) -> None:
         if self.on_open_meeting_studio:
-            self.on_open_meeting_studio()
+            self._open_current_in_studio()
 
     def _on_anchor_clicked(self, url) -> None:
         link = url.toString()
@@ -1885,6 +1915,7 @@ class VoxNotetakerDrawer(QWidget):
                 padding: 4px 14px;
                 font-size: 12.5px;
             }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
         self._refresh_drawer_icons()

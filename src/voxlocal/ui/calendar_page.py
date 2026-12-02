@@ -47,6 +47,14 @@ def _strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _as_local(dt: Optional[datetime]) -> datetime:
+    if dt is None:
+        return datetime.now().astimezone()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).astimezone()
+    return dt.astimezone()
+
+
 def _provider_display_info(provider_type: str) -> Tuple[str, str]:
     pt = (provider_type or "").lower()
     mapping = {
@@ -1304,9 +1312,9 @@ class CalendarPage(QWidget):
         except Exception:
             ok = copy_to_clipboard_win32(txt)
         if ok:
-            self.status_toast.emit("Copied Daily Executive Briefing to clipboard!", "success")
+            self.status_toast.emit("Calendar", "Copied Daily Executive Briefing to clipboard.")
         else:
-            self.status_toast.emit("Failed copying briefing to clipboard.", "error")
+            self.status_toast.emit("Calendar", "Failed copying briefing to clipboard.")
 
     def _on_account_filter_changed(self, _idx: int) -> None:
         self._selected_account_filter = str(self.cmb_account_filter.currentData() or "")
@@ -1581,10 +1589,10 @@ class CalendarPage(QWidget):
         else:
             self.lbl_kpi_health_sub.setText(_format_last_sync(health.get("last_sync_at")))
 
-        # Spotlight next upcoming or currently live meeting
+        # Spotlight next upcoming or currently live meeting (never surface ended meetings)
         now_local = datetime.now().astimezone()
-        candidates = [m for m in meetings if m.local_end_time >= now_local]
-        nxt = candidates[0] if candidates else (meetings[0] if meetings else None)
+        candidates = [m for m in meetings if _as_local(m.local_end_time) >= now_local]
+        nxt = candidates[0] if candidates else None
         self._current_spotlight = nxt
 
         if nxt is None:
@@ -2504,13 +2512,13 @@ class CalendarPage(QWidget):
         self.refresh()
 
     def _on_account_connected(self, msg: str) -> None:
-        self.status_toast.emit(msg or "Calendar connected.", "success")
+        self.status_toast.emit("Calendar Connected", msg or "Calendar connected.")
         self.refresh()
 
     def _open_calendar_picker(self, account: Dict[str, Any]) -> None:
         dlg = CalendarSelectionDialog(self.controller, account, theme=self._theme, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.status_toast.emit("Calendar selection updated. Syncing events...", "info")
+            self.status_toast.emit("Calendars Updated", "Calendar selection updated. Syncing events...")
             self.refresh()
 
     def _open_meeting_details(self, meeting: CalendarMeeting, recording_id: Optional[int]) -> None:
@@ -2524,13 +2532,13 @@ class CalendarPage(QWidget):
     def _on_sync_all_clicked(self) -> None:
         if hasattr(self.controller, "sync_all_calendars"):
             self.controller.sync_all_calendars(force=True)
-            self.status_toast.emit("Syncing all connected calendars...", "info")
+            self.status_toast.emit("Calendar Sync", "Syncing all connected calendars...")
             QTimer.singleShot(350, self.refresh)
 
     def _on_sync_account(self, account_id: str) -> None:
         if hasattr(self.controller, "sync_calendar_account"):
             self.controller.sync_calendar_account(account_id)
-            self.status_toast.emit("Syncing calendar account...", "info")
+            self.status_toast.emit("Calendar Sync", "Syncing calendar account...")
             QTimer.singleShot(350, self.refresh)
 
     def _on_reconnect_account(self, account_id: str, provider_type: str) -> None:
@@ -2541,8 +2549,8 @@ class CalendarPage(QWidget):
         if hasattr(self.controller, "set_calendar_account_enabled"):
             self.controller.set_calendar_account_enabled(account_id, enabled)
             self.status_toast.emit(
+                "Calendar Account",
                 "Account resumed and syncing." if enabled else "Account synchronization paused.",
-                "info",
             )
             self.refresh()
 
@@ -2556,18 +2564,18 @@ class CalendarPage(QWidget):
         )
         if reply == QMessageBox.StandardButton.Yes and hasattr(self.controller, "disconnect_calendar_account"):
             self.controller.disconnect_calendar_account(account_id)
-            self.status_toast.emit(f"Removed {display_name}.", "info")
+            self.status_toast.emit("Calendar Removed", f"Removed {display_name}.")
             self.refresh()
 
     def _on_join_meeting(self, meeting: CalendarMeeting) -> None:
         if hasattr(self.controller, "start_meeting_from_calendar"):
             ok, msg = self.controller.start_meeting_from_calendar(meeting)
-            self.status_toast.emit(msg, "info" if ok else "error")
+            self.status_toast.emit("Join Meeting" if ok else "Calendar Join Error", msg)
 
     def _on_prepare_notetaker(self, meeting: CalendarMeeting) -> None:
         if hasattr(self.controller, "prepare_notetaker_for_meeting"):
             ok, msg = self.controller.prepare_notetaker_for_meeting(meeting, start_recording=False)
-            self.status_toast.emit(msg, "success" if ok else "info")
+            self.status_toast.emit("Notetaker Ready" if ok else "Notetaker", msg)
         self.prepare_notetaker_requested.emit(meeting)
 
     def _on_spotlight_join(self) -> None:

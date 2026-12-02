@@ -208,9 +208,21 @@ class LocalKnowledgeStore:
                 return 0
             segs = meeting.get("segments") or self.db.get_meeting_segments(meeting_id)
             if not segs:
+                if hasattr(self.db, "replace_meeting_rag_chunks"):
+                    self.db.replace_meeting_rag_chunks(
+                        meeting_id=int(meeting_id),
+                        meeting_title=str(meeting.get("title") or f"Meeting #{meeting_id}"),
+                        chunks=[],
+                    )
                 return 0
             windows = _build_chunk_windows(segs)
             if not windows:
+                if hasattr(self.db, "replace_meeting_rag_chunks"):
+                    self.db.replace_meeting_rag_chunks(
+                        meeting_id=int(meeting_id),
+                        meeting_title=str(meeting.get("title") or f"Meeting #{meeting_id}"),
+                        chunks=[],
+                    )
                 return 0
 
             emb_matrix = self.embedder.embed_texts([w["text"] for w in windows])
@@ -437,10 +449,15 @@ class LocalKnowledgeStore:
         else:
             self.ensure_meetings_indexed(limit=15)
 
+        _query_stopwords = {
+            "what", "when", "where", "which", "about", "were", "with", "from", "that", "this",
+            "have", "does", "did", "said", "talked", "the", "and", "for", "are", "was", "our",
+            "you", "your", "can", "all", "not", "but", "how", "why", "who", "any", "has", "had",
+        }
         q_tokens = {
             w.lower()
-            for w in re.findall(r"[a-zA-Z0-9_-]{2,}", q)
-            if w.lower() not in {"what", "when", "where", "which", "about", "were", "with", "from", "that", "this", "have", "does", "did", "said", "talked"}
+            for w in re.findall(r"[^\W_]{2,}", q, re.UNICODE)
+            if w.lower() not in _query_stopwords
         }
 
         # 1. BM25 / FTS5 lexical candidates
@@ -482,10 +499,11 @@ class LocalKnowledgeStore:
         for rank, (cid, sim) in enumerate(vec_hits, 1):
             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (50.0 + rank)) + max(0.0, sim) * 0.02
 
-        # Include lexical exact token overlap if FTS yielded few hits
+        # Include lexical exact token overlap (word-boundary safe) if FTS yielded few hits
+        tok_pats = [re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)") for tok in q_tokens]
         for cid, row in chunk_by_id.items():
             txt_low = str(row.get("text") or "").lower()
-            ov = sum(1 for tok in q_tokens if tok in txt_low) if q_tokens else 0
+            ov = sum(1 for pat in tok_pats if pat.search(txt_low)) if tok_pats else 0
             if ov > 0:
                 rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 0.015 * ov
 

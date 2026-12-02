@@ -383,8 +383,21 @@ class _Track:
         clamped_end = min(end, self.total)
         if clamped_end <= actual_start or not self.ring:
             return np.zeros(0, dtype=np.float32), actual_start
-        joined = np.concatenate(list(self.ring))
-        slice_data = joined[actual_start - self.ring_start : clamped_end - self.ring_start].copy()
+        parts: List[np.ndarray] = []
+        pos = self.ring_start
+        for blk in self.ring:
+            blk_end = pos + blk.size
+            if blk_end > actual_start and pos < clamped_end:
+                s0 = max(0, actual_start - pos)
+                s1 = min(blk.size, clamped_end - pos)
+                if s1 > s0:
+                    parts.append(blk[s0:s1])
+            pos = blk_end
+            if pos >= clamped_end:
+                break
+        if not parts:
+            return np.zeros(0, dtype=np.float32), actual_start
+        slice_data = parts[0].copy() if len(parts) == 1 else np.concatenate(parts)
         return slice_data, actual_start
 
     def close(self) -> None:
@@ -399,6 +412,7 @@ class _Track:
 class MeetingRecorder:
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._cb_lock = threading.Lock()
         self._state = "idle"  # idle | recording | paused
         self._mode = "both"
         self._pa: Optional[pyaudio.PyAudio] = None
@@ -421,6 +435,7 @@ class MeetingRecorder:
         self._resume_ts = 0.0
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._teardown_thread: Optional[threading.Thread] = None
         self.mic_gain: float = 1.0
 
         # Real-time microphone conditioning state (85Hz rumble filter + noise expander)
@@ -552,7 +567,7 @@ class MeetingRecorder:
                 if self._state == "recording" and data:
                     self._input_monitor.record_callback("mic")
                     pcm = np.frombuffer(data, dtype=np.int16).copy()
-                    with self._lock:
+                    with self._cb_lock:
                         if len(self._mic_q) < 200:
                             self._mic_q.append(pcm)
                 return (None, pyaudio.paContinue)
@@ -588,7 +603,7 @@ class MeetingRecorder:
                         if self._state == "recording" and data:
                             self._input_monitor.record_callback("system")
                             pcm = np.frombuffer(data, dtype=np.int16).copy()
-                            with self._lock:
+                            with self._cb_lock:
                                 q = self._sys_q.get(i)
                                 if q is not None and len(q) < 200:
                                     q.append(pcm)
@@ -630,7 +645,7 @@ class MeetingRecorder:
             self._state = "recording"
             return True
 
-    def stop(self, preserve_separate_tracks: bool = True) -> Optional[MeetingRecordingResult]:
+    def stop(self, preserve_separate_tracks: bool = True, defer_mix: bool = False) -> Optional[MeetingRecordingResult]:
         with self._lock:
             if self._state == "idle":
                 return None
@@ -659,6 +674,19 @@ class MeetingRecorder:
 
         assert self._out_dir is not None
         mixed_path = self._out_dir / "meeting_mixed.wav"
+
+        if not defer_mix:
+            has_audio_track = (
+                (mic_path is not None and mic_path.exists() and mic_path.stat().st_size > 44)
+                or (sys_path is not None and sys_path.exists() and sys_path.stat().st_size > 44)
+            )
+            if has_audio_track:
+                try:
+                    dur_calc = _write_mixed(mic_path, sys_path, mixed_path)
+                    if dur_calc > 0:
+                        duration = max(duration, dur_calc)
+                except Exception as mix_exc:
+                    logger.warning("Failed synchronous mix on stop: %s", mix_exc)
 
         # Initialize empty valid 16kHz mono WAV header (<0.2ms) so path exists cleanly for immediate inspection
         if not mixed_path.exists():
@@ -723,8 +751,10 @@ class MeetingRecorder:
     # ------------------------------------------------------------------
     def _drain_locked(self, final: bool = False) -> None:
         if self._mic and self._mic_rs:
-            chunk = self._mic_rs.process(np.concatenate(self._mic_q)) if self._mic_q else np.zeros(0, np.float32)
-            self._mic_q.clear()
+            with self._cb_lock:
+                raw_mic = list(self._mic_q)
+                self._mic_q.clear()
+            chunk = self._mic_rs.process(np.concatenate(raw_mic)) if raw_mic else np.zeros(0, np.float32)
             if final:
                 chunk = np.concatenate([chunk, self._mic_rs.flush()])
             if chunk.size > 0:
@@ -758,10 +788,13 @@ class MeetingRecorder:
         if self._sys:
             parts = []
             for dev, _ in self._loop_streams:
-                q = self._sys_q.get(dev.index) or []
+                with self._cb_lock:
+                    q = self._sys_q.get(dev.index)
+                    raw_sys = list(q) if q else []
+                    if q is not None:
+                        q.clear()
                 rs = self._sys_rs[dev.index]
-                out = rs.process(np.concatenate(q)) if q else np.zeros(0, np.float32)
-                q.clear()
+                out = rs.process(np.concatenate(raw_sys)) if raw_sys else np.zeros(0, np.float32)
                 if final:
                     out = np.concatenate([out, rs.flush()])
                 if out.size and float(np.max(np.abs(out))) > 1e-4:
@@ -787,42 +820,45 @@ class MeetingRecorder:
 
     def _sync_loop(self) -> None:
         while not self._stop_evt.wait(0.15):
-            with self._lock:
-                if self._state == "idle":
-                    break
-                is_paused = self._state != "recording"
-                if not is_paused:
-                    self._drain_locked()
-                    elapsed = self._elapsed + (time.perf_counter() - self._resume_ts)
-                    self._pad_locked(elapsed)
-                else:
-                    elapsed = self._elapsed
-                mic_ok = bool(self._mic_stream and self._mic_stream.is_active())
-                sys_ok = any(st.is_active() for _, st in self._loop_streams)
-                ml = self._mic.level if self._mic else 0.0
-                sl = self._sys.level if self._sys else 0.0
+            try:
+                with self._lock:
+                    if self._state == "idle":
+                        break
+                    is_paused = self._state != "recording"
+                    if not is_paused:
+                        self._drain_locked()
+                        elapsed = self._elapsed + (time.perf_counter() - self._resume_ts)
+                        self._pad_locked(elapsed)
+                    else:
+                        elapsed = self._elapsed
+                    mic_ok = bool(self._mic_stream and self._mic_stream.is_active())
+                    sys_ok = any(st.is_active() for _, st in self._loop_streams)
+                    ml = self._mic.level if self._mic else 0.0
+                    sl = self._sys.level if self._sys else 0.0
 
-            health_warnings = self._input_monitor.heartbeat_tick(
-                elapsed_sec=elapsed,
-                mic_active=mic_ok,
-                sys_active=sys_ok,
-                is_paused=is_paused,
-            )
-            low_mic_msg = self._input_monitor.evaluate_low_mic_warning(elapsed)
-            if low_mic_msg:
-                health_warnings.append(low_mic_msg)
-            for warn_msg in health_warnings:
-                logger.warning("%s", warn_msg)
-                if self.on_device_warning:
+                health_warnings = self._input_monitor.heartbeat_tick(
+                    elapsed_sec=elapsed,
+                    mic_active=mic_ok,
+                    sys_active=sys_ok,
+                    is_paused=is_paused,
+                )
+                low_mic_msg = self._input_monitor.evaluate_low_mic_warning(elapsed)
+                if low_mic_msg:
+                    health_warnings.append(low_mic_msg)
+                for warn_msg in health_warnings:
+                    logger.warning("%s", warn_msg)
+                    if self.on_device_warning:
+                        try:
+                            self.on_device_warning(warn_msg)
+                        except Exception:
+                            pass
+                if self.on_status_tick:
                     try:
-                        self.on_device_warning(warn_msg)
+                        self.on_status_tick(elapsed, ml, sl, mic_ok, sys_ok)
                     except Exception:
                         pass
-            if self.on_status_tick:
-                try:
-                    self.on_status_tick(elapsed, ml, sl, mic_ok, sys_ok)
-                except Exception:
-                    pass
+            except Exception as sync_exc:
+                logger.warning("MeetingRecorder sync loop transient error: %s", sync_exc)
 
     def _close_streams(self, synchronous: bool = False) -> None:
         with self._lock:
@@ -832,6 +868,7 @@ class MeetingRecorder:
             self._loop_streams = []
             pa = self._pa
             self._pa = None
+            prev_td = self._teardown_thread
 
         def _do_close():
             for st in streams:
@@ -853,9 +890,14 @@ class MeetingRecorder:
                     pass
 
         if synchronous:
+            if prev_td and prev_td.is_alive():
+                prev_td.join(timeout=1.5)
             _do_close()
         else:
-            threading.Thread(target=_do_close, name="MeetingStreamTeardown", daemon=True).start()
+            td = threading.Thread(target=_do_close, name="MeetingStreamTeardown", daemon=True)
+            with self._lock:
+                self._teardown_thread = td
+            td.start()
 
     def _write_mixed(
         self,

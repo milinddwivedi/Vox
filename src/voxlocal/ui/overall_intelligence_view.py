@@ -149,6 +149,7 @@ class VoxOverallIntelligenceView(QWidget):
             ("Zoom", "Zoom"),
             ("Google Meet", "Google Meet"),
             ("Desktop App", "Desktop App"),
+            ("Ad-hoc Meeting", "Meeting"),
         ):
             self.combo_platform.addItem(label, val)
         self.combo_platform.currentIndexChanged.connect(self.refresh_data)
@@ -419,6 +420,8 @@ class VoxOverallIntelligenceView(QWidget):
         elif idx == 2:
             self._render_decisions()
         elif idx == 3 and hasattr(self, "global_knowledge_tab"):
+            if hasattr(self.global_knowledge_tab, "set_scope_meeting_ids"):
+                self.global_knowledge_tab.set_scope_meeting_ids(self._filtered_ids)
             self.global_knowledge_tab.refresh_items()
 
     def showEvent(self, event: Any) -> None:
@@ -458,11 +461,20 @@ class VoxOverallIntelligenceView(QWidget):
                         self.combo_folder.addItem(f"Folder: {f['name']}", f["id"])
         except Exception:
             pass
+        matched = False
         for i in range(self.combo_folder.count()):
             if self.combo_folder.itemData(i) == cur:
                 self.combo_folder.setCurrentIndex(i)
+                matched = True
                 break
+        if not matched:
+            self.combo_folder.setCurrentIndex(0)
         self.combo_folder.blockSignals(False)
+        if cur is not None and not matched:
+            if self.isVisible():
+                self.refresh_data()
+            else:
+                self._needs_refresh = True
 
     def reset_filters(self) -> None:
         self.combo_date.blockSignals(True)
@@ -547,6 +559,8 @@ class VoxOverallIntelligenceView(QWidget):
         elif cur_idx == 2:
             self._render_decisions()
         elif cur_idx == 3 and hasattr(self, "global_knowledge_tab"):
+            if hasattr(self.global_knowledge_tab, "set_scope_meeting_ids"):
+                self.global_knowledge_tab.set_scope_meeting_ids(self._filtered_ids)
             self.global_knowledge_tab.refresh_items()
 
     def _update_kpis(self, snap: Dict[str, Any]) -> None:
@@ -729,7 +743,7 @@ class VoxOverallIntelligenceView(QWidget):
             chk = QCheckBox()
             chk.setChecked(str(a.get("status") or "").lower() == "completed")
             aid = int(a["id"])
-            chk.toggled.connect(lambda _c, item_id=aid: self._toggle_action(item_id))
+            chk.toggled.connect(lambda checked, item_id=aid: self._toggle_action(item_id, checked))
             rl.addWidget(chk)
 
             txt_col = QVBoxLayout()
@@ -785,9 +799,12 @@ class VoxOverallIntelligenceView(QWidget):
             btn_more.clicked.connect(_load_more_actions)
             self.actions_list_layout.insertWidget(len(visible_rows), btn_more)
 
-    def _toggle_action(self, item_id: int) -> None:
+    def _toggle_action(self, item_id: int, checked: Optional[bool] = None) -> None:
         if self.db and hasattr(self.db, "toggle_action_item_status"):
-            self.db.toggle_action_item_status(item_id)
+            if checked is None:
+                self.db.toggle_action_item_status(item_id)
+            else:
+                self.db.toggle_action_item_status(item_id, new_status=("completed" if checked else "pending"))
             self.refresh_data()
 
     def _set_decision_filter(self, key: str) -> None:
@@ -884,11 +901,13 @@ class VoxOverallIntelligenceView(QWidget):
             res = self.engine.compare_meetings(int(id_a), int(id_b))
             md = str(res.get("comparison_markdown") or res.get("markdown") or res.get("summary") or "Comparison complete.")
             t = get_theme_tokens(self.theme)
+            lbl_a = html.escape(self.combo_cmp_a.currentText() or f"Meeting #{int(id_a)}")
+            lbl_b = html.escape(self.combo_cmp_b.currentText() or f"Meeting #{int(id_b)}")
             hdr = (
                 f'<div style="margin-bottom:8px;">'
-                f'<a href="meeting:{int(id_a)}:0.0" style="color:{t["accent_fathom"]};font-weight:700;text-decoration:none;">Open Earlier Meeting →</a>'
+                f'<a href="meeting:{int(id_a)}:0.0" style="color:{t["accent_fathom"]};font-weight:700;text-decoration:none;">Open {lbl_a} →</a>'
                 f' &nbsp;&nbsp;|&nbsp;&nbsp; '
-                f'<a href="meeting:{int(id_b)}:0.0" style="color:{t["accent_fathom"]};font-weight:700;text-decoration:none;">Open Later Meeting →</a>'
+                f'<a href="meeting:{int(id_b)}:0.0" style="color:{t["accent_fathom"]};font-weight:700;text-decoration:none;">Open {lbl_b} →</a>'
                 f'</div>'
             )
             self.compare_browser.setHtml(hdr + render_safe_markdown_html(md, theme=self.theme))

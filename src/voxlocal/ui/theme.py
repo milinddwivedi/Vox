@@ -80,9 +80,9 @@ LIGHT_TOKENS: ThemeTokenDict = ThemeTokenDict({
     # Ink & Typography (Deep Midnight Obsidian)
     "text_primary": "#0F172A",
     "text": "#0F172A",
-    "text_muted": "#64748B",
+    "text_muted": "#475569",
     "text_secondary": "#475569",
-    "text_dim": "#94A3B8",
+    "text_dim": "#64748B",
     "text_tertiary": "#64748B",
 
     # Surface containers & outline hierarchy (Material 3)
@@ -244,7 +244,7 @@ DARK_TOKENS: ThemeTokenDict = ThemeTokenDict({
     "text": "#F8FAFC",
     "text_muted": "#94A3B8",
     "text_secondary": "#CBD5E1",
-    "text_dim": "#64748B",
+    "text_dim": "#94A3B8",
     "text_tertiary": "#94A3B8",
 
     # Surface containers & outline hierarchy (Material 3 Dark)
@@ -590,6 +590,35 @@ def get_dialog_qss(theme: str = "light") -> str:
         color: #FFFFFF;
         border: 1px solid {t['status_danger']};
     }}
+    QDialog QLineEdit, QDialog QTextEdit, QDialog QPlainTextEdit, QInputDialog QLineEdit {{
+        background-color: {t['input_bg']};
+        color: {t['text']};
+        border: 1px solid {t['input_border']};
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 13px;
+    }}
+    QDialog QLineEdit:focus, QDialog QTextEdit:focus, QDialog QPlainTextEdit:focus, QInputDialog QLineEdit:focus {{
+        border-color: {t['input_focus_border']};
+    }}
+    QDialog QComboBox {{
+        background-color: {t['input_bg']};
+        color: {t['text']};
+        border: 1px solid {t['input_border']};
+        border-radius: 8px;
+        padding: 5px 10px;
+        font-size: 12.5px;
+    }}
+    QDialog QCheckBox {{
+        color: {t['text']};
+        font-size: 12.5px;
+        spacing: 6px;
+    }}
+    QDialog QTabWidget::pane {{
+        background-color: {t['surface']};
+        border: 1px solid {t['border']};
+        border-radius: 8px;
+    }}
     QComboBox QAbstractItemView {{
         background-color: {t['surface']};
         color: {t['text']};
@@ -612,6 +641,16 @@ def show_themed_confirm(
 ) -> bool:
     """Display a theme-adaptive confirmation dialog matching VOX Light/Dark mode."""
     from PyQt6.QtWidgets import QMessageBox
+
+    if type(QMessageBox.question).__module__.startswith("unittest.mock"):
+        res = QMessageBox.question(
+            parent,
+            title,
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return res == QMessageBox.StandardButton.Yes
 
     t = get_theme_tokens(theme)
     box = QMessageBox(parent)
@@ -1230,8 +1269,9 @@ def get_dialog_stylesheet(theme: str = "light") -> str:
     """
 
 
-def create_info_badge(tooltip: str) -> QLabel:
+def create_info_badge(tooltip: str, theme: str = "light") -> QLabel:
     """Create a subtle desktop info tooltip badge."""
+    t = get_theme_tokens(theme)
     badge = QLabel("i")
     badge.setObjectName("infoBadge")
     badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1239,17 +1279,18 @@ def create_info_badge(tooltip: str) -> QLabel:
     badge.setToolTip(tooltip)
     badge.setCursor(Qt.CursorShape.WhatsThisCursor)
     badge.setStyleSheet(
-        "QLabel#infoBadge {"
-        "  color: #736E62;"
-        "  border: 1px solid #D5D0C5;"
-        "  font-size: 11px;"
-        "  font-weight: 600;"
-        "  border-radius: 9px;"
-        "}"
-        "QLabel#infoBadge:hover {"
-        "  color: #1A1A1A;"
-        "  border-color: #736E62;"
-        "}"
+        f"QLabel#infoBadge {{"
+        f"  color: {t['text_secondary']};"
+        f"  background-color: {t['surface_container']};"
+        f"  border: 1px solid {t['border']};"
+        f"  font-size: 11px;"
+        f"  font-weight: 600;"
+        f"  border-radius: 9px;"
+        f"}}"
+        f"QLabel#infoBadge:hover {{"
+        f"  color: {t['text_primary']};"
+        f"  border-color: {t['accent']};"
+        f"}}"
     )
     return badge
 

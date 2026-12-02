@@ -45,30 +45,48 @@ def _compact_transcript_lines(segments: List[Dict[str, Any]], max_words: int = 1
     if len(words) <= max_words:
         return full
 
-    # Stratified head + cue-preserving middle + tail for > 2-hour transcripts
+    # Stratified 35% head + 30% cue-preserving middle + 35% tail for > 2-hour transcripts
     n = len(lines)
-    h_end = max(1, int(n * 0.28))
-    t_start = min(n - 1, int(n * 0.72))
+    head_budget = max(1, int(max_words * 0.35))
+    tail_budget = max(1, int(max_words * 0.35))
+    head_lines: List[str] = []
+    head_words = 0
+    for ln in lines[: max(1, int(n * 0.35))]:
+        lw = len(ln.split())
+        if head_words + lw > head_budget and head_lines:
+            break
+        head_lines.append(ln)
+        head_words += lw
+
+    tail_lines_rev: List[str] = []
+    tail_words = 0
+    h_idx_end = len(head_lines)
+    t_slice_start = max(h_idx_end, n - max(1, int(n * 0.35)))
+    for ln in reversed(lines[t_slice_start:]):
+        lw = len(ln.split())
+        if tail_words + lw > tail_budget and tail_lines_rev:
+            break
+        tail_lines_rev.append(ln)
+        tail_words += lw
+    tail_lines = list(reversed(tail_lines_rev))
+    t_idx_start = n - len(tail_lines)
+
     cue_pat = re.compile(
         r"\b(decided|agreed|approved|confirmed|will|action|deadline|follow up|risk|blocker|issue|\?)\b",
         re.IGNORECASE,
     )
-    mid = [
-        ln for i, ln in enumerate(lines[h_end:t_start], h_end)
-        if cue_pat.search(ln) or (i % 2 == 0)
-    ]
-    head_lines = lines[:h_end]
-    tail_lines = lines[t_start:]
-    fixed_words = len("\n".join(head_lines).split()) + len("\n".join(tail_lines).split()) + 8
-    rem_budget = max(0, max_words - fixed_words)
+    mid_region = lines[h_idx_end:t_idx_start]
+    mid_cues = [ln for ln in mid_region if cue_pat.search(ln)]
+    mid_others = [ln for ln in mid_region if not cue_pat.search(ln)]
+    mid_budget = max(0, max_words - head_words - tail_words - 12)
     kept_mid: List[str] = []
     mid_words = 0
-    for ln in mid:
-        w = len(ln.split())
-        if mid_words + w > rem_budget:
-            break
+    for ln in mid_cues + mid_others[::2]:
+        lw = len(ln.split())
+        if mid_words + lw > mid_budget:
+            continue
         kept_mid.append(ln)
-        mid_words += w
+        mid_words += lw
 
     combined = (
         "\n".join(head_lines)
@@ -77,18 +95,6 @@ def _compact_transcript_lines(segments: List[Dict[str, Any]], max_words: int = 1
         + "\n\n[... concluding section ...]\n\n"
         + "\n".join(tail_lines)
     )
-    c_words = combined.split()
-    if len(c_words) > max_words:
-        # Preserve newlines while trimming excess lines proportionally from head/tail if extreme
-        trimmed: List[str] = []
-        w_cnt = 0
-        for ln in combined.splitlines():
-            lw = len(ln.split())
-            if w_cnt + lw > max_words and trimmed:
-                break
-            trimmed.append(ln)
-            w_cnt += lw
-        combined = "\n".join(trimmed)
     return combined
 
 
@@ -233,22 +239,43 @@ class LocalLLMEngine:
                 tel["prompt_tokens"] = usage.get("prompt_tokens")
                 tel["constrained_decoding_used"] = bool(usage.get("constrained_decoding_used", False))
                 tel["schema_fallback_reason"] = str(usage.get("schema_fallback_reason") or "")
+            best_partial: Optional[Dict[str, Any]] = None
+            finish_reason = str((usage or {}).get("finish_reason") or "").strip().lower()
+            is_truncated = finish_reason == "length"
             if not raw:
                 continue
             raw_clean = _strip_think_blocks(raw).strip()
             try:
                 direct = json.loads(raw_clean)
-                if isinstance(direct, dict) and any(k in direct for k in required_keys):
-                    tel["raw_json_valid"] = True
-                    tel["post_repair_valid"] = True
-                    return self._sanitize_semantic_mom(direct), tel
+                if isinstance(direct, dict):
+                    has_all = all(k in direct for k in required_keys)
+                    has_any = any(k in direct for k in required_keys)
+                    if has_all and not (attempt == 1 and is_truncated):
+                        tel["raw_json_valid"] = True
+                        tel["post_repair_valid"] = True
+                        return self._sanitize_semantic_mom(direct), tel
+                    if has_any:
+                        best_partial = self._sanitize_semantic_mom(direct)
+                        if attempt == 2:
+                            tel["raw_json_valid"] = True
+                            tel["post_repair_valid"] = True
+                            return best_partial, tel
             except Exception:
                 pass
             parsed = self._parse_json_safely(raw_clean)
-            if isinstance(parsed, dict) and any(k in parsed for k in required_keys):
-                tel["post_repair_valid"] = True
-                tel["repaired_used"] = True
-                return parsed, tel
+            if isinstance(parsed, dict):
+                has_all = all(k in parsed for k in required_keys)
+                has_any = any(k in parsed for k in required_keys)
+                if has_all and not (attempt == 1 and is_truncated):
+                    tel["post_repair_valid"] = True
+                    tel["repaired_used"] = True
+                    return parsed, tel
+                if has_any:
+                    best_partial = parsed
+                    if attempt == 2:
+                        tel["post_repair_valid"] = True
+                        tel["repaired_used"] = True
+                        return best_partial, tel
         return None, tel
 
     @staticmethod
@@ -362,6 +389,7 @@ class LocalLLMEngine:
             "STRICT QUALITY RULES:\n"
             "- Write as a senior chief of staff for someone who missed the meeting — NEVER copy raw transcript lines, speaker prefixes, greetings ('Hi Amar', 'Good morning', 'How are you'), or [MM:SS] timestamps into prose.\n"
             "- NEVER invent deadlines or timeframes (like 'by end of week') that were not explicitly spoken in the transcript.\n"
+            "- suggested_title: a crisp 3-7 word topic title describing the true focus of this call (NEVER generic like 'Zoom Meeting', 'Microsoft Teams', or 'Meeting Notes').\n"
             "- brief_summary: 2-3 crisp sentences (~55-90 words) summarizing the core purpose, key agreements, and primary outcome.\n"
             "- detailed_summary: 2-4 richer editorial paragraphs (~160-320 words, always deeper than brief_summary) covering context, key discussions, decisions made, risks raised, and next steps — 100% synthesized, never stitched conversation quotes.\n"
             "- key_discussion_points: 3-6 concise factual takeaways written clearly from the reader's perspective (no greetings, no timestamps, no 'Speaker said' framing).\n"
@@ -813,18 +841,23 @@ class LocalLLMEngine:
                     owner_s = str(raw_owner).strip() if raw_owner is not None else ""
                     a["owner"] = None if owner_s.lower() in _NULL_FIELD_TOKENS else owner_s
 
-                    raw_due = a.get("due_date")
+                    raw_due = a.get("due_date") if a.get("due_date") is not None else a.get("due_date_text")
                     due_s = str(raw_due).strip() if raw_due is not None else ""
-                    a["due_date"] = None if due_s.lower() in _NULL_FIELD_TOKENS else due_s
+                    due_val = None if due_s.lower() in _NULL_FIELD_TOKENS else due_s
+                    a["due_date"] = due_val
+                    raw_due_txt = a.get("due_date_text")
+                    due_txt_s = str(raw_due_txt).strip() if raw_due_txt is not None else ""
+                    a["due_date_text"] = due_val if due_txt_s.lower() in _NULL_FIELD_TOKENS else due_txt_s
 
                     raw_prio = a.get("priority")
                     prio_s = str(raw_prio).strip().capitalize() if raw_prio is not None else ""
                     a["priority"] = prio_s if prio_s in ("High", "Medium", "Low") else None
 
-                    ctype = str(a.get("commitment_type") or ("confirmed_commitment" if a["owner"] else "suggested_action")).strip().lower()
+                    ctype = str(a.get("confirmation_state") or a.get("commitment_type") or ("confirmed_commitment" if a["owner"] else "suggested_action")).strip().lower()
                     if ctype not in ("confirmed_commitment", "suggested_action", "needs_confirmation"):
                         ctype = "confirmed_commitment" if a["owner"] else "needs_confirmation"
                     a["commitment_type"] = ctype
+                    a["confirmation_state"] = ctype
                     cleaned_actions.append(a)
             data["action_items"] = cleaned_actions
 
@@ -848,7 +881,16 @@ class LocalLLMEngine:
                     cat = str(d.get("category") or "General").strip().capitalize()
                     d["category"] = cat if cat in valid_cats else "General"
                     stat = str(d.get("status") or "confirmed").strip().lower()
-                    d["status"] = stat if stat in ("proposed", "confirmed", "rejected", "unresolved", "unclassified") else "confirmed"
+                    valid_dec_statuses = (
+                        "proposed",
+                        "confirmed",
+                        "rejected",
+                        "unresolved",
+                        "unclassified",
+                        "under_discussion",
+                        "pending_confirmation",
+                    )
+                    d["status"] = stat if stat in valid_dec_statuses else "confirmed"
                     evo = str(d.get("evolution_relationship") or "new").strip().lower()
                     d["evolution_relationship"] = evo if evo in ("new", "repeated", "superseded", "reversed") else "new"
                     cleaned_decisions.append(d)

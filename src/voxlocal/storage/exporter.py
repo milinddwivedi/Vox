@@ -39,12 +39,24 @@ def format_meeting_local_datetime(created_at: Any, tz_label: str = "") -> str:
     if not raw:
         return ""
     parsed: Optional[datetime] = None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d"):
-        try:
-            parsed = datetime.strptime(raw[:19], fmt)
-            break
-        except Exception:
-            continue
+    try:
+        iso_s = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        cand = datetime.fromisoformat(iso_s)
+        if cand.tzinfo is not None:
+            cand = cand.astimezone().replace(tzinfo=None)
+        elif str(tz_label or "").strip().upper() == "UTC":
+            from datetime import timezone as _dt_tz
+            cand = cand.replace(tzinfo=_dt_tz.utc).astimezone().replace(tzinfo=None)
+        parsed = cand
+    except Exception:
+        parsed = None
+    if parsed is None:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(raw[:19], fmt)
+                break
+            except Exception:
+                continue
     local_tz = ""
     try:
         local_tz = datetime.now().astimezone().tzname() or ""
@@ -404,14 +416,17 @@ class TranscriptExporter:
         template_name: Optional[str] = None,
         templated_summary: Optional[str] = None,
     ) -> str:
+        date_disp = format_meeting_local_datetime(
+            meeting.get("started_at") or meeting.get("created_at") or "",
+            str(meeting.get("timezone") or ""),
+        ) or str(meeting.get("created_at") or "")
         lines = [
             f"MEETING TRANSCRIPT: {meeting.get('title', 'Untitled Meeting')}",
-            f"Date: {meeting.get('created_at', '')}",
-            f"Duration: {format_seconds_hms(float(meeting.get('duration_sec', 0.0)))}",
+            f"Date: {date_disp}",
+            f"Duration: {format_seconds_hms(float(meeting.get('duration_sec') or 0.0))}",
             f"Audio Capture Mode: {meeting.get('capture_mode', 'both')}",
             f"Microphone: {meeting.get('mic_device', 'N/A')}",
             f"System Audio: {meeting.get('loopback_device', 'N/A')}",
-            f"Audio File: {meeting.get('audio_path', 'N/A')}",
         ]
         if template_name:
             lines.append(f"Presentation Template: {template_name}")
@@ -448,15 +463,16 @@ class TranscriptExporter:
                 lines.extend(["SUMMARY:", raw_sum, ""])
             if meeting.get("detailed_summary"):
                 lines.extend(["DETAILED SUMMARY:", str(meeting["detailed_summary"]).strip(), ""])
-            if meeting.get("decisions"):
-                dec_val = meeting["decisions"]
+            dec_val = meeting.get("decisions_list") or meeting.get("decisions")
+            if dec_val:
                 if isinstance(dec_val, list):
                     dec_str = "\n".join(f"• {d.get('decision', '')}" if isinstance(d, dict) else str(d) for d in dec_val)
                 else:
                     dec_str = str(dec_val).strip()
-                lines.extend(["KEY DECISIONS:", dec_str, ""])
-            if meeting.get("action_items"):
-                act_val = meeting["action_items"]
+                if dec_str:
+                    lines.extend(["KEY DECISIONS:", dec_str, ""])
+            act_val = meeting.get("actions_list") or meeting.get("action_items")
+            if act_val:
                 if isinstance(act_val, list):
                     act_str = "\n".join(
                         f"- [ ] [{a.get('owner') or 'Owner Unknown'}] {a.get('description', '')}" + (f" (Due: {a.get('due_date')})" if a.get("due_date") else "")
@@ -465,7 +481,8 @@ class TranscriptExporter:
                     )
                 else:
                     act_str = str(act_val).strip()
-                lines.extend(["ACTION ITEMS:", act_str, ""])
+                if act_str:
+                    lines.extend(["ACTION ITEMS:", act_str, ""])
             fu_raw = meeting.get("follow_ups_json") or meeting.get("follow_ups") or []
             if isinstance(fu_raw, str):
                 try:
@@ -507,15 +524,18 @@ class TranscriptExporter:
         template_name: Optional[str] = None,
         templated_summary: Optional[str] = None,
     ) -> str:
+        date_disp = format_meeting_local_datetime(
+            meeting.get("started_at") or meeting.get("created_at") or "",
+            str(meeting.get("timezone") or ""),
+        ) or str(meeting.get("created_at") or "")
         lines = [
             f"# {meeting.get('title', 'Untitled Meeting')}",
             "",
-            f"- **Date:** {meeting.get('created_at', '')}",
-            f"- **Duration:** {format_seconds_hms(float(meeting.get('duration_sec', 0.0)))}",
+            f"- **Date:** {date_disp}",
+            f"- **Duration:** {format_seconds_hms(float(meeting.get('duration_sec') or 0.0))}",
             f"- **Capture Mode:** `{meeting.get('capture_mode', 'both')}`",
             f"- **Microphone:** `{meeting.get('mic_device', 'N/A')}`",
             f"- **System Audio:** `{meeting.get('loopback_device', 'N/A')}`",
-            f"- **Recording Reference:** `{meeting.get('audio_path', 'N/A')}`",
         ]
         if template_name:
             lines.append(f"- **Presentation Template:** `{template_name}`")
@@ -551,15 +571,16 @@ class TranscriptExporter:
                 lines.extend(["## Executive Summary", "", raw_sum, ""])
             if det_txt:
                 lines.extend(["## Detailed Summary", "", det_txt, ""])
-            if meeting.get("decisions"):
-                dec_val = meeting["decisions"]
+            dec_val = meeting.get("decisions_list") or meeting.get("decisions")
+            if dec_val:
                 if isinstance(dec_val, list):
                     dec_str = "\n".join(f"• {d.get('decision', '')}" if isinstance(d, dict) else str(d) for d in dec_val)
                 else:
                     dec_str = str(dec_val).strip()
-                lines.extend(["## Key Decisions", "", dec_str, ""])
-            if meeting.get("action_items"):
-                act_val = meeting["action_items"]
+                if dec_str:
+                    lines.extend(["## Key Decisions", "", dec_str, ""])
+            act_val = meeting.get("actions_list") or meeting.get("action_items")
+            if act_val:
                 if isinstance(act_val, list):
                     act_str = "\n".join(
                         f"- [ ] [{a.get('owner') or 'Owner Unknown'}] {a.get('description', '')}" + (f" (Due: {a.get('due_date')})" if a.get("due_date") else "")
@@ -568,7 +589,8 @@ class TranscriptExporter:
                     )
                 else:
                     act_str = str(act_val).strip()
-                lines.extend(["## Action Items", "", act_str, ""])
+                if act_str:
+                    lines.extend(["## Action Items", "", act_str, ""])
             fu_raw = meeting.get("follow_ups_json") or meeting.get("follow_ups") or []
             if isinstance(fu_raw, str):
                 try:
@@ -741,8 +763,14 @@ class TranscriptExporter:
         metadata, executive summary, action items matrix, decisions, notes, and diarized transcript.
         """
         title = html.escape(str(meeting.get("title") or "Untitled Meeting"))
-        created_at = html.escape(str(meeting.get("created_at") or ""))
-        duration = format_seconds_hms(float(meeting.get("duration_sec", 0.0)))
+        created_at = html.escape(
+            format_meeting_local_datetime(
+                meeting.get("started_at") or meeting.get("created_at") or "",
+                str(meeting.get("timezone") or ""),
+            )
+            or str(meeting.get("created_at") or "")
+        )
+        duration = format_seconds_hms(float(meeting.get("duration_sec") or 0.0))
         mode = html.escape(str(meeting.get("capture_mode") or "both"))
 
         # Executive summary
@@ -765,7 +793,16 @@ class TranscriptExporter:
                 kp_raw = json.loads(kp_raw) if kp_raw.strip().startswith("[") else []
             except Exception:
                 kp_raw = []
-        key_points = [str(k).strip() for k in (kp_raw if isinstance(kp_raw, list) else []) if str(k).strip()]
+        key_points: List[str] = []
+        for k in (kp_raw if isinstance(kp_raw, list) else []):
+            if isinstance(k, dict):
+                top = str(k.get("topic") or "").strip()
+                sm = str(k.get("summary") or k.get("point") or "").strip()
+                txt = f"{top}: {sm}" if (top and sm) else (top or sm)
+            else:
+                txt = str(k or "").strip()
+            if txt:
+                key_points.append(txt)
 
         fu_raw = meeting.get("follow_ups_json") or meeting.get("follow_ups") or []
         if isinstance(fu_raw, str):
@@ -773,10 +810,19 @@ class TranscriptExporter:
                 fu_raw = json.loads(fu_raw) if fu_raw.strip().startswith("[") else []
             except Exception:
                 fu_raw = []
-        follow_ups = [str(f).strip() for f in (fu_raw if isinstance(fu_raw, list) else []) if str(f).strip()]
+        follow_ups: List[str] = []
+        for f in (fu_raw if isinstance(fu_raw, list) else []):
+            if isinstance(f, dict):
+                item_txt = str(f.get("item") or f.get("description") or "").strip()
+                own = str(f.get("owner") or "").strip()
+                txt = f"[{own}] {item_txt}" if (own and item_txt) else item_txt
+            else:
+                txt = str(f or "").strip()
+            if txt:
+                follow_ups.append(txt)
 
         # Decisions
-        decisions_raw = meeting.get("decisions") or []
+        decisions_raw = meeting.get("decisions_list") or meeting.get("decisions") or []
         decisions: List[Dict[str, Any]] = []
         if isinstance(decisions_raw, list):
             for d in decisions_raw:
@@ -788,7 +834,7 @@ class TranscriptExporter:
             decisions.append({"decision": decisions_raw.strip(), "status": "approved"})
 
         # Action items
-        actions_raw = meeting.get("action_items") or []
+        actions_raw = meeting.get("actions_list") or meeting.get("action_items") or []
         actions: List[Dict[str, Any]] = []
         if isinstance(actions_raw, list):
             for a in actions_raw:
@@ -805,7 +851,7 @@ class TranscriptExporter:
             segments = [
                 {
                     "start_time": 0.0,
-                    "end_time": max(5.0, float(meeting.get("duration_sec", 5.0))),
+                    "end_time": max(5.0, float(meeting.get("duration_sec") or 5.0)),
                     "speaker": "Transcript",
                     "text": str(meeting.get("full_transcript", "")).strip(),
                 }
@@ -837,8 +883,10 @@ class TranscriptExporter:
                 owner = html.escape(str(a.get("owner") or "—"))
                 desc = html.escape(str(a.get("description") or ""))
                 due = html.escape(str(a.get("due_date") or a.get("deadline") or "—"))
-                status = html.escape(str(a.get("status") or "open")).lower()
-                status_badge = f"<span class='badge badge-{status}'>{status.upper()}</span>"
+                status_raw = str(a.get("status") or "open").strip().lower()
+                status_cls = re.sub(r"[^a-z0-9_-]", "-", status_raw) or "open"
+                status = html.escape(status_raw)
+                status_badge = f"<span class='badge badge-{status_cls}'>{status.upper()}</span>"
                 rows.append(
                     f"<tr><td>{status_badge}</td><td><strong>{owner}</strong></td><td>{desc}</td><td>{due}</td></tr>"
                 )
@@ -1027,17 +1075,34 @@ class TranscriptExporter:
             border-radius: 4px;
             text-transform: uppercase;
         }}
-        .badge-decision {{
+        .badge-decision, .badge-confirmed {{
             background: #DCFCE7;
             color: #15803D;
         }}
-        .badge-open {{
+        .badge-open, .badge-pending, .badge-proposed, .badge-reopened {{
             background: #FEF3C7;
             color: #B45309;
         }}
         .badge-completed {{
             background: #DCFCE7;
             color: #15803D;
+        }}
+        .badge-blocked, .badge-rejected, .badge-unresolved {{
+            background: #FEE2E2;
+            color: #B91C1C;
+        }}
+        .badge-cancelled {{
+            background: #F1F5F9;
+            color: #475569;
+        }}
+        @media print {{
+            body {{
+                padding: 0;
+                max-width: none;
+            }}
+            .section {{
+                page-break-inside: avoid;
+            }}
         }}
         .transcript-container {{
             background: #F8FAFC;
@@ -1269,7 +1334,7 @@ class TranscriptExporter:
                 )
 
         # Decisions
-        decs_raw = cls._pdf_safe_list(m.get("decisions"))
+        decs_raw = cls._pdf_safe_list(m.get("decisions_list") or m.get("decisions"))
         dec_items: List[str] = []
         for d in decs_raw:
             d_txt = clean_user_facing_text(str(d.get("decision") or "") if isinstance(d, dict) else str(d or ""))
@@ -1288,7 +1353,7 @@ class TranscriptExporter:
             )
 
         # Action Items Table
-        acts_raw = cls._pdf_safe_list(m.get("action_items"))
+        acts_raw = cls._pdf_safe_list(m.get("actions_list") or m.get("action_items"))
         act_rows: List[str] = []
         for idx, a in enumerate(acts_raw):
             if isinstance(a, dict):

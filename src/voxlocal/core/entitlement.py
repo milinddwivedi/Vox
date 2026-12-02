@@ -274,12 +274,22 @@ class EntitlementManager:
         env_key = os.environ.get("VOX_ENTITLEMENT_PUBLIC_KEY", os.environ.get("VOX_ENTITLEMENT_VERIFY_KEY"))
         self.verify_key = env_key if env_key else verify_key
 
-        self._use_system_clock_anchor: bool = cache_file is None
         if cache_file is None:
             root = get_app_root()
             self.cache_file = root / "data" / "entitlement.vault"
+            self._use_system_clock_anchor = True
         else:
             self.cache_file = Path(cache_file)
+            try:
+                resolved_low = str(self.cache_file.resolve()).lower()
+                local_app_low = os.environ.get("LOCALAPPDATA", "").strip().lower()
+                is_temp_path = any(seg in resolved_low for seg in ("\\temp\\", "/temp/", "\\tmp\\", "/tmp/", "pytest"))
+                in_local_vox = bool(local_app_low) and resolved_low.startswith(
+                    str((Path(local_app_low) / "VOX").resolve()).lower()
+                )
+                self._use_system_clock_anchor = in_local_vox and not is_temp_path
+            except Exception:
+                self._use_system_clock_anchor = False
 
         self._active_user_id: str = "default"
         self._active_email: str = ""
@@ -684,6 +694,33 @@ class EntitlementManager:
                 return True, "pro", ""
             if self.is_trial_active(now_dt):
                 return True, "trial_active", ""
+            state = self._current_state
+            now = now_dt or datetime.datetime.now(datetime.timezone.utc)
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=datetime.timezone.utc)
+            else:
+                now = now.astimezone(datetime.timezone.utc)
+            end_dt = self._parse_iso_utc(state.trial_ends_at_utc)
+            pro_valid_but_offline = (
+                state.has_verified_token
+                and state.is_pro
+                and not self.is_subscription_expired(now_dt)
+                and self.is_offline_expired(now_dt)
+                and not self._is_clock_tampered(now_dt)
+            )
+            trial_valid_but_offline = (
+                state.has_verified_token
+                and not state.is_pro
+                and (end_dt is not None and now < end_dt)
+                and self.is_offline_expired(now_dt)
+                and not self._is_clock_tampered(now_dt)
+            )
+            if pro_valid_but_offline or trial_valid_but_offline:
+                return (
+                    False,
+                    "offline_expired",
+                    "Offline verification window expired. Connect to the internet to verify your VOX account status.",
+                )
             return (
                 False,
                 "trial_expired",
@@ -696,7 +733,7 @@ class EntitlementManager:
         with self.lock:
             if self.is_pro():
                 return True
-            if feature_code in ("meeting_summaries", "ask_vox", "ask_vox_unlimited", "ai_mom_summaries"):
+            if feature_code in ("meeting_summaries", "ask_vox", "ask_vox_unlimited", "ai_mom_summaries", "executive_export"):
                 allowed, _, _ = self.can_use_ai_summary_and_ask()
                 return allowed
             if feature_code in ("dictation", "unlimited_words", "dual_track_recording", "unlimited_meetings", "meeting_transcription"):

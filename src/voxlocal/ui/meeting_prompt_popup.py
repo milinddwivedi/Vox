@@ -68,16 +68,26 @@ class MeetingPromptPopup(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         self._build_ui()
-        self.reposition_bottom_right()
 
         # 1-second countdown timer for auto-dismiss
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        if hasattr(self, "_timer") and self._timer.isActive():
+            self._timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        if hasattr(self, "_timer") and self._timer.isActive():
+            self._timer.stop()
+        super().closeEvent(event)
 
     def update_session(self, session_info: MeetingSessionInfo) -> None:
         """Update existing popup with new or refreshed session details without re-animating."""
@@ -113,8 +123,15 @@ class MeetingPromptPopup(QWidget):
                     w = rect.right - rect.left
                     h = rect.bottom - rect.top
                     if w > 0 and h > 0:
-                        center_pt = QPoint(rect.left + w // 2, rect.top + h // 2)
-                        screen = QGuiApplication.screenAt(center_pt)
+                        phys_center = QPoint(rect.left + w // 2, rect.top + h // 2)
+                        for cand_scr in QGuiApplication.screens():
+                            dpr = max(1.0, float(cand_scr.devicePixelRatio() or 1.0))
+                            log_pt = QPoint(int(phys_center.x() / dpr), int(phys_center.y() / dpr))
+                            if cand_scr.geometry().contains(log_pt):
+                                screen = cand_scr
+                                break
+                        if screen is None:
+                            screen = QGuiApplication.screenAt(phys_center)
             except Exception:
                 screen = None
         if not screen:
@@ -122,7 +139,7 @@ class MeetingPromptPopup(QWidget):
         return screen
 
     def _detect_bottom_right_obstruction(
-        self, screen_avail
+        self, screen_avail, dpr: float = 1.0
     ) -> Optional[Tuple[int, int, int, int]]:
         """Detect any visible external notification toasts (e.g. Teams, Action Center) in bottom-right corner."""
         my_hwnd = int(self.winId()) if self.isVisible() else 0
@@ -131,6 +148,7 @@ class MeetingPromptPopup(QWidget):
         corner_top = screen_avail.bottom() - 420
 
         found_rect: Optional[Tuple[int, int, int, int]] = None
+        scale = max(1.0, float(dpr or 1.0))
 
         def _enum_cb(hwnd: int, _lparam: int) -> bool:
             nonlocal found_rect
@@ -144,25 +162,29 @@ class MeetingPromptPopup(QWidget):
                 if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
                     return True
 
-                w = rect.right - rect.left
-                h = rect.bottom - rect.top
+                r_left = int(rect.left / scale)
+                r_top = int(rect.top / scale)
+                r_right = int(rect.right / scale)
+                r_bottom = int(rect.bottom / scale)
+                w = r_right - r_left
+                h = r_bottom - r_top
                 # Must be a reasonable notification/toast window size
                 if w < 100 or h < 50 or w > 750 or h > 550:
                     return True
 
                 # Check if window intersects bottom-right toast zone OR intersects VOX window
                 intersects_corner = (
-                    rect.right > corner_left
-                    and rect.bottom > corner_top
-                    and rect.left < screen_avail.right()
-                    and rect.top < screen_avail.bottom()
+                    r_right > corner_left
+                    and r_bottom > corner_top
+                    and r_left < screen_avail.right()
+                    and r_top < screen_avail.bottom()
                 )
                 my_rect = self.geometry()
                 intersects_vox = (
-                    rect.left < my_rect.right()
-                    and rect.right > my_rect.left()
-                    and rect.top < my_rect.bottom()
-                    and rect.bottom > my_rect.top()
+                    r_left < my_rect.right()
+                    and r_right > my_rect.left()
+                    and r_top < my_rect.bottom()
+                    and r_bottom > my_rect.top()
                 )
                 if intersects_corner or intersects_vox:
                     cbuf = ctypes.create_unicode_buffer(256)
@@ -173,7 +195,7 @@ class MeetingPromptPopup(QWidget):
                         return True
 
                     # Identified candidate notification toast (e.g. Teams toast, Windows toast)
-                    found_rect = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+                    found_rect = (r_left, r_top, r_right, r_bottom)
                     return False
             except Exception:
                 pass
@@ -203,11 +225,12 @@ class MeetingPromptPopup(QWidget):
             return
 
         avail = screen.availableGeometry()
+        dpr = max(1.0, float(screen.devicePixelRatio() or 1.0))
         w = 348
         h = max(195, self.sizeHint().height())
         pad = 16
         toast_lane_w = 420  # Windows 10/11 notification + Teams toast width lane (420px)
-        obstruction = self._detect_bottom_right_obstruction(avail)
+        obstruction = self._detect_bottom_right_obstruction(avail, dpr=dpr)
 
         if obstruction:
             obs_left, obs_top, obs_right, obs_bottom = obstruction
@@ -241,8 +264,8 @@ class MeetingPromptPopup(QWidget):
         y = max(avail.top() + pad, min(y, avail.bottom() - h - pad))
         self.setGeometry(x, y, w, h)
         try:
-            # Enforce topmost placement at exact coordinates with SWP_NOACTIVATE (0x0010)
-            user32.SetWindowPos(int(self.winId()), -1, x, y, w, h, 0x0010 | 0x0040)
+            # Enforce topmost z-order without overwriting Qt DPI geometry or forcing re-show (SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE)
+            user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
             self.raise_()
         except Exception:
             pass
@@ -539,11 +562,13 @@ class MeetingPromptPopup(QWidget):
         # Start Call-Only Recording bound directly to the meeting surface in the user's chosen mode
         self.controller.start_meeting_recording(
             title=sess.clean_title,
-            capture_mode="both",
+            capture_mode=getattr(getattr(self.controller, "config", None), "meeting_capture_mode", "both"),
             record_screen=rec_screen,
             screen_fps=int(getattr(getattr(self.controller, "config", None), "screen_fps", 15)),
             target_hwnd=sess.window_hwnd,
             recording_mode=rec_mode,
+            is_auto_detected=True,
+            platform=sess.platform,
         )
         self.close()
 

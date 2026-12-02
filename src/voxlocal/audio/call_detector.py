@@ -19,6 +19,7 @@ from ctypes import wintypes
 from enum import Enum
 import json
 import re
+import threading
 import time
 import weakref
 import winreg
@@ -678,7 +679,7 @@ def is_leaving_title(title: str) -> bool:
     if not title:
         return False
     tl = title.strip().lower()
-    return any(tl == lt or tl.startswith("leaving") or "left the meeting" in tl for lt in LEAVING_TITLES)
+    return any(lt in tl for lt in LEAVING_TITLES)
 
 def _rank_candidate(c: Tuple[int, str, str, Tuple[int, int, int, int]]) -> Tuple[int, int]:
     _h, plat, t_title, bounds = c
@@ -803,6 +804,7 @@ class CallDetector:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.state: MeetingDetectorState = MeetingDetectorState.NOT_RUNNING
         self._first_seen: Dict[str, float] = {}
         self._window_first_seen: Dict[str, float] = {}
@@ -847,14 +849,21 @@ class CallDetector:
                     if now - getattr(det, "_last_winevent_time", 0.0) >= 0.8:
                         det._last_winevent_time = now
                         try:
-                            on_change_callback()
+                            from PyQt6.QtCore import QCoreApplication, QTimer
+                            if QCoreApplication.instance() is not None:
+                                QTimer.singleShot(0, on_change_callback)
+                            else:
+                                on_change_callback()
                         except Exception:
-                            pass
+                            try:
+                                on_change_callback()
+                            except Exception:
+                                pass
             cb = WINEVENTPROC(_hook_proc)
             hook = user32.SetWinEventHook(
                 0x8000, 0x800C,  # EVENT_OBJECT_CREATE to EVENT_OBJECT_NAMECHANGE
                 None, cb, 0, 0,
-                0,  # WINEVENT_OUTOFCONTEXT
+                0x0002,  # WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
             )
             if hook:
                 self._winevent_cb = cb
@@ -933,6 +942,36 @@ class CallDetector:
             except Exception:
                 pid = None
 
+        existing_sess = self.active_session
+        existing_tab_id = existing_sess.browser_tab_id if existing_sess else None
+        if (
+            existing_sess is not None
+            and (
+                (hwnd is not None and existing_sess.window_hwnd == hwnd)
+                or (existing_tab_id is not None and existing_sess.platform.lower() == plat.lower())
+            )
+        ):
+            existing_sess.decision = "approved"
+            existing_sess.confirmed_at = existing_sess.confirmed_at or now
+            if hwnd is not None:
+                existing_sess.window_hwnd = hwnd
+                existing_sess.is_call_stage = True
+            if pid is not None:
+                existing_sess.pid = pid
+            self.prompted_session_ids.add(existing_sess.session_id)
+            self.state = MeetingDetectorState.RECORDING
+            self._is_recording = True
+            self._released_at = None
+            logger.info(
+                "Bound existing active meeting to CallDetector: %s (HWND=%s, PID=%s, tab_id=%s, title='%s')",
+                plat,
+                existing_sess.window_hwnd,
+                existing_sess.pid,
+                existing_sess.browser_tab_id,
+                existing_sess.clean_title,
+            )
+            return existing_sess
+
         sess = MeetingSessionInfo(
             session_id=sess_id,
             platform=plat,
@@ -943,6 +982,7 @@ class CallDetector:
             is_call_stage=bool(hwnd is not None),
             mic_active=True,
             pid=pid,
+            browser_tab_id=existing_tab_id,
             first_detected_at=now,
             confirmed_at=now,
             decision="approved",
@@ -1079,74 +1119,69 @@ class CallDetector:
                         self.prompted_session_ids.add(sess_id)
                         logger.info("Google Meet tab detected via bridge: session_id=%s ('%s')", sess_id, clean_title_str)
                         return "started"
-            # PRIMARY DIRECT SIGNAL: Check verified call stage windows with live call verification
-            if verified_call_stages:
-                hwnd, app_name, w_title, bounds = verified_call_stages[0]
+            # PRIMARY DIRECT SIGNAL: Iterate verified call stage windows with live call verification
+            for hwnd, app_name, w_title, bounds in verified_call_stages:
                 clean_title_str = clean_meeting_title(w_title, app_name)
                 title_slug = re.sub(r"[^a-zA-Z0-9]", "", clean_title_str.lower())[:32]
                 epoch = self._hwnd_first_seen.setdefault(hwnd, int(time.time()))
                 plat_slug = app_name.lower().replace(" ", "_")
                 sess_id = f"{plat_slug}_{title_slug}_{hwnd}_{epoch}"
-                if sess_id not in self.ignored_session_ids and sess_id not in self.dismissed_session_ids:
-                    pid = None
-                    proc_name = ""
-                    try:
-                        from voxlocal.video.meeting_capture import get_window_pid_and_process_name
-                        pid, proc_name = get_window_pid_and_process_name(hwnd)
-                    except Exception:
-                        pid, proc_name = None, ""
-                    proc_low = (proc_name or "").strip().lower()
+                if sess_id in self.ignored_session_ids or sess_id in self.dismissed_session_ids:
+                    continue
+                pid = None
+                proc_name = ""
+                try:
+                    from voxlocal.video.meeting_capture import get_window_pid_and_process_name
+                    pid, proc_name = get_window_pid_and_process_name(hwnd)
+                except Exception:
+                    pid, proc_name = None, ""
+                proc_low = (proc_name or "").strip().lower()
 
-                    # Strict live-call verification:
-                    # 1) Browser call tabs (Google Meet / Zoom Web / Teams Web) MUST have an active browser microphone session
-                    #    so silent landing pages, docs URLs, or pre-join tabs never falsely trigger auto-recording.
-                    # 2) Live native Teams windows (with an actual running teams PID) must show call mic/monitor/sharing/in-call cues
-                    #    so popped-out 1:1 chat windows don't false-trigger.
-                    can_confirm_window = True
-                    if _is_browser_meeting_window(app_name, w_title, proc_low):
-                        browser_mic_active = any(is_b for _, is_b in candidates.values())
-                        if not browser_mic_active:
-                            can_confirm_window = False
-                    elif proc_low in ("ms-teams.exe", "teams.exe", "msteams.exe"):
-                        if not _is_live_native_teams_window(w_title, pid, candidates):
-                            can_confirm_window = False
+                can_confirm_window = True
+                if _is_browser_meeting_window(app_name, w_title, proc_low):
+                    browser_mic_active = any(is_b for _, is_b in candidates.values())
+                    if not browser_mic_active:
+                        can_confirm_window = False
+                elif proc_low in ("ms-teams.exe", "teams.exe", "msteams.exe"):
+                    if not _is_live_native_teams_window(w_title, pid, candidates):
+                        can_confirm_window = False
 
-                    if not can_confirm_window:
-                        self._window_first_seen.pop(sess_id, None)
-                        if self.state == MeetingDetectorState.NOT_RUNNING:
-                            self.state = MeetingDetectorState.MEETING_SUSPECTED
-                    else:
-                        # Debounce: ensure live call window is visible and stable for at least 1.0s
-                        self._window_first_seen.setdefault(sess_id, now)
-                        if (now - self._window_first_seen[sess_id]) >= 1.0:
-                            if sess_id not in self.prompted_session_ids:
-                                sess = MeetingSessionInfo(
-                                    session_id=sess_id,
-                                    platform=app_name,
-                                    window_hwnd=hwnd,
-                                    window_title=w_title,
-                                    clean_title=clean_title_str,
-                                    bounds=bounds,
-                                    is_call_stage=True,
-                                    mic_active=bool(candidates),
-                                    pid=pid,
-                                    first_detected_at=self._window_first_seen[sess_id],
-                                    confirmed_at=now,
-                                )
-                                self.active_session = sess
-                                self.active = ActiveCall(
-                                    app_name=app_name,
-                                    key=sess_id,
-                                    since=now,
-                                    window_hwnd=hwnd,
-                                    window_title=clean_title_str,
-                                    session_id=sess_id,
-                                )
-                                self._released_at = None
-                                self.state = MeetingDetectorState.AWAITING_USER_DECISION
-                                self.prompted_session_ids.add(sess_id)
-                                logger.info("Meeting confirmed: %s session_id=%s, hwnd=%s ('%s')", app_name, sess_id, hwnd, clean_title_str)
-                                return "started"
+                if not can_confirm_window:
+                    self._window_first_seen.pop(sess_id, None)
+                    if self.state == MeetingDetectorState.NOT_RUNNING:
+                        self.state = MeetingDetectorState.MEETING_SUSPECTED
+                else:
+                    # Debounce: ensure live call window is visible and stable for at least 1.0s
+                    self._window_first_seen.setdefault(sess_id, now)
+                    if (now - self._window_first_seen[sess_id]) >= 1.0:
+                        if sess_id not in self.prompted_session_ids:
+                            sess = MeetingSessionInfo(
+                                session_id=sess_id,
+                                platform=app_name,
+                                window_hwnd=hwnd,
+                                window_title=w_title,
+                                clean_title=clean_title_str,
+                                bounds=bounds,
+                                is_call_stage=True,
+                                mic_active=bool(candidates),
+                                pid=pid,
+                                first_detected_at=self._window_first_seen[sess_id],
+                                confirmed_at=now,
+                            )
+                            self.active_session = sess
+                            self.active = ActiveCall(
+                                app_name=app_name,
+                                key=sess_id,
+                                since=now,
+                                window_hwnd=hwnd,
+                                window_title=clean_title_str,
+                                session_id=sess_id,
+                            )
+                            self._released_at = None
+                            self.state = MeetingDetectorState.AWAITING_USER_DECISION
+                            self.prompted_session_ids.add(sess_id)
+                            logger.info("Meeting confirmed: %s session_id=%s, hwnd=%s ('%s')", app_name, sess_id, hwnd, clean_title_str)
+                            return "started"
             # SUPPORTING SIGNAL: Check candidate windows and mic consent
             for u, (app_name, is_browser) in candidates.items():
                 min_sec = BROWSER_MIN_SEC if is_browser else NATIVE_MIN_SEC
@@ -1263,8 +1298,24 @@ class CallDetector:
                             still_alive = False
                             break
 
+        # 2b. Check cross-platform verified call stages if current active platform window disappeared
+        if not still_alive and not is_explicit_leave and verified_call_stages:
+            for v_hwnd, v_plat, v_title, _ in verified_call_stages:
+                if v_plat.lower() != self.active_session.platform.lower() and not is_leaving_title(v_title):
+                    v_clean = clean_meeting_title(v_title, v_plat)
+                    logger.info(
+                        "Detected cross-platform consecutive call transition (%s -> %s '%s', HWND=%s)",
+                        self.active_session.platform,
+                        v_plat,
+                        v_clean,
+                        v_hwnd,
+                    )
+                    is_explicit_leave = True
+                    still_alive = False
+                    break
+
         # 3. Check active presentation / screen sharing session
-        if not still_alive:
+        if not still_alive and not is_explicit_leave:
             try:
                 from voxlocal.video.meeting_capture import find_teams_sharing_session, find_zoom_sharing_session
                 if "teams" in self.active_session.platform.lower():
@@ -1279,7 +1330,7 @@ class CallDetector:
         # 4. If native window handle is still valid and not destroyed or turned into a non-call hub
         # Note: In Windows, minimized windows have user32.IsIconic(w_hwnd) == True, but are STILL ALIVE!
         # Users frequently minimize Teams/Zoom to look at docs or take notes. Never stop recording on minimization!
-        if not still_alive and self.active_session.window_hwnd:
+        if not still_alive and not is_explicit_leave and self.active_session.window_hwnd:
             w_hwnd = wintypes.HWND(self.active_session.window_hwnd)
             if user32.IsWindow(w_hwnd):
                 length = user32.GetWindowTextLengthW(w_hwnd)
@@ -1492,7 +1543,7 @@ class CallDetector:
                 dialog.show()
                 return dialog
             except Exception as exc:
-                logger.debug("Could not launch CallConsentDialog UI: %s", exc)
+                logger.warning("Could not launch CallConsentDialog UI: %s", exc)
 
         return prompt_data
 

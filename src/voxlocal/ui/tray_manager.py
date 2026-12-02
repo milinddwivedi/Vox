@@ -143,9 +143,12 @@ class SystemTrayManager:
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+        self._last_tray_tick_sec: int = -1
 
         self.controller.dictation_state_changed.connect(lambda *_: self._refresh_state())
         self.controller.meeting_state_changed.connect(lambda *_: self._refresh_state())
+        if hasattr(self.controller, "meeting_tick"):
+            self.controller.meeting_tick.connect(self._on_meeting_tick)
         self.controller.screen_recording_state_changed.connect(lambda *_: self._refresh_state())
         self.controller.theme_changed.connect(self.apply_theme)
         if hasattr(self.controller, "entitlement_changed"):
@@ -244,6 +247,12 @@ class SystemTrayManager:
             """
         )
 
+    def _on_meeting_tick(self, elapsed_sec: float) -> None:
+        sec_i = max(0, int(elapsed_sec or 0))
+        if sec_i != self._last_tray_tick_sec:
+            self._last_tray_tick_sec = sec_i
+            self._refresh_state()
+
     def _refresh_state(
         self,
         entitlement_data: Optional[dict] = None,
@@ -251,7 +260,7 @@ class SystemTrayManager:
     ) -> None:
         active_labels = []
         d_state = getattr(self.controller, "dictation_state", "idle")
-        m_state = getattr(self.controller, "meeting_state", "idle")
+        m_state = str(getattr(self.controller, "meeting_state", "idle") or "idle").lower()
 
         if bool(getattr(self.controller, "is_screen_recording_active", False)):
             self.act_screen_start.setText("Stop Screen Recording")
@@ -269,19 +278,25 @@ class SystemTrayManager:
             ptt = getattr(self.controller.config, "ptt_hotkey", "ctrl+win")
             self.act_dictation.setText(f"Start Dictation ({ptt})")
 
-        if bool(getattr(self.controller, "is_meeting_recording", False)):
-            self.act_meeting_start.setText("Stop & Save Notetaker")
-            self.act_meeting_pause.setVisible(True)
-            self.act_meeting_pause.setText("Pause Notetaker")
-            started_at = getattr(self.controller, "_meeting_started_at", 0.0)
-            elapsed = max(0, int(time.monotonic() - started_at)) if started_at else 0
-            active_labels.append(f"Notetaker {elapsed // 60:02d}:{elapsed % 60:02d}")
-        elif m_state == "paused":
+        if m_state == "paused":
             self.act_meeting_start.setText("Stop & Save Notetaker")
             self.act_meeting_pause.setVisible(True)
             self.act_meeting_pause.setText("Resume Notetaker")
             active_labels.append("Notetaker Paused")
+        elif m_state == "recording" or bool(getattr(self.controller, "is_meeting_recording", False)):
+            self.act_meeting_start.setText("Stop & Save Notetaker")
+            self.act_meeting_pause.setVisible(True)
+            self.act_meeting_pause.setText("Pause Notetaker")
+            rec = getattr(self.controller, "meeting_recorder", None)
+            rec_elapsed = getattr(rec, "elapsed_seconds", None) if rec is not None else None
+            if isinstance(rec_elapsed, (int, float)) and rec_elapsed >= 0:
+                elapsed = int(rec_elapsed)
+            else:
+                started_at = getattr(self.controller, "_meeting_started_at", 0.0)
+                elapsed = max(0, int(time.monotonic() - started_at)) if started_at else 0
+            active_labels.append(f"Notetaker {elapsed // 60:02d}:{elapsed % 60:02d}")
         else:
+            self._last_tray_tick_sec = -1
             hotkey = getattr(self.controller.config, "meeting_hotkey", "ctrl+alt+r")
             self.act_meeting_start.setText(f"Start Notetaker ({hotkey})")
             self.act_meeting_pause.setVisible(False)
@@ -304,15 +319,30 @@ class SystemTrayManager:
                 ent = self.controller.entitlement.get_effective_entitlement()
             except Exception:
                 pass
-        is_pro = bool(ent.get("is_pro", False))
-        if isinstance(auth_data, dict) and not auth_data.get("signed_in", True):
-            is_pro = False
+        signed_in = True
+        if isinstance(auth_data, dict) and "signed_in" in auth_data:
+            signed_in = bool(auth_data.get("signed_in"))
+        elif hasattr(self.controller, "_is_user_signed_in"):
+            try:
+                signed_in = bool(self.controller._is_user_signed_in())
+            except Exception:
+                pass
+
+        is_pro = bool(ent.get("is_pro", False)) and signed_in
+        trial_active = bool(ent.get("trial_active", False)) and signed_in and not is_pro
+        days_rem = int(ent.get("trial_days_remaining", 0) or 0)
         if is_pro:
             self.act_plan.setText("Plan: VOX Pro")
             self.act_upgrade.setText("⚡ Manage Pro Plan...")
-        else:
-            self.act_plan.setText("Plan: VOX Free")
+        elif trial_active:
+            self.act_plan.setText(f"Plan: 10-Day Trial ({days_rem}d left)")
             self.act_upgrade.setText("⚡ Upgrade to Pro...")
+        elif signed_in:
+            self.act_plan.setText("Plan: VOX Free (Trial Ended)")
+            self.act_upgrade.setText("⚡ Upgrade to Pro...")
+        else:
+            self.act_plan.setText("Plan: Guest (Sign in for 10-Day Trial)")
+            self.act_upgrade.setText("⚡ Sign In / Upgrade...")
 
     def show_notification(self, title: str, message: str) -> None:
         if self.tray.isVisible() and self.tray.supportsMessages():

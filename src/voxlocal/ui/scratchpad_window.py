@@ -51,6 +51,8 @@ class VoxScratchpadWindow(QWidget):
         self.resize(720, 760)
         self.setMinimumSize(500, 600)
 
+        self._dirty: bool = False
+        self._emitting_notes_update: bool = False
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
         self._autosave_timer.setInterval(650)
@@ -67,6 +69,12 @@ class VoxScratchpadWindow(QWidget):
                 self.controller.dictation_interim_updated.connect(self._on_dictation_interim_updated)
             if hasattr(self.controller, "dictation_state_changed"):
                 self.controller.dictation_state_changed.connect(self._on_dictation_state)
+            if hasattr(self.controller, "notes_updated"):
+                self.controller.notes_updated.connect(
+                    lambda: self.refresh_recent_combo(self._current_note_id)
+                    if not getattr(self, "_emitting_notes_update", False)
+                    else None
+                )
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -224,6 +232,12 @@ class VoxScratchpadWindow(QWidget):
     def apply_theme(self, theme: str) -> None:
         self._theme = theme or "light"
         self.setStyleSheet(get_theme_stylesheet(self._theme))
+        if hasattr(self, "lbl_live_interim"):
+            t = get_theme_tokens(self._theme)
+            self.lbl_live_interim.setStyleSheet(
+                f"color: {t['text_muted']}; font-style: italic; font-size: 13px; "
+                f"padding: 4px 10px; background: {t['surface_well']}; border-radius: 6px;"
+            )
 
     def _mark_dirty(self) -> None:
         self._dirty = True
@@ -290,12 +304,15 @@ class VoxScratchpadWindow(QWidget):
     def _on_recent_selected(self, idx: int) -> None:
         if idx < 0:
             return
-        self.save_current_note()
         nid = self.combo_recent.itemData(idx)
-        if nid is not None:
-            note = self.controller.db.get_note(int(nid))
-            if note:
-                self._load_note_dict(note)
+        if nid is None or int(nid) == self._current_note_id:
+            return
+        if self._dirty:
+            self.save_current_note()
+        note = self.controller.db.get_note(int(nid))
+        if note:
+            self._load_note_dict(note)
+            self.refresh_recent_combo(int(nid))
 
     def create_fresh_note(self) -> None:
         if self._current_note_id is not None and self._dirty:
@@ -326,7 +343,11 @@ class VoxScratchpadWindow(QWidget):
         self._dirty = False
         self.lbl_save_status.setText("Saved")
         self.refresh_recent_combo(self._current_note_id)
-        self.controller.notes_updated.emit()
+        self._emitting_notes_update = True
+        try:
+            self.controller.notes_updated.emit()
+        finally:
+            self._emitting_notes_update = False
 
     def _on_pin_toggled(self, checked: bool) -> None:
         if self._current_note_id is not None:
@@ -397,31 +418,41 @@ class VoxScratchpadWindow(QWidget):
         if not is_target:
             return
 
-        # Check if already inserted directly into editor
-        current_text = self.editor.toPlainText()
-        tail = current_text[-max(40, len(final_text) + 10) :] if current_text else ""
-        if final_text.strip() not in tail:
-            cursor = self.editor.textCursor()
-            existing = self.editor.toPlainText()
-            pos = cursor.position()
-            if final_text == "\n":
-                to_insert = "\n"
-            elif existing and pos > 0 and not existing[pos - 1].isspace() and not final_text.startswith(" "):
-                to_insert = " " + final_text.lstrip()
-            else:
-                to_insert = final_text
-            cursor.insertText(to_insert)
-            self.editor.setTextCursor(cursor)
-            self.editor.ensureCursorVisible()
+        # Check if already inserted directly into editor by in-app dictation
+        if "in_app" not in (method_used or ""):
+            current_text = self.editor.toPlainText()
+            tail = current_text[-max(40, len(final_text) + 10) :] if current_text else ""
+            if final_text.strip() not in tail:
+                cursor = self.editor.textCursor()
+                existing = self.editor.toPlainText()
+                pos = cursor.position()
+                if final_text == "\n":
+                    to_insert = "\n"
+                elif existing and pos > 0 and not existing[pos - 1].isspace() and not final_text.startswith(" "):
+                    to_insert = " " + final_text.lstrip()
+                else:
+                    to_insert = final_text
+                cursor.insertText(to_insert)
+                self.editor.setTextCursor(cursor)
+                self.editor.ensureCursorVisible()
 
+        self._dirty = True
         self._autosave_timer.start()
 
+    def _flush_pending_save(self) -> None:
+        if self._autosave_timer.isActive():
+            self._autosave_timer.stop()
+        if getattr(self, "_dirty", False):
+            self.save_current_note()
+
     def hideEvent(self, event) -> None:
+        self._flush_pending_save()
         if self.controller and hasattr(self.controller, "clear_in_app_dictation_target"):
             self.controller.clear_in_app_dictation_target(self.editor)
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
+        self._flush_pending_save()
         if self.controller and hasattr(self.controller, "clear_in_app_dictation_target"):
             self.controller.clear_in_app_dictation_target(self.editor)
         super().closeEvent(event)

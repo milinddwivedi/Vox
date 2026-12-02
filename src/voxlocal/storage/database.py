@@ -13,6 +13,7 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 import weakref
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,7 @@ from voxlocal.core.logger import get_logger
 
 logger = get_logger("database")
 _ACTIVE_DATABASES: "weakref.WeakSet[LocalDatabase]" = weakref.WeakSet()
+_UNSET = object()
 
 
 class LocalDatabase:
@@ -35,6 +37,7 @@ class LocalDatabase:
         self._local = threading.local()
         self._conn_registry_lock = threading.Lock()
         self._thread_conns: List[sqlite3.Connection] = []
+        self._thread_conn_owners: List[tuple[threading.Thread, sqlite3.Connection]] = []
         if self._is_memory:
             self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
             self._mem_conn.row_factory = sqlite3.Row
@@ -47,6 +50,7 @@ class LocalDatabase:
             self._local.db_path = str(self.db_path)
             with self._conn_registry_lock:
                 self._thread_conns.append(init_conn)
+                self._thread_conn_owners.append((threading.current_thread(), init_conn))
         self._init_schema()
         self._seed_default_vocabulary()
         _ACTIVE_DATABASES.add(self)
@@ -66,9 +70,29 @@ class LocalDatabase:
         conn.execute("PRAGMA cache_size=-16000;")
         return conn
 
+    def _prune_dead_thread_conns(self) -> None:
+        dead_conns: List[sqlite3.Connection] = []
+        with self._conn_registry_lock:
+            alive_owners: List[tuple[threading.Thread, sqlite3.Connection]] = []
+            for th, c in self._thread_conn_owners:
+                try:
+                    if th.is_alive():
+                        alive_owners.append((th, c))
+                    else:
+                        dead_conns.append(c)
+                        if c in self._thread_conns:
+                            self._thread_conns.remove(c)
+                except Exception:
+                    dead_conns.append(c)
+            self._thread_conn_owners = alive_owners
+        for c in dead_conns:
+            with contextlib.suppress(Exception):
+                c.close()
+
     def _get_thread_conn(self) -> sqlite3.Connection:
         if self._is_memory and self._mem_conn is not None:
             return self._mem_conn
+        self._prune_dead_thread_conns()
         conn = getattr(self._local, "conn", None)
         bound_path = getattr(self._local, "db_path", None)
         if conn is not None and bound_path == str(self.db_path):
@@ -83,6 +107,7 @@ class LocalDatabase:
                 with self._conn_registry_lock:
                     if conn in self._thread_conns:
                         self._thread_conns.remove(conn)
+                    self._thread_conn_owners = [(th, c) for th, c in self._thread_conn_owners if c is not conn]
                 conn = None
 
         conn = self._open_disk_connection(enable_wal=False)
@@ -90,6 +115,7 @@ class LocalDatabase:
         self._local.db_path = str(self.db_path)
         with self._conn_registry_lock:
             self._thread_conns.append(conn)
+            self._thread_conn_owners.append((threading.current_thread(), conn))
         return conn
 
     def close(self) -> None:
@@ -104,6 +130,7 @@ class LocalDatabase:
             with self._conn_registry_lock:
                 conns = list(self._thread_conns)
                 self._thread_conns.clear()
+                self._thread_conn_owners.clear()
             for conn in conns:
                 try:
                     conn.close()
@@ -174,6 +201,11 @@ class LocalDatabase:
         with self._lock, self._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT DEFAULT ''
+                );
+
                 CREATE TABLE IF NOT EXISTS folders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
@@ -959,7 +991,7 @@ class LocalDatabase:
             logger.info("Database schema successfully migrated to v7.")
 
     def _seed_default_folders(self) -> None:
-        """Seed default smart and personal folders if table is empty."""
+        """Seed default smart and personal folders once on first-ever launch."""
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         defaults = [
             ("General Meetings", "personal", "#A86F3E", "folder"),
@@ -971,16 +1003,30 @@ class LocalDatabase:
             ("Client Review", "smart", "#C24134", "briefcase"),
         ]
         with self._lock, self._connect() as conn:
+            seeded_row = conn.execute(
+                "SELECT value FROM app_meta WHERE key = 'default_folders_seeded'"
+            ).fetchone()
             cnt = conn.execute("SELECT COUNT(*) FROM folders").fetchone()[0]
-            if cnt == 0:
-                conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO folders (name, folder_type, color, icon, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    [(n, t, c, i, now) for n, t, c, i in defaults],
-                )
-                conn.commit()
+            if cnt > 0:
+                if seeded_row is None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('default_folders_seeded', '1')"
+                    )
+                    conn.commit()
+                return
+            if seeded_row is not None and str(seeded_row["value"] or "") == "1":
+                return
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO folders (name, folder_type, color, icon, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [(n, t, c, i, now) for n, t, c, i in defaults],
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('default_folders_seeded', '1')"
+            )
+            conn.commit()
 
     def _seed_default_vocabulary(self) -> None:
         """
@@ -1675,7 +1721,7 @@ class LocalDatabase:
                 ).fetchone()
                 if mrow:
                     m_title = str(mrow["title"] or "")
-                    old_pat = re.compile(rf"\b{re.escape(old_clean)}\b")
+                    old_pat = re.compile(rf"(?<!\w){re.escape(old_clean)}(?!\w)")
                     summary_txt = str(mrow["summary"] or "")
                     summary_new = old_pat.sub(new_clean, summary_txt) if summary_txt else summary_txt
                     summary_changed = summary_new != summary_txt
@@ -2034,9 +2080,18 @@ class LocalDatabase:
                             pass
         with self._lock, self._connect() as conn:
             with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM rag_chunks_fts WHERE meeting_id = ?", (meeting_id,))
+            with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM rag_chunks WHERE meeting_id = ?", (meeting_id,))
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM knowledge_sources WHERE meeting_id = ?", (meeting_id,))
+                conn.execute(
+                    """
+                    DELETE FROM knowledge_items
+                    WHERE user_edited = 0 AND verified = 0
+                      AND id NOT IN (SELECT DISTINCT knowledge_item_id FROM knowledge_sources)
+                    """
+                )
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM finalization_jobs WHERE meeting_id = ?", (meeting_id,))
             with contextlib.suppress(sqlite3.OperationalError):
@@ -2047,6 +2102,14 @@ class LocalDatabase:
                 conn.execute("DELETE FROM risks_and_blockers WHERE meeting_id = ?", (meeting_id,))
             conn.execute("DELETE FROM transcript_segments WHERE meeting_id = ?", (meeting_id,))
             conn.execute("DELETE FROM action_items WHERE meeting_id = ?", (meeting_id,))
+            conn.execute(
+                """
+                UPDATE decisions SET supersedes_id = NULL
+                WHERE meeting_id = ?
+                   OR supersedes_id IN (SELECT id FROM decisions WHERE meeting_id = ?)
+                """,
+                (meeting_id, meeting_id),
+            )
             conn.execute("DELETE FROM decisions WHERE meeting_id = ?", (meeting_id,))
             conn.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
             conn.commit()
@@ -2063,11 +2126,14 @@ class LocalDatabase:
             return None
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._lock, self._connect() as conn:
-            existing = conn.execute("SELECT id FROM folders WHERE name = ?", (clean_name,)).fetchone()
+            existing = conn.execute("SELECT id, folder_type FROM folders WHERE name = ?", (clean_name,)).fetchone()
             if existing:
+                eff_type = str(existing["folder_type"] or folder_type)
+                if eff_type != "smart":
+                    eff_type = folder_type
                 conn.execute(
                     "UPDATE folders SET folder_type = ?, color = ?, icon = ? WHERE id = ?",
-                    (folder_type, color, icon, existing["id"]),
+                    (eff_type, color, icon, existing["id"]),
                 )
                 conn.commit()
                 return int(existing["id"])
@@ -2306,8 +2372,8 @@ class LocalDatabase:
         self,
         item_id: int,
         description: Optional[str] = None,
-        owner: Optional[str] = None,
-        due_date: Optional[str] = None,
+        owner: Any = _UNSET,
+        due_date: Any = _UNSET,
         status: Optional[str] = None,
         due_date_resolution: Optional[str] = None,
         evidence_quote: Optional[str] = None,
@@ -2329,10 +2395,10 @@ class LocalDatabase:
                 if not clean_desc:
                     return False
                 fields["description"] = clean_desc
-            if owner is not None or "owner" in kwargs:
-                fields["owner"] = self._clean_nullable_field(owner if owner is not None else kwargs.get("owner"))
-            if due_date is not None or "due_date" in kwargs:
-                fields["due_date"] = self._clean_nullable_field(due_date if due_date is not None else kwargs.get("due_date"))
+            if owner is not _UNSET or "owner" in kwargs:
+                fields["owner"] = self._clean_nullable_field(owner if owner is not _UNSET else kwargs.get("owner"))
+            if due_date is not _UNSET or "due_date" in kwargs:
+                fields["due_date"] = self._clean_nullable_field(due_date if due_date is not _UNSET else kwargs.get("due_date"))
             if status is not None:
                 clean_status = status.strip().lower()
                 valid_statuses = {"pending", "completed", "cancelled", "reopened", "blocked"}
@@ -3832,6 +3898,25 @@ class LocalDatabase:
     def wipe_all_user_data(self, recordings_dir: Optional[Path] = None) -> None:
         """Completely delete all meetings, transcripts, audio files, calendar caches, and dictation history."""
         with self._lock, self._connect() as conn:
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM rag_chunks_fts")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM rag_chunks")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM knowledge_sources")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM knowledge_items")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM ask_vox_messages")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM finalization_jobs")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM risks_and_blockers")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM meeting_markers")
+            conn.execute("UPDATE decisions SET supersedes_id = NULL")
+            conn.execute("DELETE FROM decisions")
+            conn.execute("DELETE FROM action_items")
             conn.execute("DELETE FROM transcript_segments")
             conn.execute("DELETE FROM meetings")
             conn.execute("DELETE FROM dictation_history")
@@ -4829,10 +4914,10 @@ class LocalDatabase:
         meeting_id: Optional[int] = None,
         limit: int = 40,
     ) -> List[Dict[str, Any]]:
-        tokens = [w for w in re.findall(r"[a-zA-Z0-9_]{2,}", str(query or "")) if len(w) >= 2]
+        tokens = [w for w in re.findall(r"[^\W_]{2,}", str(query or ""), re.UNICODE) if len(w) >= 2]
         if not tokens:
             return []
-        fts_query = " OR ".join(f'"{t}"' for t in tokens[:10])
+        fts_query = " OR ".join('"{}"'.format(t.replace('"', '""')) for t in tokens[:10])
         with self._read_connect() as conn:
             try:
                 if meeting_id is not None:

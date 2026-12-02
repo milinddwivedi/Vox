@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 )
 
 from voxlocal.core.logger import get_logger
+from voxlocal.ui.theme import get_scrollbar_qss, get_theme_tokens
 from voxlocal.win32.clipboard import copy_file_to_clipboard, copy_text_to_clipboard
 
 logger = get_logger("ui.video_share_dialog")
@@ -39,10 +40,23 @@ class VideoShareDialog(QDialog):
     """
     Sleek share and export modal for completed screen recordings.
     """
-    def __init__(self, video_path: str, title: str = "Screen Recording", parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        video_path: str,
+        title: str = "Screen Recording",
+        parent: Optional[QWidget] = None,
+        theme: Optional[str] = None,
+    ) -> None:
         super().__init__(parent)
         self.video_path = Path(video_path).resolve()
         self.recording_title = title
+        self._closed = False
+        self.theme = (
+            theme
+            or getattr(parent, "theme", None)
+            or getattr(parent, "_theme", None)
+            or "dark"
+        ).lower()
 
         self.setWindowTitle(f"VOX — Share {self.recording_title}")
         self.setFixedSize(680, 560)
@@ -100,12 +114,10 @@ class VideoShareDialog(QDialog):
 
         t_lay = QVBoxLayout()
         t_lay.setSpacing(2)
-        lbl_head = QLabel("Screen Recording Ready", self)
-        lbl_head.setStyleSheet("font-size: 17px; font-weight: 700; color: #F8FAFC;")
-        lbl_sub = QLabel("Lightweight MP4 generated with synchronized audio and annotations.", self)
-        lbl_sub.setStyleSheet("font-size: 12px; color: #94A3B8;")
-        t_lay.addWidget(lbl_head)
-        t_lay.addWidget(lbl_sub)
+        self.lbl_head = QLabel("Screen Recording Ready", self)
+        t_lay.addWidget(self.lbl_head)
+        self.lbl_sub = QLabel("Lightweight MP4 generated with synchronized audio and annotations.", self)
+        t_lay.addWidget(self.lbl_sub)
         hdr_lay.addLayout(t_lay)
         hdr_lay.addStretch()
 
@@ -131,8 +143,9 @@ class VideoShareDialog(QDialog):
             )
             self.lbl_thumb.setPixmap(QPixmap.fromImage(scaled))
         else:
+            t_tok = get_theme_tokens(self.theme)
             self.lbl_thumb.setText("🖥️\nPreview unavailable")
-            self.lbl_thumb.setStyleSheet("color: #64748B; font-size: 14px;")
+            self.lbl_thumb.setStyleSheet(f"color: {t_tok['text_muted']}; font-size: 14px;")
 
         p_lay.addWidget(self.lbl_thumb)
         layout.addWidget(preview_frame)
@@ -144,7 +157,10 @@ class VideoShareDialog(QDialog):
         m_lay.setContentsMargins(16, 10, 16, 10)
         m_lay.setSpacing(24)
 
-        dur_str = time.strftime("%M:%S", time.gmtime(self.duration_sec))
+        total_s = max(0, int(round(float(self.duration_sec or 0.0))))
+        hrs, rem_s = divmod(total_s, 3600)
+        mins, secs = divmod(rem_s, 60)
+        dur_str = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
         meta_items = [
             ("⏱️ Duration", dur_str),
             ("📐 Resolution", f"{self.width_px} × {self.height_px}"),
@@ -152,13 +168,18 @@ class VideoShareDialog(QDialog):
             ("💾 File Size", f"{self.size_mb:.1f} MB"),
         ]
 
+        t_tok = get_theme_tokens(self.theme)
+        self._meta_title_labels = []
+        self._meta_val_labels = []
         for label_text, val_text in meta_items:
             item_box = QVBoxLayout()
             item_box.setSpacing(2)
             lbl = QLabel(label_text, meta_frame)
-            lbl.setStyleSheet("font-size: 11px; color: #94A3B8; font-weight: 600;")
+            lbl.setStyleSheet(f"font-size: 11px; color: {t_tok['text_muted']}; font-weight: 600;")
             val = QLabel(val_text, meta_frame)
-            val.setStyleSheet("font-size: 13px; color: #F1F5F9; font-weight: 700;")
+            val.setStyleSheet(f"font-size: 13px; color: {t_tok['text_primary']}; font-weight: 700;")
+            self._meta_title_labels.append(lbl)
+            self._meta_val_labels.append(val)
             item_box.addWidget(lbl)
             item_box.addWidget(val)
             m_lay.addLayout(item_box)
@@ -200,42 +221,63 @@ class VideoShareDialog(QDialog):
         layout.addLayout(btn_lay)
 
     def _apply_theme(self) -> None:
-        self.setStyleSheet("""
-            QDialog {
-                background: #0F172A;
-            }
-            QFrame#previewFrame {
-                background: #080D15;
-                border: 1px solid rgba(255, 255, 255, 0.12);
+        t = get_theme_tokens(self.theme)
+        self.lbl_head.setStyleSheet(f"font-size: 17px; font-weight: 700; color: {t['text_primary']};")
+        self.lbl_sub.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']};")
+        self.setStyleSheet(f"""
+            QDialog {{
+                background: {t['surface']};
+                color: {t['text_primary']};
+            }}
+            QFrame#previewFrame {{
+                background: {t['surface_well']};
+                border: 1px solid {t['border']};
                 border-radius: 10px;
-            }
-            QFrame#metaFrame {
-                background: rgba(255, 255, 255, 0.04);
-                border: 1px solid rgba(255, 255, 255, 0.08);
+            }}
+            QFrame#metaFrame {{
+                background: {t['surface_alt']};
+                border: 1px solid {t['border']};
                 border-radius: 8px;
-            }
-            QPushButton {
-                background: rgba(255, 255, 255, 0.08);
-                color: #F8FAFC;
-                border: 1px solid rgba(255, 255, 255, 0.14);
+            }}
+            QPushButton {{
+                background: {t['secondary_btn_bg']};
+                color: {t['secondary_btn_text']};
+                border: 1px solid {t['border']};
                 border-radius: 6px;
                 padding: 8px 14px;
                 font-size: 13px;
                 font-weight: 600;
-            }
-            QPushButton:hover {
-                background: rgba(255, 255, 255, 0.15);
-            }
-            QPushButton#primaryBtn {
-                background: #0284C7;
-                color: #FFFFFF;
+            }}
+            QPushButton:hover {{
+                background: {t['surface_hover']};
+            }}
+            QPushButton#primaryBtn {{
+                background: {t['primary_btn_bg']};
+                color: {t['primary_btn_text']};
                 border: none;
                 font-weight: 700;
-            }
-            QPushButton#primaryBtn:hover {
-                background: #0369A1;
-            }
+            }}
+            QPushButton#primaryBtn:hover {{
+                background: {t['primary_btn_hover']};
+            }}
+            {get_scrollbar_qss(self.theme)}
         """)
+
+    def closeEvent(self, event) -> None:
+        self._closed = True
+        super().closeEvent(event)
+
+    def done(self, result: int) -> None:
+        self._closed = True
+        super().done(result)
+
+    def _safe_reset_btn(self, btn: QPushButton, text: str) -> None:
+        if self._closed:
+            return
+        try:
+            btn.setText(text)
+        except RuntimeError:
+            pass
 
     # ------------------------------------------------------------------
     # Sharing Action Handlers
@@ -245,14 +287,14 @@ class VideoShareDialog(QDialog):
             ok = copy_file_to_clipboard(self.video_path)
             if ok:
                 self.btn_copy_file.setText("✓ Copied to Clipboard!")
-                QTimer.singleShot(2500, lambda: self.btn_copy_file.setText("📋 Copy Video (File Drop)"))
+                QTimer.singleShot(2500, lambda: self._safe_reset_btn(self.btn_copy_file, "📋 Copy Video (File Drop)"))
             else:
                 QMessageBox.warning(self, "Clipboard Error", "Could not copy video file to clipboard.")
 
     def _copy_path(self) -> None:
         copy_text_to_clipboard(str(self.video_path))
         self.btn_copy_path.setText("✓ Copied!")
-        QTimer.singleShot(2000, lambda: self.btn_copy_path.setText("🔗 Copy Path"))
+        QTimer.singleShot(2000, lambda: self._safe_reset_btn(self.btn_copy_path, "🔗 Copy Path"))
 
     def _open_folder(self) -> None:
         if self.video_path.exists():
@@ -273,6 +315,6 @@ class VideoShareDialog(QDialog):
                 import shutil
                 shutil.copy2(self.video_path, dest)
                 self.btn_save_as.setText("✓ Saved!")
-                QTimer.singleShot(2000, lambda: self.btn_save_as.setText("💾 Save As..."))
+                QTimer.singleShot(2000, lambda: self._safe_reset_btn(self.btn_save_as, "💾 Save As..."))
             except Exception as exc:
                 QMessageBox.warning(self, "Save Error", f"Failed to save video: {exc}")

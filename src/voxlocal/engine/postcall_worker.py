@@ -272,8 +272,10 @@ class PostCallSubprocessRunner:
 
         creationflags = (CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
         progress_offset = 0
+        pending_prog_bytes = b""
         stdio_fh = None
-        t_start = time.monotonic()
+        active_elapsed = 0.0
+        last_tick = time.monotonic()
 
         try:
             stdio_fh = open(stdio_log_path, "w", encoding="utf-8", errors="replace")
@@ -290,14 +292,24 @@ class PostCallSubprocessRunner:
                 self.task_manager.register_subprocess(self.task_id, self._proc)
 
             def _drain_progress() -> None:
-                nonlocal progress_offset
+                nonlocal progress_offset, pending_prog_bytes
                 if not progress_path.exists():
                     return
                 try:
-                    with open(progress_path, "r", encoding="utf-8", errors="replace") as pf:
+                    with open(progress_path, "rb") as pf:
                         pf.seek(progress_offset)
-                        chunk = pf.read()
+                        raw_bytes = pf.read()
                         progress_offset = pf.tell()
+                    if not raw_bytes:
+                        return
+                    buf = pending_prog_bytes + raw_bytes
+                    last_nl = buf.rfind(b"\n")
+                    if last_nl < 0:
+                        pending_prog_bytes = buf
+                        return
+                    complete_block = buf[: last_nl + 1]
+                    pending_prog_bytes = buf[last_nl + 1 :]
+                    chunk = complete_block.decode("utf-8", errors="replace")
                     if chunk and progress_callback:
                         for raw_line in chunk.splitlines():
                             raw_line = raw_line.strip()
@@ -320,21 +332,28 @@ class PostCallSubprocessRunner:
                     self.cancel()
                     return []
 
+                is_paused = False
                 if pause_check is not None:
                     try:
-                        paused = bool(pause_check())
-                        if paused and not pause_flag_path.exists():
+                        is_paused = bool(pause_check())
+                        if is_paused and not pause_flag_path.exists():
                             pause_flag_path.write_text("pause\n", encoding="utf-8")
-                        elif not paused and pause_flag_path.exists():
+                        elif not is_paused and pause_flag_path.exists():
                             pause_flag_path.unlink(missing_ok=True)
                     except Exception:
                         pass
+
+                now_mono = time.monotonic()
+                dt_mono = max(0.0, now_mono - last_tick)
+                last_tick = now_mono
+                if not is_paused:
+                    active_elapsed += dt_mono
 
                 ret = self._proc.poll()
                 if ret is not None:
                     break
 
-                if (time.monotonic() - t_start) >= timeout_sec:
+                if active_elapsed >= timeout_sec:
                     logger.error("Post-call worker subprocess timed out after %.1fs; terminating.", timeout_sec)
                     self.cancel()
                     raise TimeoutError(f"Post-call transcription timed out after {int(timeout_sec)}s.")
@@ -358,7 +377,31 @@ class PostCallSubprocessRunner:
                     return []
                 if res.get("ok"):
                     return list(res.get("segments") or [])
+                if self.last_checkpoint_segments and not self._cancelled:
+                    err_msg = str(res.get("error") or "Post-call worker reported failure.")
+                    logger.warning(
+                        "Recovering %d ASR checkpoint segments after worker failure (%s)",
+                        len(self.last_checkpoint_segments),
+                        err_msg,
+                    )
+                    self.last_diarization_stats = {
+                        "enabled": False,
+                        "fallback_reason": f"Recovered ASR checkpoint after worker failure: {err_msg}",
+                    }
+                    return list(self.last_checkpoint_segments)
                 raise RuntimeError(str(res.get("error") or "Post-call worker reported failure."))
+
+            if self.last_checkpoint_segments and not self._cancelled:
+                logger.warning(
+                    "Recovering %d ASR checkpoint segments after unexpected worker exit (code=%s)",
+                    len(self.last_checkpoint_segments),
+                    self._proc.returncode,
+                )
+                self.last_diarization_stats = {
+                    "enabled": False,
+                    "fallback_reason": f"Recovered ASR checkpoint after unexpected exit (code={self._proc.returncode})",
+                }
+                return list(self.last_checkpoint_segments)
 
             stdio_tail = ""
             try:

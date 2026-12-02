@@ -90,6 +90,7 @@ _COLLECTIVE_OR_PASSIVE_RE = re.compile(
 CALL1A_SUMMARY_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "suggested_title": {"type": "string"},
         "meeting_purpose": {"type": "string"},
         "overall_outcome": {"type": "string"},
         "brief_summary": {"type": "string"},
@@ -101,7 +102,7 @@ CALL1A_SUMMARY_SCHEMA: Dict[str, Any] = {
                 "properties": {
                     "topic": {"type": "string"},
                     "summary": {"type": "string"},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "speakers": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": ["topic", "summary", "timestamp_str", "speakers"],
@@ -117,7 +118,7 @@ CALL1A_SUMMARY_SCHEMA: Dict[str, Any] = {
                     "summary": {"type": "string"},
                     "details": {"type": "array", "items": {"type": "string"}},
                     "participants": {"type": "array", "items": {"type": "string"}},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                 },
                 "required": ["title", "summary", "details", "participants", "timestamp_str"],
                 "additionalProperties": False,
@@ -125,6 +126,7 @@ CALL1A_SUMMARY_SCHEMA: Dict[str, Any] = {
         },
     },
     "required": [
+        "suggested_title",
         "meeting_purpose",
         "overall_outcome",
         "brief_summary",
@@ -148,7 +150,7 @@ CALL1B_RISKS_QUESTIONS_SCHEMA: Dict[str, Any] = {
                     "impact": {"type": "string", "enum": ["high", "medium", "low"]},
                     "mitigation": {"type": "string"},
                     "status": {"type": "string", "enum": ["open", "mitigated", "monitoring"]},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "evidence_quote": {"type": "string"},
                 },
                 "required": [
@@ -175,7 +177,7 @@ CALL1B_RISKS_QUESTIONS_SCHEMA: Dict[str, Any] = {
                     },
                     "asked_by": {"type": "string"},
                     "context": {"type": "string"},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "evidence_quote": {"type": "string"},
                 },
                 "required": ["question", "category", "asked_by", "context", "timestamp_str", "evidence_quote"],
@@ -199,7 +201,7 @@ CALL1B_RISKS_QUESTIONS_SCHEMA: Dict[str, Any] = {
                         ],
                     },
                     "owner": {"type": ["string", "null"]},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "evidence_quote": {"type": "string"},
                 },
                 "required": ["item", "category", "owner", "timestamp_str", "evidence_quote"],
@@ -242,7 +244,7 @@ CALL2_DECISIONS_ACTIONS_SCHEMA: Dict[str, Any] = {
                     "participants": {"type": "array", "items": {"type": "string"}},
                     "context": {"type": "string"},
                     "rationale": {"type": "string"},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "evidence_quote": {"type": "string"},
                 },
                 "required": [
@@ -275,7 +277,7 @@ CALL2_DECISIONS_ACTIONS_SCHEMA: Dict[str, Any] = {
                     },
                     "related_topic": {"type": "string"},
                     "context": {"type": "string"},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "evidence_quote": {"type": "string"},
                 },
                 "required": [
@@ -332,7 +334,7 @@ CALL3_KNOWLEDGE_SCHEMA: Dict[str, Any] = {
                     "content": {"type": "string"},
                     "aliases": {"type": "array", "items": {"type": "string"}},
                     "speaker": {"type": "string"},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "evidence_quote": {"type": "string"},
                 },
                 "required": [
@@ -366,7 +368,7 @@ def _fmt_mmss(sec: float) -> str:
 
 
 def _parse_mmss_to_sec(ts_str: str) -> Optional[float]:
-    m = re.match(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$", str(ts_str or ""))
+    m = re.match(r"^\s*(\d{1,3}):(\d{2})(?::(\d{2}))?\s*$", str(ts_str or ""))
     if not m:
         return None
     if m.group(3) is not None:
@@ -849,6 +851,12 @@ def verify_and_normalize_intelligence(
         if owner_s.lower() in ("you", "you (mic)", "me", "speaker 0"):
             owner_s = self_owner_label
 
+        has_local_mic_turns = any(
+            ("you (mic)" in str(s.get("speaker") or "").lower())
+            or (str(s.get("source_track") or "").lower() == "mic")
+            for s in segs
+        )
+
         # Owner verification guard against evidence
         if owner_s:
             # Passive/collective language without a clear first-person commitment should NOT keep a guessed owner
@@ -856,13 +864,14 @@ def verify_and_normalize_intelligence(
                 owner_s = ""
                 report["owner_downgrades"] += 1
             elif owner_s.lower() == self_owner_label.lower():
-                is_mic_turn = ("you (mic)" in seg_spk.lower()) or any(
-                    "you (mic):" in ln.lower() and bool(_EXPLICIT_SELF_COMMIT_RE.search(ln))
-                    for ln in window_txts
+                is_mic_turn = has_local_mic_turns and (
+                    ("you (mic)" in seg_spk.lower())
+                    or any("you (mic):" in ln.lower() and bool(_EXPLICIT_SELF_COMMIT_RE.search(ln)) for ln in window_txts)
                 )
-                has_self = bool(_EXPLICIT_SELF_COMMIT_RE.search(window_blob)) and is_mic_turn
+                has_self = has_local_mic_turns and bool(_EXPLICIT_SELF_COMMIT_RE.search(window_blob)) and is_mic_turn
                 has_direct_req = (
-                    bool(re.search(r"\b(?:want you to|you should|you can share)\b", window_blob, re.IGNORECASE))
+                    has_local_mic_turns
+                    and bool(re.search(r"\b(?:want you to|you should|you can share)\b", window_blob, re.IGNORECASE))
                     and ("you (mic)" in window_blob.lower())
                 )
                 has_named_assign = bool(
@@ -873,7 +882,7 @@ def verify_and_normalize_intelligence(
                     report["owner_downgrades"] += 1
                 else:
                     report["owner_self_resolved"] += 1
-        elif _EXPLICIT_SELF_COMMIT_RE.search(seg_txt) and "you (mic)" in seg_spk.lower() and "we'll" not in seg_txt.lower():
+        elif has_local_mic_turns and _EXPLICIT_SELF_COMMIT_RE.search(seg_txt) and "you (mic)" in seg_spk.lower() and "we'll" not in seg_txt.lower():
             owner_s = self_owner_label
             report["owner_self_resolved"] += 1
 
@@ -1001,7 +1010,7 @@ def verify_and_normalize_intelligence(
     out["follow_ups"] = clean_fus
 
     # 6. Sanitize Key Discussion Points, Topics & Executive/Detailed Summaries (zero greetings/timestamps in prose)
-    for sum_k in ("brief_summary", "detailed_summary", "executive_summary", "meeting_purpose", "overall_outcome"):
+    for sum_k in ("suggested_title", "brief_summary", "detailed_summary", "executive_summary", "meeting_purpose", "overall_outcome"):
         if sum_k in out and isinstance(out[sum_k], str) and out[sum_k].strip():
             out[sum_k] = clean_user_facing_text(out[sum_k])
 

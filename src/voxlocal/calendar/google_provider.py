@@ -719,12 +719,16 @@ class GoogleCalendarProvider(BaseCalendarProvider):
             return None, False, m_id
 
         try:
-            start_time = datetime.fromisoformat(str(st_str).replace("Z", "+00:00"))
-            end_time = datetime.fromisoformat(str(et_str).replace("Z", "+00:00"))
+            local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+            st_raw = str(st_str)
+            et_raw = str(et_str)
+            start_time = datetime.fromisoformat(st_raw.replace("Z", "+00:00"))
+            end_time = datetime.fromisoformat(et_raw.replace("Z", "+00:00"))
             if start_time.tzinfo is None:
-                start_time = start_time.replace(tzinfo=timezone.utc)
+                # Date-only all-day events ("YYYY-MM-DD") anchor to local midnight
+                start_time = start_time.replace(tzinfo=local_tz if len(st_raw) <= 10 else timezone.utc)
             if end_time.tzinfo is None:
-                end_time = end_time.replace(tzinfo=timezone.utc)
+                end_time = end_time.replace(tzinfo=local_tz if len(et_raw) <= 10 else timezone.utc)
         except Exception:
             return None, False, m_id
 
@@ -864,8 +868,10 @@ class GoogleCalendarProvider(BaseCalendarProvider):
                 data, code, err_code = self._http_get_json_with_recovery(url)
                 if code == 410 and not retried_410:
                     retried_410 = True
+                    max_pages = 20
                     used_incremental = False
                     self._sync_tokens.pop(cal_id, None)
+                    self._save_credentials()
                     base_url = _build_initial_url()
                     url = base_url
                     continue

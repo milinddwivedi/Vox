@@ -33,12 +33,14 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QColor,
+    QDesktopServices,
     QFontMetrics,
     QKeyEvent,
     QPainter,
     QPainterPath,
     QPen,
 )
+from PyQt6.QtCore import QUrl
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -380,6 +382,7 @@ class VoxAssistantMessageWidget(QFrame):
         self.browser.setObjectName("askAssistantBrowser")
         self.browser.setFrameShape(QFrame.Shape.NoFrame)
         self.browser.setOpenExternalLinks(False)
+        self.browser.anchorClicked.connect(self._on_anchor_clicked)
         self.browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.browser.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -491,6 +494,7 @@ class VoxAssistantMessageWidget(QFrame):
                 self.indicator.stop()
                 self.indicator.setVisible(False)
                 self.lbl_badge_icon.setVisible(True)
+                self.browser.setStyleSheet("")
                 self._render_markdown(sanitized)
                 self.browser.setVisible(True)
                 self.trailing_indicator.set_state(st)
@@ -501,6 +505,7 @@ class VoxAssistantMessageWidget(QFrame):
             self.trailing_indicator.stop()
             self.trailing_indicator.setVisible(False)
             self.lbl_badge_icon.setVisible(True)
+            self.browser.setStyleSheet("")
             body = sanitized or "No matching information was found in the selected meeting scope."
             self._render_markdown(body)
             self.browser.setVisible(True)
@@ -512,8 +517,14 @@ class VoxAssistantMessageWidget(QFrame):
             self.trailing_indicator.stop()
             self.trailing_indicator.setVisible(False)
             self.lbl_badge_icon.setVisible(True)
+            t = get_theme_tokens(self._theme)
             err_md = sanitized or (self.message.error_message or "Couldn't generate a response right now.")
             self._render_markdown(err_md)
+            self.browser.setStyleSheet(
+                f"QTextBrowser#askAssistantBrowser {{ background-color: {t.get('status_danger_bg', 'rgba(239,68,68,0.12)')}; "
+                f"border: 1px solid {t.get('status_danger', '#DC2626')}; border-radius: 10px; "
+                f"padding: 8px 10px; color: {t.get('status_danger_text', t['text_primary'])}; }}"
+            )
             self.browser.setVisible(True)
             self.btn_retry.setVisible(bool(self.message.question_for_retry))
             self.btn_copy.setVisible(bool(sanitized))
@@ -523,6 +534,7 @@ class VoxAssistantMessageWidget(QFrame):
             self.trailing_indicator.stop()
             self.trailing_indicator.setVisible(False)
             self.lbl_badge_icon.setVisible(True)
+            self.browser.setStyleSheet("")
             body = sanitized if has_text else "Generation stopped."
             self._render_markdown(body)
             self.browser.setVisible(True)
@@ -602,6 +614,11 @@ class VoxAssistantMessageWidget(QFrame):
         self.btn_copy.setToolTip("Copy response")
         self.btn_copy.setAccessibleName("Copy response")
         self._refresh_action_icons()
+
+    def _on_anchor_clicked(self, url: QUrl) -> None:
+        raw = url.toString().strip()
+        if raw.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(url)
 
     def _on_retry_clicked(self) -> None:
         q = str(self.message.question_for_retry or "").strip()
@@ -736,12 +753,19 @@ class VoxChatTextEdit(QPlainTextEdit):
         if doc is None:
             return
         fm = QFontMetrics(self.font())
-        line_cnt = max(1, int(doc.blockCount()))
-        doc_h = int(math.ceil(doc.size().height()))
-        # Ensure clean single-line compactness before wrapping
-        if doc_h <= 10:
-            doc_h = fm.lineSpacing() * line_cnt + 10
-        target = max(self._min_height, min(self._max_height, doc_h + 10))
+        # QPlainTextDocumentLayout.documentSize().height() is measured in visual (wrapped) lines, not pixels
+        visual_lines = max(1, int(round(doc.size().height())))
+        if visual_lines <= 1 and self.toPlainText():
+            try:
+                layout_lines = sum(
+                    max(1, blk.layout().lineCount() if blk.layout() is not None else 1)
+                    for blk in (doc.findBlockByNumber(i) for i in range(doc.blockCount()))
+                )
+                visual_lines = max(visual_lines, layout_lines)
+            except Exception:
+                pass
+        doc_h = fm.lineSpacing() * visual_lines + 12
+        target = max(self._min_height, min(self._max_height, doc_h))
         self.setFixedHeight(target)
 
 

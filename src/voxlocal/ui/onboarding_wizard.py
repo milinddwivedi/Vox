@@ -752,7 +752,7 @@ class VoxOnboardingWizard(QDialog):
             if hasattr(self.controller, "clear_in_app_dictation_target"):
                 self.controller.clear_in_app_dictation_target(self.tiy_editor)
             cur_state = getattr(self.controller, "_dictation_state", "idle")
-            if cur_state in ("starting", "listening", "speaking") and hasattr(
+            if cur_state in ("starting", "listening", "speaking", "hands_free") and hasattr(
                 self.controller, "cancel_dictation"
             ):
                 self.controller.cancel_dictation()
@@ -929,7 +929,7 @@ class VoxOnboardingWizard(QDialog):
             self.btn_tiy_speak.setEnabled(False)
             self.tiy_waveform.set_processing(True)
             self.lbl_tiy_status.setText(msg or "Warming up microphone & local speech model...")
-        elif state in ("listening", "speaking"):
+        elif state in ("listening", "speaking", "hands_free"):
             self._set_speak_button_role("startBtn", "⏹  Stop && Insert", enabled=True)
             self.tiy_waveform.set_processing(False)
             self.lbl_tiy_status.setText(
@@ -937,7 +937,7 @@ class VoxOnboardingWizard(QDialog):
                 if state == "speaking"
                 else "Listening — speak naturally, then click Stop & Insert"
             )
-        elif state in ("stopping", "processing"):
+        elif state in ("stopping", "processing", "transcribing"):
             self._set_speak_button_role("fathomBtn", "Transcribing...", enabled=False)
             self.tiy_waveform.set_processing(True)
             self.lbl_tiy_status.setText(msg or "Transcribing & formatting locally...")
@@ -997,20 +997,22 @@ class VoxOnboardingWizard(QDialog):
         self.btn_tiy_clear.setEnabled(True)
         self.lbl_tiy_status.setText("Sample self-corrected: removed 'um' and changed Tuesday → Wednesday.")
 
-    def _on_tiy_dictation_completed(self, text: str, *_args) -> None:
+    def _on_tiy_dictation_completed(self, text: str, *args) -> None:
         if self.stack.currentIndex() == 3 and text:
             self._tiy_received_text = True
-            cursor = self.tiy_editor.textCursor()
-            existing = self.tiy_editor.toPlainText()
-            pos = cursor.position()
-            if text == "\n":
-                to_insert = "\n"
-            elif existing and pos > 0 and not existing[pos - 1].isspace():
-                to_insert = " " + text.lstrip()
-            else:
-                to_insert = text.lstrip() if existing and pos > 0 and existing[pos - 1].isspace() else text
-            cursor.insertText(to_insert)
-            self.tiy_editor.setTextCursor(cursor)
+            method_used = str(args[1] or "") if len(args) >= 2 else ""
+            if method_used != "in_app_qt":
+                cursor = self.tiy_editor.textCursor()
+                existing = self.tiy_editor.toPlainText()
+                pos = cursor.position()
+                if text == "\n":
+                    to_insert = "\n"
+                elif existing and pos > 0 and not existing[pos - 1].isspace():
+                    to_insert = " " + text.lstrip()
+                else:
+                    to_insert = text.lstrip() if existing and pos > 0 and existing[pos - 1].isspace() else text
+                cursor.insertText(to_insert)
+                self.tiy_editor.setTextCursor(cursor)
             self.tiy_editor.ensureCursorVisible()
             self.tiy_editor.setFocus()
             self.btn_tiy_clear.setEnabled(True)
@@ -1029,7 +1031,7 @@ class VoxOnboardingWizard(QDialog):
             else:
                 self.controller.clear_in_app_dictation_target(self.tiy_editor)
                 cur_state = getattr(self.controller, "_dictation_state", "idle")
-                if cur_state in ("starting", "listening", "speaking") and hasattr(
+                if cur_state in ("starting", "listening", "speaking", "hands_free") and hasattr(
                     self.controller, "cancel_dictation"
                 ):
                     self.controller.cancel_dictation()

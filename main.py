@@ -414,9 +414,14 @@ def main() -> int:
         controller=controller,
         on_open_hub_scratchpad=lambda: open_dashboard_tab("scratchpad"),
     )
+    def _open_studio_from_drawer(mid: Optional[int] = None) -> None:
+        open_dashboard_tab("notetaker")
+        if mid is not None and hasattr(main_window, "notetaker_page"):
+            main_window.notetaker_page.select_meeting(int(mid))
+
     notetaker_drawer = VoxNotetakerDrawer(
         controller=controller,
-        on_open_meeting_studio=lambda _mid=None: open_dashboard_tab("notetaker"),
+        on_open_meeting_studio=_open_studio_from_drawer,
     )
 
     def _on_drawer_seek(meeting_id: int, sec: float) -> None:

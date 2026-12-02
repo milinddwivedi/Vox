@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from PyQt6.QtCore import (
     QAbstractListModel,
     QEvent,
+    QMimeData,
     QModelIndex,
     QPoint,
     QRect,
@@ -961,7 +962,7 @@ class TranscriptListModel(QAbstractListModel):
                 if sf and spk != sf:
                     continue
                 if q:
-                    txt = str(seg.get("text") or "").lower()
+                    txt = self._segment_display_text(seg).lower()
                     if q not in txt and q not in spk:
                         continue
                 vis.append(idx)
@@ -974,8 +975,8 @@ class TranscriptListModel(QAbstractListModel):
         orig_idx = len(self._all_segments)
         self._all_segments.append(seg)
         spk = str(seg.get("speaker") or "Speaker")
-        txt = str(seg.get("text") or "")
-        matches_speaker = (not self._speaker_filter) or (spk == self._speaker_filter)
+        txt = self._segment_display_text(seg)
+        matches_speaker = (not self._speaker_filter) or (spk.lower() == self._speaker_filter)
         matches_query = (not self._query) or (self._query in txt.lower() or self._query in spk.lower())
         if matches_speaker and matches_query:
             row = len(self._visible_indices)
@@ -1029,7 +1030,7 @@ class TranscriptListModel(QAbstractListModel):
                 spk = str(seg.get("speaker") or "Speaker")
                 st = float(seg.get("start_time") or 0.0)
                 m, s = int(st) // 60, int(st) % 60
-                txt = str(seg.get("text") or "").strip()
+                txt = self._segment_display_text(seg).strip()
                 if txt:
                     lines.append(f"{spk} [{m:02d}:{s:02d}]: {txt}")
         return "\n".join(lines)
@@ -1283,7 +1284,7 @@ class _SegmentWidgetCompatProxy:
         seg = self._tab._segments[idx]
         speaker = str(seg.get("speaker") or "Speaker")
         start_t = float(seg.get("start_time") or 0.0)
-        text = str(seg.get("text") or "")
+        text = self._tab._model._segment_display_text(seg)
         m, s = int(start_t) // 60, int(start_t) % 60
         ts_label = f"{m:02d}:{s:02d}"
 
@@ -1994,7 +1995,12 @@ class VoxFollowUpEmailDialog(QDialog):
     def _copy_html(self) -> None:
         cb = QApplication.clipboard()
         if cb:
-            cb.setText(self.email_data.get("html", ""))
+            html_payload = self._generate_rich_html()
+            plain_payload = strip_markdown_for_plain_copy(self.txt_markdown.toPlainText())
+            mime = QMimeData()
+            mime.setHtml(html_payload)
+            mime.setText(plain_payload)
+            cb.setMimeData(mime)
             self.lbl_status.show_message("✓ Copied Rich HTML email draft.")
 
     def _open_mail_client(self) -> None:
@@ -2003,12 +2009,31 @@ class VoxFollowUpEmailDialog(QDialog):
             QDesktopServices.openUrl(QUrl(mailto_url))
 
     def _generate_rich_html(self) -> str:
-        """Return rich HTML representation."""
+        """Return rich HTML representation reflecting current markdown edits if modified."""
+        md_current = self.txt_markdown.toPlainText()
+        if md_current != self.email_data.get("markdown", ""):
+            return render_safe_markdown_html(md_current, theme="light", include_timestamp_chips=False)
         return self.email_data.get("html", self.txt_html.toHtml())
 
     def _generate_mailto_url(self) -> str:
-        """Return RFC 2368 mailto URI."""
-        return self.email_data.get("mailto_url", "")
+        """Return dynamic RFC 2368 mailto URI using current Subject & Markdown edits."""
+        subj = (
+            self.txt_subject.text().strip()
+            if hasattr(self, "txt_subject")
+            else str(self.email_data.get("subject") or "Meeting Follow-Up")
+        )
+        if subj.lower().startswith("subject:"):
+            subj = subj.split(":", 1)[1].strip()
+        raw_md = (
+            self.txt_markdown.toPlainText()
+            if hasattr(self, "txt_markdown")
+            else str(self.email_data.get("markdown") or "")
+        )
+        body_plain = strip_markdown_for_plain_copy(raw_md)
+        # Keep URL safely below Windows ShellExecute ~2048 character limit
+        if len(body_plain) > 1400:
+            body_plain = body_plain[:1397].rstrip() + "..."
+        return f"mailto:?subject={urllib.parse.quote(subj)}&body={urllib.parse.quote(body_plain)}"
 
 
 _TIMESTAMP_CIT_RE = re.compile(r"\[(\d{1,2}:\d{2}(?::\d{2})?)\]")
@@ -2644,6 +2669,17 @@ class VoxSummaryDeliverablesTab(QWidget):
 
     def _toggle_summary_edit(self, editing: bool) -> None:
         self._summary_edit_mode = bool(editing)
+        if self._summary_edit_mode and self.meeting_data:
+            field_key = "detailed_summary" if self._detail_mode == "detailed" else "brief_summary"
+            cur_val = str(
+                self.meeting_data.get(field_key)
+                or self.meeting_data.get("summary")
+                or self.txt_summary.toPlainText()
+                or ""
+            ).strip()
+            self.txt_summary.blockSignals(True)
+            self.txt_summary.setPlainText(cur_val)
+            self.txt_summary.blockSignals(False)
         self.txt_summary.setVisible(self._summary_edit_mode)
         self.summary_browser.setVisible(not self._summary_edit_mode)
         self.btn_edit_summary.setText("Done Editing" if self._summary_edit_mode else "Edit")
@@ -2821,10 +2857,22 @@ class VoxSummaryDeliverablesTab(QWidget):
         try:
             if self._dirty_summary:
                 summary_text = self.txt_summary.toPlainText()
-                if hasattr(db, "update_meeting"):
-                    db.update_meeting(m_id, summary=summary_text, brief_summary=summary_text, user_edited=1)
-                self.meeting_data["summary"] = summary_text
-                self.meeting_data["brief_summary"] = summary_text
+                if self._detail_mode == "detailed":
+                    upd: Dict[str, Any] = {"detailed_summary": summary_text, "user_edited": 1}
+                    if not str(self.meeting_data.get("brief_summary") or self.meeting_data.get("summary") or "").strip():
+                        upd["summary"] = summary_text
+                        upd["brief_summary"] = summary_text
+                        self.meeting_data["summary"] = summary_text
+                        self.meeting_data["brief_summary"] = summary_text
+                    if hasattr(db, "update_meeting"):
+                        db.update_meeting(m_id, **upd)
+                    self.meeting_data["detailed_summary"] = summary_text
+                    self.txt_detailed_summary.setPlainText(summary_text)
+                else:
+                    if hasattr(db, "update_meeting"):
+                        db.update_meeting(m_id, summary=summary_text, brief_summary=summary_text, user_edited=1)
+                    self.meeting_data["summary"] = summary_text
+                    self.meeting_data["brief_summary"] = summary_text
                 self._dirty_summary = False
 
             if self._dirty_risks:
@@ -3832,6 +3880,8 @@ class VoxSummaryDeliverablesTab(QWidget):
                 self.seek_requested.emit(float(raw.split(":", 1)[1]))
             except ValueError:
                 pass
+        elif raw.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(raw))
 
     def set_ask_answer(self, answer: str, citations: Optional[List[Dict[str, Any]]] = None) -> None:
         text = (answer or "").strip()
@@ -3901,6 +3951,7 @@ class VoxKnowledgeBaseTab(QWidget):
         self.active_meeting_id: Optional[int] = None
         self._strict_meeting_scope: bool = bool(strict_meeting_scope)
         self._scope_meeting_id: Optional[int] = None
+        self._scope_meeting_ids: Optional[Set[int]] = None
         self._items: List[Dict[str, Any]] = []
         self._selected_item_id: Optional[int] = None
         self._active_category_key: str = "all"
@@ -4144,6 +4195,20 @@ class VoxKnowledgeBaseTab(QWidget):
         self.active_meeting_id = meeting_id
         self._scope_meeting_id = int(meeting_id) if (self._strict_meeting_scope and meeting_id is not None) else None
 
+    def set_scope_meeting_ids(self, meeting_ids: Optional[List[int]]) -> None:
+        """Restrict global knowledge view to items sourced from the given meeting IDs."""
+        if meeting_ids is None:
+            self._scope_meeting_ids = None
+        else:
+            self._scope_meeting_ids = {int(mid) for mid in meeting_ids if mid is not None}
+        self.refresh_items()
+
+    @staticmethod
+    def _is_item_verified(item: Dict[str, Any]) -> bool:
+        if "verified" in item and item.get("verified") is not None:
+            return int(item.get("verified") or 0) == 1
+        return int(item.get("user_edited") or 0) == 1
+
     def set_rebuild_progress(self, busy: bool, message: str = "") -> None:
         self.btn_rebuild.setEnabled(not busy)
         if message:
@@ -4240,6 +4305,21 @@ class VoxKnowledgeBaseTab(QWidget):
         except Exception:
             items = []
 
+        if (not self._strict_meeting_scope) and self._scope_meeting_ids is not None:
+            allowed_ids = self._scope_meeting_ids
+            if not allowed_ids:
+                items = []
+            else:
+                scoped: List[Dict[str, Any]] = []
+                for it in items:
+                    srcs = it.get("sources") or []
+                    direct_mid = it.get("source_meeting_id")
+                    if (direct_mid is not None and int(direct_mid) in allowed_ids) or any(
+                        int(src.get("meeting_id") or 0) in allowed_ids for src in srcs if isinstance(src, dict)
+                    ):
+                        scoped.append(it)
+                items = scoped
+
         if sub_filter:
             filtered: List[Dict[str, Any]] = []
             for it in items:
@@ -4255,7 +4335,7 @@ class VoxKnowledgeBaseTab(QWidget):
             items = filtered
 
         if ver_only:
-            items = [it for it in items if int(it.get("verified") or it.get("user_edited") or 0) == 1]
+            items = [it for it in items if self._is_item_verified(it)]
 
         self._items = items
         t = get_theme_tokens(self.theme)
@@ -4273,7 +4353,7 @@ class VoxKnowledgeBaseTab(QWidget):
             dt = str(item.get("valid_from_date") or str(item.get("updated_at") or "")[:10])
             srcs = item.get("sources") or []
             src_cnt = int(item.get("source_count") or len(srcs) or 0)
-            is_verified = int(item.get("verified") or item.get("user_edited") or 0) == 1
+            is_verified = self._is_item_verified(item)
 
             prov_parts = [f"{src_cnt} source{'s' if src_cnt != 1 else ''}"]
             if srcs and srcs[0].get("meeting_title"):
@@ -4316,7 +4396,7 @@ class VoxKnowledgeBaseTab(QWidget):
 
         self.item_list.blockSignals(False)
 
-        verified_total = sum(1 for x in self._items if int(x.get("verified") or x.get("user_edited") or 0) == 1)
+        verified_total = sum(1 for x in self._items if self._is_item_verified(x))
         self.lbl_stats.setText(f"{len(self._items)} knowledge items · {verified_total} verified")
 
         if self._items:
@@ -4374,7 +4454,7 @@ class VoxKnowledgeBaseTab(QWidget):
 
         itype = str(item.get("item_type") or "fact")
         cat_lbl = self.CATEGORY_LABELS.get(itype, itype.replace("_", " ").title())
-        is_verified = int(item.get("verified") or item.get("user_edited") or 0) == 1
+        is_verified = self._is_item_verified(item)
         st = str(item.get("status") or "active")
         dt = str(item.get("valid_from_date") or str(item.get("updated_at") or "")[:10])
         entity_name = str(item.get("entity_name") or "").strip()
@@ -4469,12 +4549,14 @@ class VoxKnowledgeBaseTab(QWidget):
                     self.open_meeting_requested.emit(int(parts[1]), float(parts[2]))
                 except ValueError:
                     pass
+        elif raw.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(url)
 
     def _on_toggle_verified_clicked(self) -> None:
         item = self._selected_item()
         if not item or not self.db or not hasattr(self.db, "set_knowledge_verified"):
             return
-        cur = int(item.get("verified") or item.get("user_edited") or 0) == 1
+        cur = self._is_item_verified(item)
         self.db.set_knowledge_verified(int(item["id"]), not cur)
         self.feedback_pill.show_message("✓ Updated verification status", kind="success")
         self.refresh_items()
@@ -4538,8 +4620,13 @@ class VoxKnowledgeBaseTab(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.set_rebuild_progress(True, "Refreshing search index...")
             extract_cur = bool(chk_extract.isChecked())
-            self.rebuild_with_extract_requested.emit(extract_cur)
-            if not extract_cur:
+            try:
+                has_rec = self.receivers(self.rebuild_with_extract_requested) > 0
+            except Exception:
+                has_rec = True
+            if has_rec:
+                self.rebuild_with_extract_requested.emit(extract_cur)
+            else:
                 self.rebuild_requested.emit()
 
     def _open_item_dialog(self, existing: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
@@ -4953,8 +5040,14 @@ class VoxMeetingStudioWorkspace(QWidget):
         sp_hdr.addWidget(self.btn_close_split)
         sp_lay.addLayout(sp_hdr)
         self.split_transcript_pane = VoxInteractiveTranscriptTab(parent=self.split_secondary_panel, theme=self.theme)
+        self.split_transcript_pane.db = self.db
         self.split_transcript_pane.seek_requested.connect(self._handle_seek_seconds)
-        self.split_transcript_pane.speaker_renamed.connect(self.tab_transcript.speaker_renamed.emit)
+        self.split_transcript_pane.speaker_renamed.connect(
+            lambda old, new: self._on_workspace_speaker_renamed(old, new, source="split")
+        )
+        self.tab_transcript.speaker_renamed.connect(
+            lambda old, new: self._on_workspace_speaker_renamed(old, new, source="main")
+        )
         sp_lay.addWidget(self.split_transcript_pane, 1)
         self.split_secondary_panel.setVisible(False)
         self.studio_split.addWidget(self.split_secondary_panel)
@@ -4969,12 +5062,22 @@ class VoxMeetingStudioWorkspace(QWidget):
         self.advanced_tabs.addTab(self.adv_mom_page, "Executive MoM")
 
         self.adv_transcripts_page = VoxInteractiveTranscriptTab(parent=self, theme=self.theme)
+        self.adv_transcripts_page.db = self.db
+        self.adv_transcripts_page.seek_requested.connect(self._handle_seek_seconds)
+        self.adv_transcripts_page.speaker_renamed.connect(
+            lambda old, new: self._on_workspace_speaker_renamed(old, new, source="adv")
+        )
         self.advanced_tabs.addTab(self.adv_transcripts_page, "Transcripts")
 
         self.adv_actions_page = VoxActionItemMatrixWidget(parent=self, theme=self.theme)
+        self.adv_actions_page.status_toggled.connect(self._on_action_status_toggled)
+        self.adv_actions_page.action_edited.connect(self._on_action_edited)
+        self.adv_actions_page.timestamp_clicked.connect(self._handle_seek_seconds)
         self.advanced_tabs.addTab(self.adv_actions_page, "Action Items")
 
         self.adv_decisions_page = VoxStructuredDecisionsWidget(parent=self, theme=self.theme)
+        self.adv_decisions_page.decision_updated.connect(self._on_decision_updated)
+        self.adv_decisions_page.timestamp_clicked.connect(self._handle_seek_seconds)
         self.advanced_tabs.addTab(self.adv_decisions_page, "Decisions")
 
         self.adv_evolution_page = QTextEdit()
@@ -5372,6 +5475,46 @@ class VoxMeetingStudioWorkspace(QWidget):
                 self._handle_seek_seconds(sec)
             except ValueError:
                 pass
+        elif raw.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(url)
+
+    def _on_workspace_speaker_renamed(self, old_name: str, clean_new: str, source: str = "main") -> None:
+        """Keep transcript panes, summary deliverables, and participant chips synced on speaker rename."""
+        if getattr(self, "_syncing_speaker_rename", False):
+            return
+        self._syncing_speaker_rename = True
+        try:
+            for seg in self._loaded_segs_cache or []:
+                if seg.get("speaker") == old_name:
+                    seg["speaker"] = clean_new
+            if source != "main" and hasattr(self, "tab_transcript"):
+                for s in self.tab_transcript._segments:
+                    if s.get("speaker") == old_name:
+                        s["speaker"] = clean_new
+                self.tab_transcript._delegate.clear_cache()
+                self.tab_transcript._segment_widgets.clear_cache()
+                self.tab_transcript._model.rename_speaker(old_name, clean_new)
+                self.tab_transcript._update_speaker_filter_options()
+                self.tab_transcript._filter_transcript()
+                if source in ("split", "adv"):
+                    self.tab_transcript.speaker_renamed.emit(old_name, clean_new)
+            if source != "split" and hasattr(self, "split_transcript_pane"):
+                if self._split_mode != "off":
+                    for s in self.split_transcript_pane._segments:
+                        if s.get("speaker") == old_name:
+                            s["speaker"] = clean_new
+                    self.split_transcript_pane._delegate.clear_cache()
+                    self.split_transcript_pane._segment_widgets.clear_cache()
+                    self.split_transcript_pane._model.rename_speaker(old_name, clean_new)
+                    self.split_transcript_pane._update_speaker_filter_options()
+                    self.split_transcript_pane._filter_transcript()
+                else:
+                    self._split_segs_dirty = True
+            self._adv_tabs_dirty = True
+            if self.active_meeting_id is not None:
+                self._refresh_summary_deliverables_only()
+        finally:
+            self._syncing_speaker_rename = False
 
     def _on_action_status_toggled(self, item_id: int, new_status: str) -> None:
         if self.db and item_id and hasattr(self.db, "update_action_item"):
@@ -5386,11 +5529,13 @@ class VoxMeetingStudioWorkspace(QWidget):
         if not self.db or not item_id or not hasattr(self.db, "update_action_item"):
             return
         try:
+            owner_arg = (payload.get("owner") or "") if "owner" in payload else None
+            due_arg = (payload.get("due_date") or "") if "due_date" in payload else None
             self.db.update_action_item(
                 int(item_id),
                 description=payload.get("description"),
-                owner=payload.get("owner"),
-                due_date=payload.get("due_date"),
+                owner=owner_arg,
+                due_date=due_arg,
                 status=payload.get("status"),
                 priority=payload.get("priority"),
                 notes=payload.get("notes"),
@@ -5399,11 +5544,19 @@ class VoxMeetingStudioWorkspace(QWidget):
         except Exception as exc:
             logger.warning("Failed editing action item %s: %s", item_id, exc)
 
-    def _on_decision_updated(self, dec_id: int, new_status: str) -> None:
+    def _on_decision_updated(self, dec_id: int, new_status: Any) -> None:
         if not self.db or not dec_id or not hasattr(self.db, "update_decision"):
             return
         try:
-            self.db.update_decision(int(dec_id), status=new_status)
+            if isinstance(new_status, dict):
+                self.db.update_decision(
+                    int(dec_id),
+                    status=new_status.get("status"),
+                    decision=new_status.get("decision"),
+                    rationale=new_status.get("rationale"),
+                )
+            else:
+                self.db.update_decision(int(dec_id), status=str(new_status or "confirmed"))
             self._refresh_summary_deliverables_only()
         except Exception as exc:
             logger.warning("Failed updating decision %s: %s", dec_id, exc)
@@ -5711,7 +5864,7 @@ class VoxMeetingStudioWorkspace(QWidget):
                 self.tab_summary.search_summary_input.blockSignals(False)
             if hasattr(self.tab_summary, "detail_mode_control"):
                 self.tab_summary.detail_mode_control.set_current("brief", emit=False)
-                self.tab_summary._detail_mode = "brief"
+                self.tab_summary._on_detail_mode_changed("brief")
             if hasattr(self.tab_transcript, "search_input"):
                 self.tab_transcript.search_input.blockSignals(True)
                 self.tab_transcript.search_input.setText("")
@@ -5728,7 +5881,7 @@ class VoxMeetingStudioWorkspace(QWidget):
             dmode = st.get("detail_mode", "brief")
             if hasattr(self.tab_summary, "detail_mode_control"):
                 self.tab_summary.detail_mode_control.set_current(dmode, emit=False)
-            self.tab_summary._detail_mode = dmode
+            self.tab_summary._on_detail_mode_changed(dmode)
             if hasattr(self.tab_summary, "search_summary_input"):
                 s_q = st.get("summary_search", "")
                 self.tab_summary.search_summary_input.setText(s_q)
@@ -5756,10 +5909,8 @@ class VoxMeetingStudioWorkspace(QWidget):
     def load_meeting(self, meeting_id: int) -> None:
         if hasattr(self, "tab_summary") and hasattr(self.tab_summary, "flush_pending_saves"):
             self.tab_summary.flush_pending_saves()
-        if hasattr(self, "tab_thoughts") and hasattr(self.tab_thoughts, "_save_timer"):
-            if self.tab_thoughts._save_timer.isActive():
-                self.tab_thoughts._save_timer.stop()
-                self.tab_thoughts._persist_thoughts()
+        if hasattr(self, "tab_thoughts") and hasattr(self.tab_thoughts, "flush_pending_saves"):
+            self.tab_thoughts.flush_pending_saves()
 
         prev_id = self.active_meeting_id
         if prev_id is not None and prev_id != meeting_id:
@@ -5768,8 +5919,12 @@ class VoxMeetingStudioWorkspace(QWidget):
         self.active_meeting_id = meeting_id
         self.tab_thoughts.meeting_id = meeting_id
         self.tab_transcript.meeting_id = meeting_id
+        self.tab_transcript._showing_provisional = False
+        self.tab_transcript._provisional_segments = []
         if hasattr(self, "split_transcript_pane"):
             self.split_transcript_pane.meeting_id = meeting_id
+            self.split_transcript_pane._showing_provisional = False
+            self.split_transcript_pane._provisional_segments = []
         self.adv_transcripts_page.meeting_id = meeting_id
         if hasattr(self.tab_knowledge, "set_active_meeting_id"):
             self.tab_knowledge.set_active_meeting_id(meeting_id)

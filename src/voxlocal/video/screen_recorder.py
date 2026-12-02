@@ -589,7 +589,7 @@ class ScreenRecorder:
         hdc_screen = user32.GetDC(0)
         hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
         hbm = gdi32.CreateCompatibleBitmap(hdc_screen, self._width, self._height)
-        gdi32.SelectObject(hdc_mem, hbm)
+        old_hbm = gdi32.SelectObject(hdc_mem, hbm)
 
         bmi = ctypes.create_string_buffer(40)
         ctypes.c_uint32.from_buffer(bmi, 0).value = 40
@@ -666,9 +666,16 @@ class ScreenRecorder:
 
                     w_cand = r.right - r.left
                     h_cand = r.bottom - r.top
+                    vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+                    vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+                    vw = int(user32.GetSystemMetrics(78) or 0)  # SM_CXVIRTUALSCREEN
+                    vh = int(user32.GetSystemMetrics(79) or 0)  # SM_CYVIRTUALSCREEN
                     if w_cand >= 64 and h_cand >= 64:
-                        cur_x = max(0, r.left)
-                        cur_y = max(0, r.top)
+                        cur_x = int(r.left)
+                        cur_y = int(r.top)
+                        if vw > 0 and vh > 0:
+                            cur_x = max(vx, min(cur_x, vx + vw - 64))
+                            cur_y = max(vy, min(cur_y, vy + vh - 64))
                         src_w = w_cand
                         src_h = h_cand
 
@@ -718,7 +725,10 @@ class ScreenRecorder:
                         pass
 
                 # 6. Pass BGRA directly to PyAV with wall-clock PTS synchronization
-                active_elapsed = self._elapsed + (now - self._resume_ts)
+                with self._lock:
+                    base_elapsed = self._elapsed
+                    resume_ts = self._resume_ts
+                active_elapsed = base_elapsed + max(0.0, now - resume_ts)
                 target_pts = int(round(active_elapsed * self.fps))
                 if target_pts <= last_pts:
                     target_pts = last_pts + 1
@@ -743,6 +753,11 @@ class ScreenRecorder:
                     container.close()
                 except Exception:
                     pass
+            try:
+                if old_hbm:
+                    gdi32.SelectObject(hdc_mem, old_hbm)
+            except Exception:
+                pass
             gdi32.DeleteObject(hbm)
             gdi32.DeleteDC(hdc_mem)
             user32.ReleaseDC(0, hdc_screen)
@@ -783,17 +798,21 @@ class ScreenRecorder:
         brush = gdi32.CreateSolidBrush(0x00FFFFFF)  # white fill
         old_pen = gdi32.SelectObject(hdc_mem, pen)
         old_brush = gdi32.SelectObject(hdc_mem, brush)
-        pts = (POINT * 4)(
-            POINT(x, y),
-            POINT(x + 14, y + 14),
-            POINT(x + 6, y + 14),
-            POINT(x, y + 19),
-        )
-        ctypes.windll.gdi32.Polygon(hdc_mem, ctypes.byref(pts), 4)
-        gdi32.SelectObject(hdc_mem, old_pen)
-        gdi32.SelectObject(hdc_mem, old_brush)
-        gdi32.DeleteObject(pen)
-        gdi32.DeleteObject(brush)
+        try:
+            pts = (POINT * 4)(
+                POINT(x, y),
+                POINT(x + 14, y + 14),
+                POINT(x + 6, y + 14),
+                POINT(x, y + 19),
+            )
+            gdi32.Polygon(hdc_mem, ctypes.byref(pts), 4)
+        except Exception:
+            pass
+        finally:
+            gdi32.SelectObject(hdc_mem, old_pen)
+            gdi32.SelectObject(hdc_mem, old_brush)
+            gdi32.DeleteObject(pen)
+            gdi32.DeleteObject(brush)
 
     def _render_ripples(self, hdc_mem, now: float, offset_x: int = 0, offset_y: int = 0) -> None:
         """Draw smooth, expanding faded rings at mouse click locations."""

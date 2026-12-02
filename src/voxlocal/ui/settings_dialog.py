@@ -655,8 +655,8 @@ class SettingsWorkspaceWidget(QWidget):
         self.combo_profile.setMinimumWidth(220)
         self.combo_profile.setMaximumWidth(260)
         self.combo_profile.setAccessibleName("Speed versus accuracy profile")
-        self.combo_profile.setAccessibleDescription("Select performance profile: Fast, Balanced, or Accurate")
-        for prof_lbl, prof in (("Fast", "fast"), ("Balanced (Recommended)", "balanced"), ("Accurate", "accurate")):
+        self.combo_profile.setAccessibleDescription("Select performance profile: Fast, Balanced, or Maximum Accuracy")
+        for prof_lbl, prof in (("Fast", "fast"), ("Balanced (Recommended)", "balanced"), ("Maximum Accuracy", "max_accuracy")):
             self.combo_profile.addItem(prof_lbl, prof)
         self.combo_profile.currentIndexChanged.connect(self._on_profile_changed)
         self._add_control_row(mic_lay, "Speed vs. Accuracy Profile", "Balance dictation latency and accuracy.", self.combo_profile)
@@ -777,7 +777,7 @@ class SettingsWorkspaceWidget(QWidget):
             nt_lay,
             "Detect Teams / Zoom / Meet Calls",
             "Show a non-intrusive card when an active call window starts.",
-            lambda v: self._save_cfg("prompt_on_call", v),
+            self._on_prompt_call_toggled,
         )
         self.sw_auto_start_call = self._add_toggle_row(
             nt_lay,
@@ -823,13 +823,13 @@ class SettingsWorkspaceWidget(QWidget):
             nt_lay,
             "Echo-Bleed Suppression",
             "Suppress remote speaker bleed picked up by open laptop microphones during post-call transcription.",
-            lambda v: self._save_cfg("post_call_echo_bleed_suppression", bool(v)),
+            lambda v: self._save_cfg("meeting_echo_bleed_suppression", bool(v)),
         )
         self.sw_glossary_norm = self._add_toggle_row(
             nt_lay,
             "Glossary & Vocabulary Normalization",
             "Apply custom vocabulary & knowledge glossary terms while keeping immutable raw ASR text.",
-            lambda v: self._save_cfg("post_call_glossary_normalization", bool(v)),
+            lambda v: self._save_cfg("meeting_glossary_correction", bool(v)),
         )
         self.combo_llm_device = QComboBox()
         self.combo_llm_device.setAccessibleName("Meeting Intelligence Execution Device")
@@ -1129,7 +1129,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.btn_connect_ms = QPushButton("Connect Outlook")
         self.btn_connect_ms.setObjectName("dawnBtn")
         self.btn_connect_ms.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_connect_ms.clicked.connect(self._on_connect_calendar_clicked)
+        self.btn_connect_ms.clicked.connect(lambda _=False: self._on_connect_calendar_clicked(0))
         ms_box.addWidget(self.btn_connect_ms)
 
         self.btn_disconnect_ms = QPushButton("Disconnect")
@@ -1148,7 +1148,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.btn_connect_google = QPushButton("Connect Google")
         self.btn_connect_google.setObjectName("dawnBtn")
         self.btn_connect_google.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_connect_google.clicked.connect(self._on_connect_calendar_clicked)
+        self.btn_connect_google.clicked.connect(lambda _=False: self._on_connect_calendar_clicked(1))
         g_box.addWidget(self.btn_connect_google)
 
         self.btn_disconnect_google = QPushButton("Disconnect")
@@ -1167,7 +1167,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.btn_connect_zoom = QPushButton("Connect Zoom")
         self.btn_connect_zoom.setObjectName("dawnBtn")
         self.btn_connect_zoom.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_connect_zoom.clicked.connect(self._on_connect_calendar_clicked)
+        self.btn_connect_zoom.clicked.connect(lambda _=False: self._on_connect_calendar_clicked(2))
         z_box.addWidget(self.btn_connect_zoom)
 
         self.btn_disconnect_zoom = QPushButton("Disconnect")
@@ -1554,8 +1554,8 @@ class SettingsWorkspaceWidget(QWidget):
             (self.sw_nt_auto_end, "notetaker_auto_end", True),
             (self.sw_nt_auto_open, "notetaker_auto_open_summary", True),
             (self.sw_nt_speakers, "notetaker_auto_detect_speakers", True),
-            (self.sw_echo_bleed, "post_call_echo_bleed_suppression", True),
-            (self.sw_glossary_norm, "post_call_glossary_normalization", True),
+            (self.sw_echo_bleed, "meeting_echo_bleed_suppression", True),
+            (self.sw_glossary_norm, "meeting_glossary_correction", True),
             (self.sw_vibe_vars, "vibe_coding_variable_recognition", True),
             (self.sw_vibe_files, "vibe_coding_file_tagging", True),
         ):
@@ -1757,6 +1757,20 @@ class SettingsWorkspaceWidget(QWidget):
     def _on_dict_mode_changed(self) -> None:
         val = str(self.combo_dict_mode.currentData() or "push_to_talk")
         self._save_cfg("dictation_mode", val, apply_hotkeys=True)
+
+    def _on_prompt_call_toggled(self, checked: bool) -> None:
+        self.controller.config.prompt_on_call = bool(checked)
+        if checked:
+            # Explicit consent mode disables silent auto-start
+            if hasattr(self, "sw_auto_start_call"):
+                self.sw_auto_start_call.blockSignals(True)
+                self.sw_auto_start_call.setChecked(False)
+                self.sw_auto_start_call.blockSignals(False)
+        else:
+            # If detection card prompt is turned off without auto-start checked, keep both consistent
+            auto_checked = bool(getattr(self, "sw_auto_start_call", None) and self.sw_auto_start_call.isChecked())
+            self.controller.config.auto_record_calls = auto_checked
+        self.controller.config.save()
 
     def _on_auto_start_call_toggled(self, checked: bool) -> None:
         if checked:
@@ -1963,10 +1977,12 @@ class SettingsWorkspaceWidget(QWidget):
         self._refresh_calendar_status()
         self.status_toast.emit("Calendar Disconnected", f"{provider_type.replace('_', ' ').title()} disconnected.")
 
-    def _on_connect_calendar_clicked(self) -> None:
+    def _on_connect_calendar_clicked(self, tab_index: int = 0) -> None:
         from voxlocal.ui.calendar_connect_dialog import VoxCalendarConnectDialog
 
         dlg = VoxCalendarConnectDialog(self.controller, theme=self._theme, parent=self)
+        if hasattr(dlg, "_select_tab"):
+            dlg._select_tab(int(tab_index) if isinstance(tab_index, int) else 0)
         dlg.connected.connect(lambda msg: self.status_toast.emit("Calendar Connection", msg))
         dlg.exec()
         self._refresh_calendar_status()

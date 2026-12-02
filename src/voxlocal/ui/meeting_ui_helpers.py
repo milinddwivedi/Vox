@@ -16,6 +16,8 @@ from typing import Callable, List, Optional, Tuple
 
 from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
+    QAbstractScrollArea,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -98,31 +100,45 @@ def _apply_inline_markdown_html(escaped_line: str, t: dict, include_timestamp_ch
     chip_bdr = t.get("chip_border", "#CBD5E1")
     code_bg = t.get("surface_well", "#E2E8F0")
 
-    # Inline code `...` (only well-formed inline spans), then strip stray dangling backticks
+    protected: List[str] = []
+
+    def _stash(html_fragment: str) -> str:
+        tok = f"\x00VOXTOK{len(protected)}\x00"
+        protected.append(html_fragment)
+        return tok
+
+    # 1. Protect inline code `...` first so bold/italic/timestamp regexes never mangle code
     s = re.sub(
         r"`([^`]+)`",
-        lambda m: f'<code style="background:{code_bg};padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:90%;">{m.group(1)}</code>',
+        lambda m: _stash(
+            f'<code style="background:{code_bg};padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:90%;">{m.group(1)}</code>'
+        ),
         escaped_line,
     )
+    # Strip stray unclosed backticks outside protected spans
     s = s.replace("`", "")
-    # Bold **...** and __...__
-    s = re.sub(r"\*\*([^\*]+)\*\*", r"<strong>\1</strong>", s)
-    s = re.sub(r"__([^_]+)__", r"<strong>\1</strong>", s)
-    # Italics *...*
-    s = re.sub(r"(?<!\*)\*([^\*]+)\*(?!\*)", r"<em>\1</em>", s)
-    # Markdown links [label](url)
+
+    # 2. Protect Markdown links [label](https?://...) so underscores/asterisks inside URLs aren't italicized/bolded
     s = re.sub(
         r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
-        lambda m: f'<a href="{m.group(2)}" style="color:{accent};text-decoration:underline;">{m.group(1)}</a>',
+        lambda m: _stash(
+            f'<a href="{m.group(2)}" style="color:{accent};text-decoration:underline;">{m.group(1)}</a>'
+        ),
         s,
     )
 
+    # 3. Bold **...** and __...__
+    s = re.sub(r"\*\*([^\*]+)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"__([^_]+)__", r"<strong>\1</strong>", s)
+    # 4. Italics *...*
+    s = re.sub(r"(?<!\*)\*([^\*]+)\*(?!\*)", r"<em>\1</em>", s)
+
     if include_timestamp_chips:
-        # Clickable [MM:SS] timestamps (Summary / Overview workspace)
+        # 5. Clickable [MM:SS] timestamps (Summary / Overview workspace)
         def _ts_badge(m: re.Match) -> str:
             lbl = m.group(1)
             sec = parse_timestamp_seconds(lbl)
-            return (
+            return _stash(
                 f'<a href="seek:{sec:.1f}" '
                 f'style="background:{chip_bg};color:{accent};border:1px solid {chip_bdr};'
                 f'border-radius:4px;padding:0px 5px;font-weight:700;text-decoration:none;font-size:11px;">'
@@ -130,6 +146,9 @@ def _apply_inline_markdown_html(escaped_line: str, t: dict, include_timestamp_ch
             )
 
         s = _TS_TOKEN_RE.sub(_ts_badge, s)
+
+    for idx, frag in enumerate(protected):
+        s = s.replace(f"\x00VOXTOK{idx}\x00", frag)
     return s
 
 
@@ -362,12 +381,34 @@ def split_markdown_sections(markdown_text: str) -> List[Tuple[str, str]]:
 class WheelForwardingFilter(QObject):
     """Forward wheel events from nested display widgets to parent scroll area so scrolling never traps."""
 
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._forwarding: bool = False
+
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Wheel:
+        if event.type() == QEvent.Type.Wheel and not self._forwarding:
             w = obj if isinstance(obj, QWidget) else None
-            if w is not None and w.parentWidget() is not None:
+            if w is not None:
+                p = w.parentWidget()
+                while p is not None:
+                    if isinstance(p, QAbstractScrollArea):
+                        vsb = p.verticalScrollBar()
+                        hsb = p.horizontalScrollBar()
+                        can_scroll = (
+                            (vsb is not None and vsb.maximum() > vsb.minimum())
+                            or (hsb is not None and hsb.maximum() > hsb.minimum())
+                        )
+                        if can_scroll and p.viewport() is not None and p.viewport() is not w:
+                            self._forwarding = True
+                            try:
+                                QApplication.sendEvent(p.viewport(), event)
+                            finally:
+                                self._forwarding = False
+                            event.accept()
+                            return True
+                    p = p.parentWidget()
                 event.ignore()
-                return True
+                return False
         return super().eventFilter(obj, event)
 
 

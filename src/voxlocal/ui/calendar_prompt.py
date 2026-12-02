@@ -58,9 +58,11 @@ class VoxMeetingPromptPopup(QWidget):
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(1000)
@@ -112,15 +114,16 @@ class VoxMeetingPromptPopup(QWidget):
         self.lbl_countdown.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {t.get('accent_amber', '#FFA946')}; background: transparent;")
         h_row.addWidget(self.lbl_countdown)
 
-        btn_close = QPushButton("✕")
-        btn_close.setFixedSize(20, 20)
-        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_close.setStyleSheet(
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setFixedSize(20, 20)
+        self.btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setStyleSheet(
             f"QPushButton {{ background: transparent; border: none; color: {t.get('text_muted', '#736E62')}; font-size: 12px; font-weight: bold; }} "
             f"QPushButton:hover {{ color: {t.get('accent_crimson', '#FF5757')}; }}"
         )
-        btn_close.clicked.connect(self.dismiss)
-        h_row.addWidget(btn_close)
+        self.btn_close.clicked.connect(self.dismiss)
+        h_row.addWidget(self.btn_close)
 
         c_layout.addLayout(h_row)
 
@@ -169,8 +172,9 @@ class VoxMeetingPromptPopup(QWidget):
 
         c_layout.addLayout(b_row)
         root_layout.addWidget(self.card)
+        self.setFixedWidth(440)
         self.apply_theme(self.theme)
-        self.setFixedSize(440, 152)
+        self.adjustSize()
 
     def apply_theme(self, theme_name: str) -> None:
         """Update prompt card styling when global Light/Dark theme toggles."""
@@ -187,6 +191,16 @@ class VoxMeetingPromptPopup(QWidget):
             self.lbl_header.setStyleSheet(
                 f"font-size: 11px; font-weight: 700; color: {t.get('accent_fathom', '#034F46')}; "
                 f"letter-spacing: 0.04em; text-transform: uppercase; background: transparent;"
+            )
+        if hasattr(self, "lbl_countdown"):
+            warn_col = "#B45309" if self.theme == "light" else "#FCD34D"
+            self.lbl_countdown.setStyleSheet(
+                f"font-size: 11px; font-weight: 600; color: {warn_col}; background: transparent;"
+            )
+        if hasattr(self, "btn_close"):
+            self.btn_close.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {t.get('text_muted', '#736E62')}; font-size: 12px; font-weight: bold; }} "
+                f"QPushButton:hover {{ color: {t.get('accent_crimson', '#FF5757')}; }}"
             )
         if hasattr(self, "lbl_title"):
             self.lbl_title.setStyleSheet(
@@ -250,18 +264,29 @@ class VoxMeetingPromptPopup(QWidget):
         org = meeting.organizer or "Organizer"
         platform = meeting.location or ("Teams" if meeting.is_online else "In-Person")
         att_preview = f" ({', '.join(meeting.attendees[:2])})" if meeting.attendees else ""
-        self.lbl_meta.setText(f"Organized by {org} • {att_count} Attendees{att_preview} • {platform}")
+        meta_full = f"Organized by {org} • {att_count} Attendees{att_preview} • {platform}"
+        self.lbl_meta.setText(self.lbl_meta.fontMetrics().elidedText(meta_full, Qt.TextElideMode.ElideRight, 396))
+        self.lbl_meta.setToolTip(meta_full)
+        self.adjustSize()
 
+        danger_col = "#DC2626" if self.theme == "light" else "#F87171"
+        warn_col = "#B45309" if self.theme == "light" else "#FCD34D"
         if minutes_until_start <= 0:
             self.lbl_countdown.setText("Starting Now!")
-            self.lbl_countdown.setStyleSheet("font-size: 11px; font-weight: 700; color: #EF4444;")
+            self.lbl_countdown.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {danger_col}; background: transparent;")
         else:
             self.lbl_countdown.setText(f"in {minutes_until_start}m")
-            self.lbl_countdown.setStyleSheet("font-size: 11px; font-weight: 600; color: #F59E0B;")
+            self.lbl_countdown.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {warn_col}; background: transparent;")
 
         self._countdown_timer.start()
         self.show()
+        self._position_bottom_right()
         logger.info("Shown advance meeting prompt for: %s (in %dm)", meeting.title, minutes_until_start)
+
+    def hideEvent(self, event: Any) -> None:
+        if self._countdown_timer.isActive():
+            self._countdown_timer.stop()
+        super().hideEvent(event)
 
     def _update_countdown(self) -> None:
         if not self._target_start_time:
@@ -272,9 +297,15 @@ class VoxMeetingPromptPopup(QWidget):
             target = target.replace(tzinfo=timezone.utc)
 
         diff = (target - now).total_seconds()
+        if diff < -120:
+            self._countdown_timer.stop()
+            self.dismiss()
+            return
         if diff <= 0:
+            danger_col = "#DC2626" if self.theme == "light" else "#F87171"
             self.lbl_countdown.setText("Starting Now!")
-            self.lbl_countdown.setStyleSheet("font-size: 11px; font-weight: 700; color: #EF4444;")
+            self.lbl_countdown.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {danger_col}; background: transparent;")
+            self._countdown_timer.stop()
         else:
             m = int(diff) // 60
             s = int(diff) % 60

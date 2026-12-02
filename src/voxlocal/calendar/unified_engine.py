@@ -42,8 +42,8 @@ def normalize_meeting_join_id(url: Optional[str]) -> str:
         return ""
     u = url.lower().strip()
 
-    # 1. Zoom: extract numeric meeting ID
-    m_zoom = re.search(r"zoom(?:\.us|gov\.com)/j/([0-9]{9,12})", u)
+    # 1. Zoom: extract numeric meeting ID (j/, w/, s/)
+    m_zoom = re.search(r"zoom(?:\.us|gov\.com)/(?:j|w|s)/([0-9]{9,12})", u)
     if m_zoom:
         return f"zoom_{m_zoom.group(1)}"
 
@@ -52,10 +52,13 @@ def normalize_meeting_join_id(url: Optional[str]) -> str:
     if m_meet:
         return f"meet_{m_meet.group(1)}"
 
-    # 3. Microsoft Teams: extract thread ID or message ID
-    m_teams = re.search(r"19%3ameeting_([a-zA-Z0-9_\-]+)%40thread", u)
+    # 3. Microsoft Teams: extract thread ID, live meet slug, or message ID
+    m_teams = re.search(r"19(?::|%3a)meeting_([a-zA-Z0-9_\-]+)(?:@|%40)thread", u)
     if m_teams:
         return f"teams_{m_teams.group(1)}"
+    m_teams_live = re.search(r"teams\.live\.com/meet/([a-zA-Z0-9_\-]+)", u)
+    if m_teams_live:
+        return f"teams_{m_teams_live.group(1)}"
     m_teams_alt = re.search(r"/meetup-join/([^/?#]+)", u)
     if m_teams_alt:
         return f"teams_{m_teams_alt.group(1)[:40]}"
@@ -421,7 +424,7 @@ class UnifiedCalendarEngine(QObject):
             is_auth = (
                 conn_state in ("connected", "syncing", "offline_cached", "disabled")
                 or bool(db_meta.get("last_sync_at"))
-                or bool(self._auth_broker and self._auth_broker.load_credentials(self.user_id, key))
+                or bool(self.auth_broker and self.auth_broker.load_credentials(self.user_id, key))
             )
 
         if not enabled:

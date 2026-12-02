@@ -484,6 +484,9 @@ class AppController(QObject):
             self.hotkey_manager.start()
 
         # Foreground window polling timer (every 150ms on main thread)
+        self._last_stop_flush_done = threading.Event()
+        self._last_stop_flush_done.set()
+        self._call_poll_in_progress: bool = False
         self._focus_timer = QTimer(self)
         self._focus_timer.setInterval(150)
         self._focus_timer.timeout.connect(self._poll_foreground_window)
@@ -813,6 +816,11 @@ class AppController(QObject):
     def is_meeting_recording(self) -> bool:
         with self._state_lock:
             return self._capture_state in ("recording", "paused")
+
+    @property
+    def registered_ui_hwnds(self) -> Set[int]:
+        ft = getattr(self, "focus_tracker", None)
+        return set(getattr(ft, "_own_hwnds", set()) or set())
 
     def _on_meeting_capture_ended(self) -> None:
         logger.info("Meeting capture provider reported call stage closed -> auto-stopping meeting.")
@@ -1235,14 +1243,20 @@ class AppController(QObject):
                 logger.warning("Failed reapplying hotkeys after %s update: %s", key, e)
 
     def hide_flow_bar_temporarily(self, hours: float = 1.0) -> None:
-        self.config.flow_bar_hidden_until = time.time() + max(60.0, hours * 3600.0)
+        dur_s = max(60.0, float(hours) * 3600.0)
+        self.config.flow_bar_hidden_until = time.time() + dur_s
         self.config.save()
         fp = getattr(self, "floating_pill", None)
         if fp is not None:
-            fp.hide()
+            if hasattr(fp, "hide_widget"):
+                fp.hide_widget()
+            else:
+                fp.hide()
+            if QCoreApplication.instance() is not None:
+                QTimer.singleShot(min(int(dur_s * 1000), 2_000_000_000), fp.show)
 
     def mute_reminders_temporarily(self, hours: float = 12.0) -> None:
-        self.config.reminder_muted_until = time.time() + max(60.0, hours * 3600.0)
+        self.config.reminder_muted_until = time.time() + max(60.0, float(hours) * 3600.0)
         self.config.save()
 
     def get_active_meeting_count(self) -> int:
@@ -1468,10 +1482,16 @@ class AppController(QObject):
 
     def _on_calendar_meeting_alert(self, meeting: Any, mins_until: int, alert_type: str) -> None:
         """Handle calendar alerts and route directly to unified FlowBar."""
+        muted_until = float(getattr(self.config, "reminder_muted_until", 0.0) or 0.0)
+        if time.time() < muted_until or self._capture_state in ("recording", "paused"):
+            return
         title = getattr(meeting, "title", "Upcoming Meeting")
         plat = getattr(meeting, "platform", "generic_meeting")
         fp = getattr(self, "floating_pill", None)
         if fp is not None and hasattr(fp, "set_pill_state"):
+            cur_st = getattr(getattr(fp, "pill_state", None), "name", str(getattr(fp, "_state", "")))
+            if "LISTENING" in str(cur_st).upper() or "ACTIVE_RECORDING" in str(cur_st).upper():
+                return
             if mins_until <= 5:
                 fp.set_pill_state(
                     "CARD_NOTIFICATION",
@@ -1480,6 +1500,9 @@ class AppController(QObject):
                         "platform": plat,
                         "minutes_until_start": mins_until,
                         "alert_type": alert_type,
+                        "source": "calendar",
+                        "auto_start": False,
+                        "calendar_meeting": meeting,
                     },
                 )
             else:
@@ -1490,6 +1513,8 @@ class AppController(QObject):
                         "platform": plat,
                         "countdown_text": f"in {mins_until}m",
                         "minutes_until_start": mins_until,
+                        "source": "calendar",
+                        "calendar_meeting": meeting,
                     },
                 )
 
@@ -2545,6 +2570,18 @@ class AppController(QObject):
             self.transcribe_profile_changed.emit(profile)
             logger.info("Transcribe profile switched to: %s", profile)
 
+    def set_compute_type(self, compute_type: str) -> None:
+        """Persist compute precision setting and propagate to local transcriber."""
+        val = (compute_type or "default").strip() or "default"
+        self.config.compute_type = val
+        self.config.save()
+        if hasattr(self.transcriber, "compute_type"):
+            try:
+                self.transcriber.compute_type = val
+            except Exception:
+                pass
+        logger.info("Whisper compute precision updated to: %s", val)
+
     @staticmethod
     def _is_usable_in_app_widget(widget: Any) -> bool:
         if widget is None:
@@ -3237,8 +3274,13 @@ class AppController(QObject):
         is_auto_detected: bool = False,
         platform: Optional[str] = None,
     ) -> Tuple[bool, str]:
+        def _release_starting_state() -> None:
+            with self._state_lock:
+                if self._capture_state == "starting":
+                    self._capture_state = "idle"
+
         with self._state_lock:
-            if self._capture_state in ("recording", "paused"):
+            if self._capture_state in ("starting", "recording", "paused"):
                 return False, "A meeting recording is already active. Click 'Stop & Save' to finalize it."
             if self._screen_rec_state in ("recording", "paused"):
                 return False, "A PC screen recording is currently active. Please stop screen recording before starting Meeting Studio."
@@ -3274,8 +3316,10 @@ class AppController(QObject):
                 new_speaker_threshold=0.085,
                 profile_store=getattr(self.transcriber, "speaker_profile_store", None),
             )
+            self._capture_state = "starting"
 
-        with operation_context(self._active_meeting_corr_id, "start_meeting"):
+        try:
+          with operation_context(self._active_meeting_corr_id, "start_meeting"):
             # Resolve explicit recording mode ("audio_only" vs "audio_video")
             if recording_mode in ("audio_only", "audio_video"):
                 should_rec_screen = (recording_mode == "audio_video")
@@ -3340,7 +3384,7 @@ class AppController(QObject):
             )
 
             mode = capture_mode or self.config.meeting_capture_mode
-            timestamp_slug = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp_slug = f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:18]}_{self._active_meeting_corr_id[-4:]}"
             clean_title = (title or "").strip()
             meeting_title = clean_title or f"Meeting {datetime.now().strftime('%Y-%m-%d %H:%M')}"
             meeting_folder = self.config.recordings_dir / f"meeting_{timestamp_slug}"
@@ -3561,6 +3605,8 @@ class AppController(QObject):
             self.meeting_state_changed.emit("recording", status_text)
             self.history_updated.emit()
             return True, msg
+        finally:
+            _release_starting_state()
 
     def pause_meeting_recording(self) -> bool:
         with self._state_lock:
@@ -3664,60 +3710,71 @@ class AppController(QObject):
         self.meeting_state_changed.emit("transcribing", "Saving audio & finalizing offline transcript...")
 
         session_cancel_event = threading.Event()
+        if hasattr(self, "_last_stop_flush_done"):
+            self._last_stop_flush_done.clear()
         if meeting_id is not None:
             with self._state_lock:
                 self._finalizing_jobs.add(meeting_id, session_cancel_event)
 
         def _stop_and_finalize_worker() -> None:
             stream_telemetry: Dict[str, Any] = {}
-            # 1. Stop streaming transcriber in worker thread (scoped to this meeting_id)
-            if st_transcriber:
-                try:
-                    st_mid = getattr(st_transcriber, "_meeting_id", None)
-                    if not isinstance(st_mid, int) or st_mid in (None, meeting_id):
-                        try:
-                            st_transcriber.stop(expected_meeting_id=meeting_id)
-                        except TypeError:
-                            st_transcriber.stop()
-                        if hasattr(st_transcriber, "get_stream_telemetry"):
-                            raw_tel = st_transcriber.get_stream_telemetry()
-                            if isinstance(raw_tel, dict):
-                                stream_telemetry = raw_tel
-                except Exception as st_exc:
-                    logger.debug("Error stopping streaming transcriber: %s", st_exc)
-
-            # 2. Stop audio recorder immediately (before potentially slow video encoding stop)
             try:
-                result = (
-                    audio_recorder.stop(preserve_separate_tracks=preserve_tracks)
-                    if audio_recorder is not None
-                    else None
-                )
-            except Exception as exc:
-                logger.warning("Error stopping MeetingRecorder: %s", exc)
-                result = None
+                # 1. Stop streaming transcriber in worker thread (scoped to this meeting_id)
+                if st_transcriber:
+                    try:
+                        st_mid = getattr(st_transcriber, "_meeting_id", None)
+                        if not isinstance(st_mid, int) or st_mid in (None, meeting_id):
+                            try:
+                                st_transcriber.stop(expected_meeting_id=meeting_id)
+                            except TypeError:
+                                st_transcriber.stop()
+                            if hasattr(st_transcriber, "get_stream_telemetry"):
+                                raw_tel = st_transcriber.get_stream_telemetry()
+                                if isinstance(raw_tel, dict):
+                                    stream_telemetry = raw_tel
+                    except Exception as st_exc:
+                        logger.debug("Error stopping streaming transcriber: %s", st_exc)
 
-            # 3. Stop video recorder in worker thread
-            video_path = ""
-            if vid_recorder:
+                # 2. Stop audio recorder immediately (before potentially slow video encoding stop)
                 try:
-                    raw_vid = vid_recorder.stop()
-                    diag = vid_recorder.get_capture_diagnostics() if hasattr(vid_recorder, "get_capture_diagnostics") else {}
-                    if (
-                        raw_vid
-                        and isinstance(raw_vid, (str, Path))
-                        and not hasattr(raw_vid, "_mock_return_value")
-                        and not type(raw_vid).__name__.startswith("Mock")
-                        and "MagicMock" not in str(raw_vid)
-                        and "<Mock" not in str(raw_vid)
-                    ):
-                        video_path = str(raw_vid)
-                        import json
-                        diag_path = Path(video_path).with_name("capture_diagnostics.json")
-                        diag_path.parent.mkdir(parents=True, exist_ok=True)
-                        diag_path.write_text(json.dumps(diag, indent=2, default=str), encoding="utf-8")
+                    if audio_recorder is not None:
+                        try:
+                            result = audio_recorder.stop(
+                                preserve_separate_tracks=preserve_tracks,
+                                defer_mix=True,
+                            )
+                        except TypeError:
+                            result = audio_recorder.stop(preserve_separate_tracks=preserve_tracks)
+                    else:
+                        result = None
                 except Exception as exc:
-                    logger.warning("Error stopping MeetingVideoRecorder: %s", exc)
+                    logger.warning("Error stopping MeetingRecorder: %s", exc)
+                    result = None
+
+                # 3. Stop video recorder in worker thread
+                video_path = ""
+                if vid_recorder:
+                    try:
+                        raw_vid = vid_recorder.stop()
+                        diag = vid_recorder.get_capture_diagnostics() if hasattr(vid_recorder, "get_capture_diagnostics") else {}
+                        if (
+                            raw_vid
+                            and isinstance(raw_vid, (str, Path))
+                            and not hasattr(raw_vid, "_mock_return_value")
+                            and not type(raw_vid).__name__.startswith("Mock")
+                            and "MagicMock" not in str(raw_vid)
+                            and "<Mock" not in str(raw_vid)
+                        ):
+                            video_path = str(raw_vid)
+                            import json
+                            diag_path = Path(video_path).with_name("capture_diagnostics.json")
+                            diag_path.parent.mkdir(parents=True, exist_ok=True)
+                            diag_path.write_text(json.dumps(diag, indent=2, default=str), encoding="utf-8")
+                    except Exception as exc:
+                        logger.warning("Error stopping MeetingVideoRecorder: %s", exc)
+            finally:
+                if hasattr(self, "_last_stop_flush_done"):
+                    self._last_stop_flush_done.set()
 
             if not result:
                 if meeting_id is not None:
@@ -3732,7 +3789,7 @@ class AppController(QObject):
                         logger.debug("Failed updating aborted meeting #%s in db: %s", meeting_id, exc_upd)
                     with self._state_lock:
                         self._finalizing_jobs.discard(meeting_id)
-                self.meeting_state_changed.emit("idle", "Meeting stopped")
+                self._safe_emit_finalization_progress("idle", "Meeting stopped")
                 return
 
             # Recover meeting indexing if ID was missed or deleted mid-flight
@@ -3762,7 +3819,7 @@ class AppController(QObject):
                     logger.error("Error creating recovery index for stopped meeting: %s", exc)
 
             if current_mid is None:
-                self.meeting_state_changed.emit("idle", "Meeting stopped")
+                self._safe_emit_finalization_progress("idle", "Meeting stopped")
                 return
 
             try:
@@ -3827,13 +3884,13 @@ class AppController(QObject):
 
     def cancel_finalization(self, meeting_id: Optional[int] = None) -> None:
         """Cooperatively request cancellation of active meeting finalization pipeline."""
-        self._cancel_finalization_event.set()
         with self._state_lock:
             if meeting_id is not None:
                 evt = self._finalizing_jobs.get(meeting_id)
                 if evt and isinstance(evt, threading.Event):
                     evt.set()
             else:
+                self._cancel_finalization_event.set()
                 for evt in list(self._finalizing_jobs.values()):
                     if isinstance(evt, threading.Event):
                         evt.set()
@@ -3909,8 +3966,10 @@ class AppController(QObject):
             except Exception as exc:
                 logger.error("Error stopping previous meeting during call switch: %s", exc)
 
-            # Wait briefly for previous audio recorder to release its writer lock
-            if getattr(self, "meeting_recorder", None):
+            # Wait for previous audio/video recorder to release its streams before opening Call B
+            if hasattr(self, "_last_stop_flush_done"):
+                self._last_stop_flush_done.wait(timeout=2.5)
+            elif getattr(self, "meeting_recorder", None):
                 t_end = time.monotonic() + 1.5
                 while getattr(self.meeting_recorder, "is_recording", False) and time.monotonic() < t_end:
                     time.sleep(0.04)
@@ -4667,6 +4726,7 @@ class AppController(QObject):
                 llm_fallback_reason = ""
                 engagement_score = 85
                 topics_str = "General Meeting"
+                suggested_title = ""
                 smart_folder_id = meeting_obj.get("folder_id") if meeting_obj else None
 
                 ai_allowed, ai_gate_reason, _ai_gate_msg = self.can_use_ai_summary_feature()
@@ -4753,6 +4813,7 @@ class AppController(QObject):
                         engagement_score = int(analysis.get("engagement_score", 85))
                         topics_list = analysis.get("topics", [])
                         topics_str = ", ".join(topics_list)
+                        suggested_title = str(analysis.get("suggested_title") or "").strip()[:100]
 
                         if analysis.get("decisions"):
                             decisions_str = "\n".join(
@@ -4842,11 +4903,14 @@ class AppController(QObject):
 
                         if smart_folder_id is None:
                             m_title_str = meeting_obj.get("title", "") if meeting_obj else ""
-                            title_lower = (m_title_str + " " + topics_str).lower()
+                            haystack_low = f"{m_title_str} {topics_str}".lower()
+                            haystack_tokens = set(re.findall(r"[a-z0-9]{3,}", haystack_low))
+                            stop_tokens = {"the", "and", "for", "with", "meeting", "meetings", "general", "call", "sync"}
                             folders = self.db.list_folders()
                             for f in folders:
-                                fname = f["name"].lower()
-                                if fname in title_lower or any(word in title_lower for word in fname.split()):
+                                fname = str(f.get("name") or "").strip().lower()
+                                ftokens = set(re.findall(r"[a-z0-9]{3,}", fname)) - stop_tokens
+                                if (fname and len(fname) >= 4 and fname in haystack_low) or bool(ftokens & haystack_tokens):
                                     smart_folder_id = f["id"]
                                     break
                     except Exception as intel_exc:
@@ -4941,8 +5005,38 @@ class AppController(QObject):
                 except Exception:
                     pass
 
-                self.db.update_meeting(
-                    meeting_id,
+                latest_mtg = self.db.get_meeting(meeting_id) or {}
+                live_folder_id = latest_mtg.get("folder_id")
+                effective_folder_id = live_folder_id if live_folder_id is not None else smart_folder_id
+                if effective_folder_id is not None:
+                    try:
+                        valid_folder_ids = {int(f["id"]) for f in self.db.list_folders()}
+                        if int(effective_folder_id) not in valid_folder_ids:
+                            effective_folder_id = None
+                    except Exception:
+                        effective_folder_id = None
+
+                upgraded_title = None
+                cur_title_str = str(latest_mtg.get("title") or "").strip()
+                generic_exact = {
+                    "", "zoom meeting", "microsoft teams meeting", "teams meeting", "google meet",
+                    "meeting notes", "quick meeting", "recorded call", "untitled meeting", "meeting",
+                }
+                cur_low = cur_title_str.lower()
+                is_generic_title = (cur_low in generic_exact) or cur_low.startswith(
+                    ("zoom meeting (", "teams call (", "google meet (", "quick meeting (")
+                )
+                sug_low = suggested_title.lower().strip()
+                if (
+                    is_generic_title
+                    and int(latest_mtg.get("user_edited") or 0) != 1
+                    and suggested_title
+                    and len(suggested_title) >= 4
+                    and sug_low not in generic_exact
+                ):
+                    upgraded_title = suggested_title
+
+                update_kwargs: Dict[str, Any] = dict(
                     status=final_status,
                     model_used=used_model,
                     completeness_report_json=comp_json_str,
@@ -4965,7 +5059,7 @@ class AppController(QObject):
                     video_path=video_path,
                     engagement_score=engagement_score,
                     topics=topics_str,
-                    folder_id=smart_folder_id,
+                    folder_id=effective_folder_id,
                     post_call_stage=("completed" if final_status == "completed" else final_status),
                     post_call_status_message=(
                         "Transcript saved (AI Summary requires Google Sign-In or VOX Pro)"
@@ -4974,6 +5068,9 @@ class AppController(QObject):
                     ),
                     post_call_engine_summary=engine_summary,
                 )
+                if upgraded_title:
+                    update_kwargs["title"] = upgraded_title
+                self.db.update_meeting(meeting_id, **update_kwargs)
                 if hasattr(self.db, "update_finalization_job"):
                     try:
                         self.db.update_finalization_job(
@@ -5061,10 +5158,11 @@ class AppController(QObject):
                 pass
         with self._state_lock:
             self._pending_job_payloads.pop(int(meeting_id), None)
-        self.set_meeting_lifecycle_state(
-            MeetingLifecycleState.FAILED,
-            f"Meeting #{meeting_id} finalization was cancelled in Stage {current_stage}",
-        )
+            if self._capture_state == "idle":
+                self.set_meeting_lifecycle_state(
+                    MeetingLifecycleState.FAILED,
+                    f"Meeting #{meeting_id} finalization was cancelled in Stage {current_stage}",
+                )
         with self._state_lock:
             self._finalizing_jobs.discard(meeting_id)
         self._safe_emit_finalization_progress("error", f"Processing cancelled in Stage {current_stage}")
@@ -5349,18 +5447,28 @@ class AppController(QObject):
                 final_path = vid_path_str
                 if vid_path_str and audio_result and audio_result.mixed_wav_path and os.path.exists(audio_result.mixed_wav_path):
                     try:
-                        self.pc_screen_recorder.mux_audio_into_video(
-                            Path(vid_path_str),
+                        vid_p = Path(vid_path_str)
+                        mux_ok = self.pc_screen_recorder.mux_audio_into_video(
+                            vid_p,
                             Path(audio_result.mixed_wav_path),
                         )
+                        fallback_vid = vid_p.with_name(vid_p.stem + "_with_audio.mp4")
+                        if mux_ok and fallback_vid.exists() and fallback_vid.stat().st_size > 1000:
+                            if not vid_p.exists() or fallback_vid.stat().st_mtime >= vid_p.stat().st_mtime:
+                                final_path = str(fallback_vid)
+                                if rec_id and hasattr(self.db, "update_screen_recording"):
+                                    try:
+                                        self.db.update_screen_recording(rec_id, file_path=final_path)
+                                    except Exception:
+                                        pass
                     except Exception as exc:
                         logger.warning("Error muxing screen audio: %s", exc)
 
                 # Update DB record with duration & file size
-                if rec_id and vid_path_str and Path(vid_path_str).exists():
+                if rec_id and final_path and Path(final_path).exists():
                     try:
                         dur = audio_result.duration_sec if audio_result else 0.0
-                        sz = os.path.getsize(vid_path_str)
+                        sz = os.path.getsize(final_path)
                         self.db.finish_screen_recording(rec_id, dur, sz)
                     except Exception as db_exc:
                         logger.debug("Error updating screen recording DB entry: %s", db_exc)
@@ -5522,11 +5630,11 @@ class AppController(QObject):
             frames = getattr(self.pc_screen_recorder, "_total_frames", 0)
             self.screen_recording_tick.emit(elapsed, frames)
 
-    def show_meeting_prompt_popup(self, session_info: Any) -> None:
+    def show_meeting_prompt_popup(self, session_info: Any, title_override: Optional[str] = None) -> None:
         """Consolidate meeting detection alert into unified bottom-center FlowBar."""
         fp = getattr(self, "floating_pill", None)
         if fp is not None and hasattr(fp, "set_pill_state"):
-            title = getattr(session_info, "clean_title", None) or getattr(session_info, "title", "Call")
+            title = (title_override or "").strip() or getattr(session_info, "clean_title", None) or getattr(session_info, "title", "Call")
             plat = getattr(session_info, "platform", "Call")
             cfg = getattr(self, "config", None)
             allow_auto_start = bool(getattr(cfg, "auto_record_calls", True)) and not bool(getattr(cfg, "prompt_on_call", True))
@@ -5548,6 +5656,15 @@ class AppController(QObject):
 
     def _poll_call_detector(self) -> None:
         """Layered detection of active Teams, Zoom, Google Meet, or Webex meetings."""
+        if getattr(self, "_call_poll_in_progress", False):
+            return
+        self._call_poll_in_progress = True
+        try:
+            self._poll_call_detector_impl()
+        finally:
+            self._call_poll_in_progress = False
+
+    def _poll_call_detector_impl(self) -> None:
         if self._screen_rec_state in ("recording", "paused"):
             return
         is_rec_now = self._capture_state in ("recording", "paused")
@@ -5660,7 +5777,7 @@ class AppController(QObject):
 
                 if not getattr(self, "_active_meeting_calendar_event_id", "") and hasattr(self, "calendar_engine") and self.calendar_engine:
                     try:
-                        raw_win_title = sess.raw_title if sess else ""
+                        raw_win_title = getattr(sess, "window_title", "") if sess else ""
                         matched_mtg = self.match_active_call_to_calendar_meeting(
                             detected_platform=app_name,
                             window_title=raw_win_title or title,
@@ -5677,6 +5794,10 @@ class AppController(QObject):
                     except Exception as e_cal:
                         logger.debug("Auto calendar association note: %s", e_cal)
 
+                muted_until = float(getattr(self.config, "reminder_muted_until", 0.0) or 0.0)
+                if time.time() < muted_until and self._capture_state == "idle":
+                    return
+
                 if self._capture_state == "idle":
                     self.set_meeting_lifecycle_state(
                         MeetingLifecycleState.MEETING_DETECTED,
@@ -5689,10 +5810,11 @@ class AppController(QObject):
                             MeetingLifecycleState.AWAITING_CONFIRMATION,
                             f"Awaiting confirmation for {app_name}: {title}",
                         )
-                        # Explicit non-activating bottom-right user consent popup
+                        # Explicit non-activating user consent card (avoid duplicate CARD_NOTIFICATION reset when sess present)
                         if sess:
-                            self.show_meeting_prompt_popup(sess)
-                        self.call_detected.emit(app_name, title)
+                            self.show_meeting_prompt_popup(sess, title_override=title)
+                        else:
+                            self.call_detected.emit(app_name, title)
                         self.notification_requested.emit(
                             "Active Call Detected",
                             f"{title} ({app_name}) — Click Record on VOX FlowBar to start notes.",
@@ -5712,8 +5834,9 @@ class AppController(QObject):
                         return
                     logger.info("Consecutive call detected while recording: %s - %s", app_name, title)
                     if sess:
-                        self.show_meeting_prompt_popup(sess)
-                    self.call_detected.emit(app_name, title)
+                        self.show_meeting_prompt_popup(sess, title_override=title)
+                    else:
+                        self.call_detected.emit(app_name, title)
             elif event == "ended":
                 if self._meeting_prompt_popup and self._meeting_prompt_popup.isVisible():
                     self._meeting_prompt_popup.close()
@@ -5800,7 +5923,7 @@ class AppController(QObject):
                         "Meeting Ended",
                         f"{app_name} call ended. Finalizing meeting notes and transcription...",
                     )
-                else:
+                elif self._capture_state == "idle":
                     self.set_meeting_lifecycle_state(MeetingLifecycleState.NO_MEETING_DETECTED, "No active meeting detected.")
             elif (
                 self._capture_state in ("recording", "paused")
@@ -6649,6 +6772,16 @@ class AppController(QObject):
             except Exception:
                 pass
 
+        if self._capture_state in ("recording", "paused"):
+            try:
+                self.stop_meeting_recording()
+                if hasattr(self, "_last_stop_flush_done"):
+                    self._last_stop_flush_done.wait(timeout=5.0)
+            except Exception as exc:
+                logger.warning("Error stopping meeting on controller shutdown: %s", exc)
+        elif self.meeting_recorder.state != "idle":
+            self.meeting_recorder.stop(preserve_separate_tracks=self.config.preserve_separate_tracks)
+
         with self._state_lock:
             for ev in list(self._retrans_wait_events.values()):
                 ev.set()
@@ -6662,7 +6795,7 @@ class AppController(QObject):
                 pass
         if hasattr(self, "_finalize_thread") and self._finalize_thread and self._finalize_thread.is_alive():
             try:
-                self._finalize_thread.join(timeout=1.0)
+                self._finalize_thread.join(timeout=2.0)
             except Exception:
                 pass
         if hasattr(self, "_streaming_queue"):
@@ -6749,13 +6882,6 @@ class AppController(QObject):
             self.stop_screen_recording()
         if hasattr(self, "screen_recorder") and self.screen_recorder.is_recording:
             self.screen_recorder.stop()
-        if self._capture_state in ("recording", "paused"):
-            try:
-                self.stop_meeting_recording()
-            except Exception as exc:
-                logger.warning("Error stopping meeting on controller shutdown: %s", exc)
-        elif self.meeting_recorder.state != "idle":
-            self.meeting_recorder.stop(preserve_separate_tracks=self.config.preserve_separate_tracks)
         if hasattr(self, "metering") and self.metering is not None and hasattr(self.metering, "close"):
             try:
                 self.metering.close()

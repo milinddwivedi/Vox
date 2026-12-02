@@ -2040,8 +2040,8 @@ class VoxActionItemMatrixWidget(QFrame):
                 return
             updates = {
                 "description": new_desc,
-                "owner": e_owner.text().strip() or None,
-                "due_date": e_due.text().strip() or None,
+                "owner": e_owner.text().strip(),
+                "due_date": e_due.text().strip(),
                 "status": str(c_st.currentData() or "pending"),
                 "priority": str(c_pr.currentData() or ""),
                 "notes": e_notes.text().strip(),
@@ -2465,28 +2465,44 @@ class VoxProcessingProgressCard(QFrame):
             lbl = QLabel(short_name)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setToolTip(tip)
-            lbl.setStyleSheet("font-size: 10px; font-weight: 600; padding: 4px 6px; border-radius: 4px; background: rgba(255,255,255,0.05); color: #8B949E;")
             stepper_row.addWidget(lbl, 1)
             self.step_labels.append(lbl)
         layout.addLayout(stepper_row)
 
         self.lbl_message = QLabel("Saving video recording and synchronizing dual-channel audio...")
-        self.lbl_message.setStyleSheet("font-size: 11.5px; color: #E2E8F0; font-weight: 500;")
         self.lbl_message.setWordWrap(True)
         layout.addWidget(self.lbl_message)
+        self.set_stage_message(self._current_stage, self.lbl_message.text())
+
+    def set_theme(self, theme_name: str) -> None:
+        self.theme = (theme_name or "dark").lower()
+        self.set_stage_message(self._current_stage, self.lbl_message.text())
+
+    apply_theme = set_theme
 
     def set_stage_message(self, stage_idx: int, message: str) -> None:
+        t = get_theme_tokens(getattr(self, "theme", "dark"))
         self._current_stage = max(1, min(4, stage_idx))
         self.lbl_step_num.setText(f"Step {self._current_stage} of 4")
         self.progress_bar.setValue(self._current_stage * 25)
         self.lbl_message.setText(message)
+        self.lbl_message.setStyleSheet(f"font-size: 11.5px; color: {t['text_primary']}; font-weight: 500;")
         for idx, lbl in enumerate(self.step_labels, start=1):
             if idx < self._current_stage:
-                lbl.setStyleSheet("font-size: 10px; font-weight: 700; padding: 4px 6px; border-radius: 4px; background: rgba(16, 185, 129, 0.2); color: #10B981;")
+                lbl.setStyleSheet(
+                    f"font-size: 10px; font-weight: 700; padding: 4px 6px; border-radius: 4px; "
+                    f"background: {t['status_success_bg']}; color: {t['status_success_text']};"
+                )
             elif idx == self._current_stage:
-                lbl.setStyleSheet("font-size: 10px; font-weight: 700; padding: 4px 6px; border-radius: 4px; background: rgba(56, 189, 248, 0.25); color: #38BDF8; border: 1px solid #38BDF8;")
+                lbl.setStyleSheet(
+                    f"font-size: 10px; font-weight: 700; padding: 4px 6px; border-radius: 4px; "
+                    f"background: {t['status_info_bg']}; color: {t['status_info_text']}; border: 1px solid {t['status_info']};"
+                )
             else:
-                lbl.setStyleSheet("font-size: 10px; font-weight: 600; padding: 4px 6px; border-radius: 4px; background: rgba(255,255,255,0.05); color: #8B949E;")
+                lbl.setStyleSheet(
+                    f"font-size: 10px; font-weight: 600; padding: 4px 6px; border-radius: 4px; "
+                    f"background: {t['surface_alt']}; color: {t['text_muted']};"
+                )
 
 
 # ======================================================================
@@ -2502,9 +2518,10 @@ class VoxMeetingDashboardHeader(QFrame):
 
     def __init__(self, parent: Optional[QWidget] = None, theme: str = "dark") -> None:
         super().__init__(parent)
-        self.theme = theme
+        self.theme = (theme or "dark").lower()
         self.setObjectName("cardFrame")
         self._build_ui()
+        self.set_theme(self.theme)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -2513,20 +2530,18 @@ class VoxMeetingDashboardHeader(QFrame):
 
         top = QHBoxLayout()
         top.setSpacing(10)
-        lbl_dash = QLabel("📊 Executive Meeting Intelligence")
-        lbl_dash.setStyleSheet("font-size: 13.5px; font-weight: 800; color: #E2E8F0;")
-        top.addWidget(lbl_dash)
+        self.lbl_dash = QLabel("📊 Executive Meeting Intelligence")
+        top.addWidget(self.lbl_dash)
 
         self.lbl_offline_badge = QLabel("🛡️ 100% Offline Local Engine")
-        self.lbl_offline_badge.setStyleSheet("font-size: 10px; font-weight: 700; color: #10B981; background: rgba(16, 185, 129, 0.12); border-radius: 4px; padding: 2px 6px;")
         top.addWidget(self.lbl_offline_badge)
         top.addStretch()
 
-        btn_go_reports = QPushButton("📋 Open Meeting Reports Library →")
-        btn_go_reports.setFixedHeight(28)
-        btn_go_reports.setStyleSheet("QPushButton { font-size: 11px; font-weight: 700; color: #38BDF8; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 6px; padding: 2px 10px; } QPushButton:hover { background: rgba(56, 189, 248, 0.25); }")
-        btn_go_reports.clicked.connect(self.view_reports_clicked.emit)
-        top.addWidget(btn_go_reports)
+        self.btn_go_reports = QPushButton("📋 Open Meeting Reports Library →")
+        self.btn_go_reports.setFixedHeight(28)
+        self.btn_go_reports.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_go_reports.clicked.connect(self.view_reports_clicked.emit)
+        top.addWidget(self.btn_go_reports)
         layout.addLayout(top)
 
         kpi_row = QHBoxLayout()
@@ -2552,14 +2567,36 @@ class VoxMeetingDashboardHeader(QFrame):
         c_layout.setSpacing(2)
 
         lbl_t = QLabel(title)
-        lbl_t.setStyleSheet("font-size: 10.5px; font-weight: 600; color: #8B949E;")
+        lbl_t.setObjectName("kpiTitle")
         c_layout.addWidget(lbl_t)
 
         lbl_v = QLabel(value)
         lbl_v.setObjectName("kpiValue")
-        lbl_v.setStyleSheet("font-size: 15px; font-weight: 800; color: #F1F5F9;")
         c_layout.addWidget(lbl_v)
         return cell
+
+    def set_theme(self, theme_name: str) -> None:
+        self.theme = (theme_name or "dark").lower()
+        t = get_theme_tokens(self.theme)
+        self.lbl_dash.setStyleSheet(f"font-size: 13.5px; font-weight: 800; color: {t['text_primary']};")
+        self.lbl_offline_badge.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; color: {t['status_success_text']}; "
+            f"background: {t['status_success_bg']}; border-radius: 4px; padding: 2px 6px;"
+        )
+        self.btn_go_reports.setStyleSheet(
+            f"QPushButton {{ font-size: 11px; font-weight: 700; color: {t['accent_fathom']}; "
+            f"background: {t['accent_fathom_tint']}; border: 1px solid {t['chip_border']}; border-radius: 6px; padding: 2px 10px; }} "
+            f"QPushButton:hover {{ background: {t['sidebar_active']}; }}"
+        )
+        for cell in (self.kpi_meetings, self.kpi_hours, self.kpi_actions, self.kpi_decisions):
+            lbl_t = cell.findChild(QLabel, "kpiTitle")
+            lbl_v = cell.findChild(QLabel, "kpiValue")
+            if lbl_t is not None:
+                lbl_t.setStyleSheet(f"font-size: 10.5px; font-weight: 600; color: {t['text_muted']};")
+            if lbl_v is not None:
+                lbl_v.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {t['text_primary']};")
+
+    apply_theme = set_theme
 
     def update_stats(self, total_meetings: int, total_sec: float, pending_actions: int, total_decisions: int) -> None:
         val_m = self.kpi_meetings.findChild(QLabel, "kpiValue")
@@ -3206,21 +3243,18 @@ class VoxEmptyStateWidget(QFrame):
         # Subtitle
         self.lbl_sub = QLabel(subtitle)
         self.lbl_sub.setWordWrap(True)
-        self.lbl_sub.setFixedWidth(480)
+        self.lbl_sub.setMaximumWidth(480)
         self.lbl_sub.setMinimumHeight(44)
-        self.lbl_sub.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.lbl_sub.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_sub.setAccessibleName(subtitle)
         lay.addWidget(self.lbl_sub, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # Quick start container
+        # Quick start container (responsive wrapping layout so cards never clip on narrower viewports)
         self.cards_wrap = QWidget(self)
-        self.cards_wrap.setFixedHeight(112)
-        self.cards_wrap.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self._cards_layout = QHBoxLayout(self.cards_wrap)
-        self._cards_layout.setContentsMargins(0, 8, 0, 8)
-        self._cards_layout.setSpacing(12)
-        self._cards_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.cards_wrap.setMinimumHeight(104)
+        self.cards_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._cards_layout = VoxFlowLayout(self.cards_wrap, margin=8, h_spacing=12, v_spacing=10)
         lay.addWidget(self.cards_wrap)
 
         # Primary action button

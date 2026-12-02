@@ -10,6 +10,7 @@ Provides comprehensive 100% offline local AI & algorithmic reasoning across reco
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import time
@@ -176,12 +177,19 @@ def resolve_relative_due_date(
     # If anchor meeting timestamp is missing or unparseable
     anchor_dt: Optional[datetime] = None
     if meeting_timestamp:
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ"):
-            try:
-                anchor_dt = datetime.strptime(str(meeting_timestamp).strip(), fmt)
-                break
-            except Exception:
-                continue
+        ts_clean = str(meeting_timestamp).strip()
+        try:
+            iso_candidate = ts_clean[:-1] + "+00:00" if ts_clean.endswith("Z") else ts_clean
+            anchor_dt = datetime.fromisoformat(iso_candidate).replace(tzinfo=None)
+        except Exception:
+            anchor_dt = None
+        if anchor_dt is None:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ"):
+                try:
+                    anchor_dt = datetime.strptime(ts_clean, fmt)
+                    break
+                except Exception:
+                    continue
 
     if anchor_dt is None:
         return {
@@ -290,8 +298,8 @@ def resolve_relative_due_date(
         except Exception:
             pass
 
-    # Weekdays ("next week Thursday" vs "Friday")
-    else:
+    # Weekdays ("next week Thursday" vs "Friday") & unrecognized fallback
+    if resolved_date_str is None:
         weekdays = {
             "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
             "friday": 4, "saturday": 5, "sunday": 6
@@ -734,6 +742,23 @@ class MeetingIntelligenceEngine:
             )
 
             _emit_status("generating")
+            if not citations and not self._last_retrieved_knowledge and not structured_ctx:
+                refusal_msg = (
+                    f"No matching transcript evidence or structured records were found in {effective_scope_label} "
+                    "to answer this question accurately."
+                )
+                if on_token:
+                    on_token(refusal_msg)
+                return {
+                    "question": question,
+                    "answer": refusal_msg,
+                    "citations": [],
+                    "intent": intent.value,
+                    "suggestions": ["Summarize this meeting", "List all action items"],
+                    "effective_scope_label": effective_scope_label,
+                    "validation": {"grounded": True, "absent_fact_refusal": True},
+                    "cancelled": False,
+                }
             if self.llm_engine and getattr(self.llm_engine, "is_available", lambda: False)() and (citations or self._last_retrieved_knowledge or structured_ctx):
                 try:
                     meeting_title = scoped_meeting.get("title") if scoped_meeting else None
@@ -1468,12 +1493,17 @@ class MeetingIntelligenceEngine:
         ])
         email_md = "\n".join(md_lines)
 
-        # HTML format with executive inline styling
+        # HTML format with executive inline styling (strictly escaped against HTML/XSS injection)
         decisions_html = ""
         if decisions_list:
             d_items = "".join(
-                f'<li style="margin-bottom: 6px;"><b>{d["decision"]}</b>'
-                f'{" — <i style=\'color:#4B5563;\'>" + d["rationale"] + "</i>" if d["rationale"] else ""}</li>'
+                f'<li style="margin-bottom: 6px;"><b>{html.escape(str(d["decision"]))}</b>'
+                + (
+                    f" — <i style='color:#4B5563;'>{html.escape(str(d['rationale']))}</i>"
+                    if d["rationale"]
+                    else ""
+                )
+                + "</li>"
                 for d in decisions_list
             )
             decisions_html = f"""
@@ -1488,24 +1518,32 @@ class MeetingIntelligenceEngine:
                 task_items = "".join(
                     f'<li style="margin-bottom: 4px;">'
                     f'<span style="display:inline-block; width:12px; height:12px; border:1px solid #9CA3AF; margin-right:6px; vertical-align:middle; border-radius:2px;"></span>'
-                    f'{itm["description"]}'
-                    f'{" <span style=\'color:#2563EB; font-size:12px;\'>(" + itm["due_date"] + ")</span>" if itm["due_date"] and itm["due_date"] != "TBD" else ""}'
-                    f'</li>'
+                    f'{html.escape(str(itm["description"]))}'
+                    + (
+                        f" <span style='color:#2563EB; font-size:12px;'>({html.escape(str(itm['due_date']))})</span>"
+                        if itm["due_date"] and itm["due_date"] != "TBD"
+                        else ""
+                    )
+                    + "</li>"
                     for itm in items
                 )
-                owner_blocks.append(f'<div style="margin-bottom: 10px;"><b style="color: #111827;">{owner}</b><ul style="list-style-type: none; padding-left: 8px; margin: 4px 0;">{task_items}</ul></div>')
+                owner_blocks.append(
+                    f'<div style="margin-bottom: 10px;"><b style="color: #111827;">{html.escape(str(owner))}</b>'
+                    f'<ul style="list-style-type: none; padding-left: 8px; margin: 4px 0;">{task_items}</ul></div>'
+                )
             actions_html = f"""
             <h3 style="color: #1F2937; margin-top: 18px; margin-bottom: 8px; font-size: 15px; border-bottom: 1px solid #E5E7EB; padding-bottom: 4px;">Action Items & Ownership</h3>
             {"".join(owner_blocks)}
             """
 
+        exec_summary_html = html.escape(str(exec_summary or "")).replace("\n", "<br/>")
         email_html = f"""
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 1.5; color: #1F2937; max-width: 680px;">
-            <p style="font-size: 14px; margin-bottom: 14px;">{greeting}</p>
+            <p style="font-size: 14px; margin-bottom: 14px;">{html.escape(greeting)}</p>
             <p style="font-size: 14px; margin-bottom: 14px;">Thank you for attending today's session. Here is a summary of our discussion, confirmed decisions, and assigned action items:</p>
             <div style="background-color: #F9FAFB; border-left: 4px solid #3B82F6; padding: 12px 16px; margin-bottom: 16px; border-radius: 4px;">
                 <b style="color: #1E40AF; font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em;">Executive Summary</b>
-                <p style="margin: 6px 0 0 0; font-size: 14px; color: #374151;">{exec_summary}</p>
+                <p style="margin: 6px 0 0 0; font-size: 14px; color: #374151;">{exec_summary_html}</p>
             </div>
             {decisions_html}
             {actions_html}
@@ -1955,6 +1993,7 @@ class MeetingIntelligenceEngine:
                         "text": rh.get("text", ""),
                         "quote": rh.get("quote", rh.get("text", "")),
                         "source_type": "hybrid_rag",
+                        "semantic_sim": float(rh.get("semantic_sim", 0.0)),
                         "_relevance": 12.0 + float(rh.get("lexical_hits", 0)) * 3.0 + max(0.0, float(rh.get("semantic_sim", 0.0))) * 6.0,
                     })
             except Exception as ks_exc:
@@ -2084,7 +2123,7 @@ class MeetingIntelligenceEngine:
 
             text = r.get("text", "")
             t_lower = text.lower()
-            score = 0.0
+            score = float(r.get("_relevance") or 0.0) * 0.4 + max(0.0, float(r.get("semantic_sim") or 0.0)) * 8.0
 
             # Exact phrase match boost
             if len(tokens) > 1 and " ".join(tokens) in t_lower:
@@ -3071,7 +3110,7 @@ class MeetingMinutesPipeline:
                 raw_owner = a.get("owner")
                 owner_clean = str(raw_owner).strip() if (raw_owner is not None and str(raw_owner).strip()) else ""
                 owner = None if owner_clean.lower() in ("", "none", "null", "unassigned", "unassigned — confirmation required", "owner unknown", "not specified", "n/a") else owner_clean
-                raw_due = a.get("due_date")
+                raw_due = a.get("due_date") if a.get("due_date") is not None else a.get("due_date_text")
                 due_clean = str(raw_due).strip() if (raw_due is not None and str(raw_due).strip()) else ""
                 due_raw = None if due_clean.lower() in ("", "none", "null", "not specified", "no due date", "n/a", "tbd") else due_clean
 
@@ -3097,7 +3136,7 @@ class MeetingMinutesPipeline:
                 quote = str(a.get("evidence_quote", "")).strip()
                 t_sec, spk = cls._match_timestamp(evidence_items, quote, a.get("timestamp_str", ""))
                 matched_quote = quote or next((it["text"] for it in evidence_items if abs(it["start"] - t_sec) < 1.0), evidence_items[0]["text"])
-                ctype = str(a.get("commitment_type") or ("confirmed_commitment" if owner else "needs_confirmation")).strip().lower()
+                ctype = str(a.get("confirmation_state") or a.get("commitment_type") or ("confirmed_commitment" if owner else "needs_confirmation")).strip().lower()
                 if ctype not in ("confirmed_commitment", "suggested_action", "needs_confirmation"):
                     ctype = "confirmed_commitment" if owner else "needs_confirmation"
                 action_items.append({
@@ -3186,6 +3225,7 @@ class MeetingMinutesPipeline:
             # 5. Executive Summary & Detailed Summary (clean user-perspective prose)
             llm_brief = clean_user_facing_text(str(llm_analysis.get("brief_summary") or llm_analysis.get("executive_summary") or "").strip())
             llm_detailed = clean_user_facing_text(str(llm_analysis.get("detailed_summary") or "").strip())
+            suggested_title = clean_user_facing_text(str(llm_analysis.get("suggested_title") or "").strip())[:100]
             meeting_purpose = clean_user_facing_text(str(llm_analysis.get("meeting_purpose") or "").strip())
             overall_outcome = clean_user_facing_text(str(llm_analysis.get("overall_outcome") or "").strip())
             if llm_brief:
@@ -3209,6 +3249,7 @@ class MeetingMinutesPipeline:
             executive_summary = cls._synthesize_executive_summary(evidence_items, participants, decisions, action_items)
             llm_brief = executive_summary
             llm_detailed = ""
+            suggested_title = ""
             meeting_purpose = ""
             overall_outcome = ""
             llm_topics_struct = []
@@ -3326,6 +3367,7 @@ class MeetingMinutesPipeline:
         }
 
         return {
+            "suggested_title": suggested_title,
             "mom_markdown": mom_markdown,
             "mom_json": mom_json,
             "summary": mom_markdown,
@@ -3947,7 +3989,13 @@ class MeetingMinutesPipeline:
                 ev_quote = (d.get("evidence_quote") or "").replace("|", "-").strip()
                 if len(ev_quote) > 60:
                     ev_quote = ev_quote[:57] + "..."
-                sec.append(f"| {d.get('decision_id', 'DEC')} | {d.get('decision', '')} | {d.get('category', 'Confirmed')} | {format_seconds_hms(d.get('timestamp_sec', 0.0))} | {d.get('speaker', 'Speaker')} | \"{ev_quote}\" |")
+                dec_cell = str(d.get("decision") or "").replace("|", "-").strip()
+                stat_cell = str(d.get("decision_state") or d.get("status") or "confirmed").replace("_", " ").capitalize()
+                spk_cell = str(d.get("speaker") or "Speaker").replace("|", "-").strip()
+                sec.append(
+                    f"| {d.get('decision_id', 'DEC')} | {dec_cell} | {stat_cell} | "
+                    f"{format_seconds_hms(d.get('timestamp_sec', 0.0))} | {spk_cell} | \"{ev_quote}\" |"
+                )
             sec.append("")
         else:
             sec.append("• No explicit final decisions declared during this session.\n")
@@ -4204,12 +4252,17 @@ class MeetingMinutesPipeline:
         ])
         email_md = "\n".join(md_lines)
 
-        # HTML format with executive inline styling
+        # HTML format with executive inline styling (strictly escaped against HTML/XSS injection)
         decisions_html = ""
         if decisions_list:
             d_items = "".join(
-                f'<li style="margin-bottom: 6px;"><b>{d["decision"]}</b>'
-                f'{" — <i style=\'color:#4B5563;\'>" + d["rationale"] + "</i>" if d["rationale"] else ""}</li>'
+                f'<li style="margin-bottom: 6px;"><b>{html.escape(str(d["decision"]))}</b>'
+                + (
+                    f" — <i style='color:#4B5563;'>{html.escape(str(d['rationale']))}</i>"
+                    if d["rationale"]
+                    else ""
+                )
+                + "</li>"
                 for d in decisions_list
             )
             decisions_html = f"""
@@ -4224,24 +4277,32 @@ class MeetingMinutesPipeline:
                 task_items = "".join(
                     f'<li style="margin-bottom: 4px;">'
                     f'<span style="display:inline-block; width:12px; height:12px; border:1px solid #9CA3AF; margin-right:6px; vertical-align:middle; border-radius:2px;"></span>'
-                    f'{itm["description"]}'
-                    f'{" <span style=\'color:#2563EB; font-size:12px;\'>(" + itm["due_date"] + ")</span>" if itm["due_date"] and itm["due_date"] != "TBD" else ""}'
-                    f'</li>'
+                    f'{html.escape(str(itm["description"]))}'
+                    + (
+                        f" <span style='color:#2563EB; font-size:12px;'>({html.escape(str(itm['due_date']))})</span>"
+                        if itm["due_date"] and itm["due_date"] != "TBD"
+                        else ""
+                    )
+                    + "</li>"
                     for itm in items
                 )
-                owner_blocks.append(f'<div style="margin-bottom: 10px;"><b style="color: #111827;">{owner}</b><ul style="list-style-type: none; padding-left: 8px; margin: 4px 0;">{task_items}</ul></div>')
+                owner_blocks.append(
+                    f'<div style="margin-bottom: 10px;"><b style="color: #111827;">{html.escape(str(owner))}</b>'
+                    f'<ul style="list-style-type: none; padding-left: 8px; margin: 4px 0;">{task_items}</ul></div>'
+                )
             actions_html = f"""
             <h3 style="color: #1F2937; margin-top: 18px; margin-bottom: 8px; font-size: 15px; border-bottom: 1px solid #E5E7EB; padding-bottom: 4px;">Action Items & Ownership</h3>
             {"".join(owner_blocks)}
             """
 
+        exec_summary_html = html.escape(str(exec_summary or "")).replace("\n", "<br/>")
         email_html = f"""
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 1.5; color: #1F2937; max-width: 680px;">
-            <p style="font-size: 14px; margin-bottom: 14px;">{greeting}</p>
+            <p style="font-size: 14px; margin-bottom: 14px;">{html.escape(greeting)}</p>
             <p style="font-size: 14px; margin-bottom: 14px;">Thank you for attending today's session. Here is a summary of our discussion, confirmed decisions, and assigned action items:</p>
             <div style="background-color: #F9FAFB; border-left: 4px solid #3B82F6; padding: 12px 16px; margin-bottom: 16px; border-radius: 4px;">
                 <b style="color: #1E40AF; font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em;">Executive Summary</b>
-                <p style="margin: 6px 0 0 0; font-size: 14px; color: #374151;">{exec_summary}</p>
+                <p style="margin: 6px 0 0 0; font-size: 14px; color: #374151;">{exec_summary_html}</p>
             </div>
             {decisions_html}
             {actions_html}

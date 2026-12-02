@@ -45,6 +45,7 @@ ENGLISH_HOMOGRAPH_EXCLUSIONS = frozenset(
     {
         "to", "me", "par", "in", "on", "at", "or", "so", "no", "do",
         "go", "is", "it", "he", "we", "be", "as", "us", "am", "an",
+        "main", "hum",
     }
 )
 
@@ -55,8 +56,8 @@ HINDI_ROMAN_CUES = frozenset(
         "matlab", "abhi", "achha", "accha", "acha", "theek", "thik",
         "karna", "karne", "karke", "karta", "karti", "karte", "karo", "karein",
         "raha", "rahi", "rahe", "hoga", "hogi", "honge", "hua", "hui", "huye",
-        "mera", "meri", "mere", "hum", "humein", "humko", "aap", "aapka", "aapko",
-        "tum", "tumhara", "yahan", "wahan", "lekin", "phir", "bhi", "mein", "main",
+        "mera", "meri", "mere", "humein", "humko", "aap", "aapka", "aapko",
+        "tum", "tumhara", "yahan", "wahan", "lekin", "phir", "bhi", "mein",
         "woh", "yeh", "bahut", "bohot", "chahiye", "samajh", "dekho", "suno",
         "bolna", "batao", "bataiye", "baat", "kaam", "paisa", "paise", "sirf",
         "bilkul", "wala", "wali", "wale", "kal", "aaj", "kuch", "sab", "koi",

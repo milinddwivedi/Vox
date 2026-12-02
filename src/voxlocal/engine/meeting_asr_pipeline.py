@@ -247,16 +247,16 @@ def suppress_mic_echo_bleed(
         sys_sl = sys_audio[sys_s:sys_e]
 
         is_bleed = False
-        if sys_sl.size >= mic_sl.size + 160:
+        if mic_sl.size >= int(0.15 * SR) and sys_sl.size >= mic_sl.size + 160:
             # Evaluate RMS on direct aligned overlap inside system track
             ov_s = min(s_idx, sys_audio.size)
             ov_e = min(e_idx, sys_audio.size)
             sys_direct = sys_audio[ov_s:ov_e] if ov_e > ov_s else sys_sl
             sys_rms = float(np.sqrt(np.mean(np.square(sys_direct)))) if sys_direct.size else 0.0
             mic_rms = float(ch.get("rms") or np.sqrt(np.mean(np.square(mic_sl))))
-            if sys_rms >= 0.003:
+            if sys_rms >= 0.003 and mic_rms > 0.0:
                 xcorr = _max_normalized_xcorr(mic_sl, sys_sl)
-                if (xcorr >= xcorr_threshold and mic_rms <= 1.8 * sys_rms) or (xcorr >= 0.45):
+                if (xcorr >= xcorr_threshold and mic_rms <= 1.8 * sys_rms) or (xcorr >= 0.45 and mic_rms <= 2.4 * sys_rms):
                     is_bleed = True
 
         if is_bleed:
@@ -300,7 +300,8 @@ def apply_meeting_glossary(
     seen_low: set[str] = set()
 
     for row in (vocabulary or []):
-        if not int(row.get("is_active", 1) or 1):
+        is_act = row.get("is_active", 1)
+        if is_act is not None and int(is_act) == 0:
             continue
         cat = str(row.get("category") or "").strip().lower()
         if "accent" in cat:
@@ -443,13 +444,11 @@ def assign_speaker_to_segment(
 
     mid = 0.5 * (start_sec + end_sec)
     nearest_spk = default_speaker
-    nearest_dist = 2.0  # Max 2.0s tolerance for nearest-turn fallback
+    nearest_dist = 2.5  # Max 2.5s tolerance for nearest-turn fallback
     for dt in diar_turns:
-        d = 0.0
-        if mid < float(dt["start_sec"]):
-            d = float(dt["start_sec"]) - mid
-        elif mid > float(dt["end_sec"]):
-            d = mid - float(dt["end_sec"])
+        t0 = float(dt["start_sec"])
+        t1 = float(dt["end_sec"])
+        d = max(0.0, t0 - mid, mid - t1)
         if d < nearest_dist:
             nearest_dist = d
             nearest_spk = str(dt["speaker"])

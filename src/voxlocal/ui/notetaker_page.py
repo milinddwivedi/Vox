@@ -440,6 +440,7 @@ class NotetakerPage(QWidget):
         self._cal_filter: str = "today"
         self._cached_calendar_meetings: List[Any] = []
         self._cal_user_toggled: bool = False
+        self._cal_user_dismissed: bool = False
         self._prepared_calendar_meeting: Optional[Any] = None
         self._silent_loopback_since: Optional[float] = None
         self._first_interrupted_id: Optional[int] = None
@@ -559,31 +560,6 @@ class NotetakerPage(QWidget):
         if app is not None:
             app.setActiveWindow(self)
 
-    def closeEvent(self, event: Any) -> None:
-        if hasattr(self, "_search_debounce_timer") and self._search_debounce_timer.isActive():
-            self._search_debounce_timer.stop()
-        if hasattr(self, "overall_view") and hasattr(self.overall_view, "_search_timer"):
-            if self.overall_view._search_timer.isActive():
-                self.overall_view._search_timer.stop()
-        studio = getattr(self, "studio", None)
-        if studio is not None:
-            tab_sum = getattr(studio, "tab_summary", None)
-            if tab_sum is not None and hasattr(tab_sum, "flush_pending_saves"):
-                tab_sum.flush_pending_saves()
-            tab_th = getattr(studio, "tab_thoughts", None)
-            th_timer = getattr(tab_th, "_save_timer", None) if tab_th is not None else None
-            if th_timer is not None and th_timer.isActive():
-                th_timer.stop()
-                if hasattr(tab_th, "_persist_thoughts"):
-                    tab_th._persist_thoughts()
-        if hasattr(self, "media_player"):
-            try:
-                self.media_player.stop()
-                self.media_player.setSource(QUrl())
-            except Exception:
-                pass
-        super().closeEvent(event)
-
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 12)
@@ -607,7 +583,9 @@ class NotetakerPage(QWidget):
         self.btn_toggle_sidebar.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle_sidebar.setToolTip("Show or hide Meeting Library (Ctrl+\\)")
         self.btn_toggle_sidebar.setAccessibleName("Toggle meeting library sidebar")
-        self.btn_toggle_sidebar.clicked.connect(self._toggle_sidebar_collapsed)
+        self.btn_toggle_sidebar.clicked.connect(
+            lambda checked=False: self._toggle_sidebar_collapsed(not bool(checked))
+        )
         hdr.addWidget(self.btn_toggle_sidebar)
 
         self.lbl_title = QLabel("Meetings")
@@ -1111,6 +1089,22 @@ class NotetakerPage(QWidget):
         lib_pill_row.addWidget(self.combo_sort)
         lib_lay.addLayout(lib_pill_row)
 
+        self.empty_filter_bar = QFrame()
+        self.empty_filter_bar.setObjectName("ntBulkBar")
+        self.empty_filter_bar.setVisible(False)
+        ef_lay = QHBoxLayout(self.empty_filter_bar)
+        ef_lay.setContentsMargins(8, 6, 8, 6)
+        ef_lay.setSpacing(6)
+        self.lbl_empty_filter = QLabel("No meetings in this view")
+        self.lbl_empty_filter.setObjectName("ntMuted")
+        ef_lay.addWidget(self.lbl_empty_filter, 1)
+        self.btn_reset_lib_filters = QPushButton("Show All")
+        self.btn_reset_lib_filters.setObjectName("ntChipBtn")
+        self.btn_reset_lib_filters.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_lib_filters.clicked.connect(self._reset_library_filters)
+        ef_lay.addWidget(self.btn_reset_lib_filters)
+        lib_lay.addWidget(self.empty_filter_bar)
+
         self.meetings_list = QListWidget()
         self.meetings_list.setObjectName("ntMeetingsList")
         self.meetings_list.setUniformItemSizes(False)
@@ -1472,10 +1466,29 @@ class NotetakerPage(QWidget):
             tmr = getattr(self, attr, None)
             if tmr is not None and tmr.isActive():
                 tmr.stop()
-        try:
-            self.media_player.stop()
-        except Exception:
-            pass
+        ov_tmr = getattr(getattr(self, "overall_view", None), "_search_timer", None)
+        if ov_tmr is not None and ov_tmr.isActive():
+            ov_tmr.stop()
+        studio = getattr(self, "studio", None)
+        if studio is not None:
+            tab_sum = getattr(studio, "tab_summary", None)
+            if tab_sum is not None and hasattr(tab_sum, "flush_pending_saves"):
+                try:
+                    tab_sum.flush_pending_saves()
+                except Exception:
+                    pass
+            tab_th = getattr(studio, "tab_thoughts", None)
+            if tab_th is not None and hasattr(tab_th, "flush_pending_saves"):
+                try:
+                    tab_th.flush_pending_saves()
+                except Exception:
+                    pass
+        if hasattr(self, "media_player"):
+            try:
+                self.media_player.stop()
+                self.media_player.setSource(QUrl())
+            except Exception:
+                pass
 
     def closeEvent(self, event: Any) -> None:
         self.teardown()
@@ -1553,7 +1566,14 @@ class NotetakerPage(QWidget):
         if hasattr(self, "btn_upcoming_pill"):
             self.btn_upcoming_pill.setText(f"Upcoming ({cnt})")
         if hasattr(self, "cal_card"):
-            self.cal_card.setVisible(cnt > 0 or bool(getattr(self, "_cal_user_toggled", False)))
+            show_cal = (cnt > 0 and not bool(getattr(self, "_cal_user_dismissed", False))) or bool(
+                getattr(self, "_cal_user_toggled", False)
+            )
+            self.cal_card.setVisible(show_cal)
+            if hasattr(self, "btn_upcoming_pill"):
+                self.btn_upcoming_pill.blockSignals(True)
+                self.btn_upcoming_pill.setChecked(show_cal)
+                self.btn_upcoming_pill.blockSignals(False)
 
     def _render_calendar_strip(self) -> None:
         while self.cal_content.count():
@@ -1689,11 +1709,12 @@ class NotetakerPage(QWidget):
             self.cal_content.addWidget(lbl_none, 1)
             return
 
+        t_cal = get_theme_tokens(self._theme)
         for mtg in filtered[:4]:
             card = QFrame()
             card.setObjectName("voxCard")
             card.setStyleSheet(
-                "QFrame#voxCard { border: 1px solid rgba(0, 0, 0, 0.1); border-radius: 8px; padding: 6px 10px; background: rgba(255, 255, 255, 0.65); }"
+                f"QFrame#voxCard {{ border: 1px solid {t_cal['outline_variant']}; border-radius: 8px; padding: 6px 10px; background: {t_cal['surface_container']}; }}"
             )
             c_lay = QVBoxLayout(card)
             c_lay.setContentsMargins(8, 6, 8, 6)
@@ -1701,20 +1722,20 @@ class NotetakerPage(QWidget):
 
             hdr_row = QHBoxLayout()
             plat = getattr(mtg, "platform", "meeting").capitalize()
-            plat_color = {"Teams": "#5b5fc7", "Zoom": "#2d8cff", "Meet": "#00897b"}.get(plat, "#5f6368")
+            plat_color = {"Teams": "#5b5fc7", "Zoom": "#2d8cff", "Meet": "#00897b"}.get(plat, t_cal["accent_primary"])
             lbl_plat = QLabel(plat)
-            lbl_plat.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {plat_color}; text-transform: uppercase;")
+            lbl_plat.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {plat_color}; text-transform: uppercase; background: transparent;")
             hdr_row.addWidget(lbl_plat)
 
             time_str = getattr(mtg, "formatted_time_range", "") or getattr(mtg, "formatted_date", "")
             lbl_time = QLabel(time_str)
-            lbl_time.setStyleSheet("font-size: 10.5px; color: #5f6368;")
+            lbl_time.setStyleSheet(f"font-size: 10.5px; color: {t_cal['text_secondary']}; background: transparent;")
             hdr_row.addWidget(lbl_time, 1)
             c_lay.addLayout(hdr_row)
 
             title_text = getattr(mtg, "title", "Meeting")
             lbl_title = QLabel(title_text)
-            lbl_title.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+            lbl_title.setStyleSheet(f"font-size: 12.5px; font-weight: 600; color: {t_cal['text_primary']}; background: transparent;")
             lbl_title.setToolTip(title_text)
             c_lay.addWidget(lbl_title)
 
@@ -1722,7 +1743,7 @@ class NotetakerPage(QWidget):
             org = getattr(mtg, "organizer", "")
             if org:
                 lbl_org = QLabel(f"By {org}")
-                lbl_org.setStyleSheet("font-size: 10.5px; color: #80868b;")
+                lbl_org.setStyleSheet(f"font-size: 10.5px; color: {t_cal['text_muted']}; background: transparent;")
                 act_row.addWidget(lbl_org, 1)
             else:
                 act_row.addStretch(1)
@@ -1739,7 +1760,7 @@ class NotetakerPage(QWidget):
 
         if len(filtered) > 4:
             lbl_more = QLabel(f"+{len(filtered) - 4} more")
-            lbl_more.setStyleSheet("font-size: 11px; color: #5f6368; font-weight: 600;")
+            lbl_more.setStyleSheet(f"font-size: 11px; color: {t_cal['text_muted']}; font-weight: 600; background: transparent;")
             self.cal_content.addWidget(lbl_more)
 
     def _connect_calendar(self) -> None:
@@ -1820,6 +1841,7 @@ class NotetakerPage(QWidget):
             self.btn_stop_rec.setVisible(True)
             self.btn_pause_rec.setText("Pause")
             self.btn_start_adhoc.setText("Stop Notetaker")
+            self.refresh_meetings_list(force=True)
             active_mid = getattr(self.controller, "active_meeting_id", None)
             if active_mid is not None and self._selected_meeting_id != active_mid:
                 try:
@@ -1833,6 +1855,7 @@ class NotetakerPage(QWidget):
             self.btn_stop_rec.setVisible(True)
             self.btn_pause_rec.setText("Resume")
             self.btn_start_adhoc.setText("Stop Notetaker")
+            self.refresh_meetings_list(force=True)
         elif proc:
             stage_text = status_msg.strip() if status_msg else "Finalizing full transcript..."
             self.lbl_rec_dot.setText(f"⏳ {stage_text}")
@@ -1843,6 +1866,7 @@ class NotetakerPage(QWidget):
                 self._fin_started_mono = time.monotonic()
             if not self._fin_elapsed_timer.isActive():
                 self._fin_elapsed_timer.start()
+            self.refresh_meetings_list(force=True)
         else:
             self._silent_loopback_since = None
             self._fin_started_mono = None
@@ -2029,9 +2053,13 @@ class NotetakerPage(QWidget):
 
     def _toggle_upcoming_card(self) -> None:
         self._cal_user_toggled = bool(self.btn_upcoming_pill.isChecked())
+        self._cal_user_dismissed = not self._cal_user_toggled
         if hasattr(self, "cal_card"):
-            show = self._cal_user_toggled or bool(self._cached_calendar_meetings)
+            show = self._cal_user_toggled or (bool(self._cached_calendar_meetings) and not self._cal_user_dismissed)
             self.cal_card.setVisible(show)
+            self.btn_upcoming_pill.blockSignals(True)
+            self.btn_upcoming_pill.setChecked(show)
+            self.btn_upcoming_pill.blockSignals(False)
 
     def _toggle_sidebar_collapsed(self, collapsed: Optional[bool] = None) -> None:
         if collapsed is None:
@@ -2357,15 +2385,20 @@ class NotetakerPage(QWidget):
         self._sync_checked_list_roles()
 
     def _sync_checked_list_roles(self) -> None:
-        visible_ids = set()
+        protected = self._get_protected_meeting_ids()
+        selectable_ids = set()
         for idx in range(self.meetings_list.count()):
             it = self.meetings_list.item(idx)
             mid = it.data(Qt.ItemDataRole.UserRole)
             if mid is not None:
                 mid_i = int(mid)
-                visible_ids.add(mid_i)
-                it.setData(VoxMeetingListDelegate.ROLE_CHECKED, mid_i in self._checked_meeting_ids)
-        self._checked_meeting_ids.intersection_update(visible_ids)
+                if mid_i not in protected:
+                    selectable_ids.add(mid_i)
+                it.setData(
+                    VoxMeetingListDelegate.ROLE_CHECKED,
+                    mid_i in self._checked_meeting_ids and mid_i not in protected,
+                )
+        self._checked_meeting_ids.intersection_update(selectable_ids)
         cnt = len(self._checked_meeting_ids)
         if hasattr(self, "lbl_bulk_count"):
             self.lbl_bulk_count.setText(f"{cnt} selected")
@@ -2373,7 +2406,7 @@ class NotetakerPage(QWidget):
             self.btn_bulk_delete.setEnabled(cnt > 0)
             self.btn_bulk_delete.setText(f"Delete ({cnt})" if cnt > 0 else "Delete")
         if hasattr(self, "btn_bulk_select_all"):
-            all_selected = cnt > 0 and cnt == len(visible_ids)
+            all_selected = cnt > 0 and bool(selectable_ids) and cnt == len(selectable_ids)
             self.btn_bulk_select_all.setText("Clear" if all_selected else "All")
         self.meetings_list.viewport().update()
 
@@ -2392,15 +2425,6 @@ class NotetakerPage(QWidget):
                         if isinstance(fid, int) and fid > 0:
                             protected.add(int(fid))
                 except TypeError:
-                    pass
-            db = getattr(ctrl, "db", None)
-            if db is not None and hasattr(db, "list_meetings"):
-                try:
-                    for m in db.list_meetings(limit=50):
-                        st = str(m.get("status") or "").strip().lower()
-                        if st in ("recording", "transcribing", "finalizing", "processing") and m.get("id") is not None:
-                            protected.add(int(m["id"]))
-                except Exception:
                     pass
         return protected
 
@@ -2425,6 +2449,12 @@ class NotetakerPage(QWidget):
         if mid is None:
             return
         mid_i = int(mid)
+        if mid_i in self._get_protected_meeting_ids():
+            self.status_toast.emit(
+                "Recording Protected",
+                "Stop active recording or finalization before selecting this meeting for deletion.",
+            )
+            return
         if mid_i in self._checked_meeting_ids:
             self._checked_meeting_ids.discard(mid_i)
         else:
@@ -2477,15 +2507,24 @@ class NotetakerPage(QWidget):
         clean = str(name or "").strip()
         if not (ok and clean):
             return
+        existing = [
+            f for f in (self.controller.db.list_folders() if hasattr(self.controller, "db") else [])
+            if str(f.get("name") or "").strip().lower() == clean.lower()
+        ]
+        if existing:
+            self.status_toast.emit("Folder Exists", f"A folder named '{existing[0]['name']}' already exists.")
+            return
         try:
             fid = self.controller.db.create_folder(name=clean, folder_type="personal")
         except Exception as exc:
             self.status_toast.emit("Folder Exists", str(exc))
             return
+        prev_folder_id = self._active_folder_id
         self.refresh_folders()
-        idx = self.combo_folders.findData(fid)
-        if idx >= 0:
-            self.combo_folders.setCurrentIndex(idx)
+        if prev_folder_id is not None:
+            idx = self.combo_folders.findData(fid)
+            if idx >= 0:
+                self.combo_folders.setCurrentIndex(idx)
         self.status_toast.emit("Folder Created", f"Created folder '{clean}'")
 
     def _on_rename_folder_clicked(self, folder_id: Optional[int] = None, current_name: str = "") -> None:
@@ -2497,16 +2536,35 @@ class NotetakerPage(QWidget):
         clean = str(new_name or "").strip()
         if not (ok and clean) or clean == old_name:
             return
+        prev_active_id = self._active_folder_id
         try:
             self.controller.db.rename_folder(int(fid), clean)
         except Exception as exc:
             self.status_toast.emit("Rename Error", str(exc))
             return
         self.refresh_folders()
-        idx = self.combo_folders.findData(int(fid))
-        if idx >= 0:
-            self.combo_folders.setCurrentIndex(idx)
+        if prev_active_id is not None and int(fid) == int(prev_active_id):
+            idx = self.combo_folders.findData(int(fid))
+            if idx >= 0:
+                self.combo_folders.setCurrentIndex(idx)
         self.status_toast.emit("Folder Renamed", f"Renamed folder to '{clean}'")
+
+    def _reset_library_filters(self) -> None:
+        if hasattr(self, "txt_search") and self.txt_search.text().strip():
+            self.txt_search.blockSignals(True)
+            self.txt_search.clear()
+            self.txt_search.blockSignals(False)
+        self._active_folder_id = None
+        if hasattr(self, "combo_folders"):
+            self.combo_folders.blockSignals(True)
+            self.combo_folders.setCurrentIndex(0)
+            self.combo_folders.blockSignals(False)
+        self._update_folder_action_controls()
+        self._library_filter = "all"
+        if hasattr(self, "_lib_filter_btns"):
+            for k, btn in self._lib_filter_btns.items():
+                btn.setChecked(k == "all")
+        self.refresh_meetings_list(force=True)
 
     def _on_delete_folder_clicked(
         self,
@@ -2577,10 +2635,13 @@ class NotetakerPage(QWidget):
         # Apply client-side quick status/media filter pill
         flt = getattr(self, "_library_filter", "all")
         meetings: List[Dict[str, Any]] = []
+        vid_exists_by_id: Dict[int, bool] = {}
         for m in all_meetings:
             raw_s = str(m.get("status") or "").strip().lower()
             is_recov = raw_s in ("interrupted", "incomplete", "finalization_failed", "error", "failed")
-            has_vid = _fast_exists(m.get("video_path"))
+            has_vid = self._resolve_video_path(m) is not None
+            if m.get("id") is not None:
+                vid_exists_by_id[int(m["id"])] = has_vid
             if flt == "completed" and raw_s != "completed":
                 continue
             if flt == "recoverable" and not is_recov:
@@ -2618,7 +2679,7 @@ class NotetakerPage(QWidget):
                     float(m.get("duration_sec") or 0.0),
                     str(m.get("started_at") or m.get("created_at") or ""),
                     str(m.get("source_platform") or ""),
-                    _fast_exists(m.get("video_path")),
+                    vid_exists_by_id.get(int(m["id"]), False),
                 )
                 for m in meetings
             ),
@@ -2634,7 +2695,7 @@ class NotetakerPage(QWidget):
             dur = format_seconds_hms(float(m.get("duration_sec") or 0.0))
             date_str = str(m.get("started_at") or m.get("created_at") or "")[:10]
             plat = str(m.get("source_platform") or "Call")
-            has_vid = _fast_exists(m.get("video_path"))
+            has_vid = vid_exists_by_id.get(int(m["id"]), False)
             raw_status = str(m.get("status") or "").strip().lower()
             is_recoverable = raw_status in ("interrupted", "incomplete", "finalization_failed", "error", "failed")
             badge = " · Video" if has_vid else ""
@@ -2677,6 +2738,8 @@ class NotetakerPage(QWidget):
                 item.setSelected(True)
                 self.meetings_list.setCurrentItem(item)
         self.meetings_list.blockSignals(False)
+        if getattr(self, "_multi_select_mode", False):
+            self._sync_checked_list_roles()
 
         self._first_interrupted_id = first_interrupted
         if hasattr(self, "_lib_filter_btns") and "recoverable" in self._lib_filter_btns:
@@ -2695,13 +2758,24 @@ class NotetakerPage(QWidget):
                 self.interrupted_banner.setVisible(False)
 
         if self._selected_meeting_id is None and self.meetings_list.count() > 0:
+            self.meetings_list.blockSignals(True)
             self.meetings_list.setCurrentRow(0)
+            self.meetings_list.blockSignals(False)
             first_id = self.meetings_list.item(0).data(Qt.ItemDataRole.UserRole)
             if first_id:
                 self.select_meeting(int(first_id))
 
         has_meetings = self.meetings_list.count() > 0
-        show_empty = not has_meetings and self._selected_meeting_id is None
+        filters_active = bool(q or self._active_folder_id is not None or flt != "all")
+        db_has_any_meetings = has_meetings
+        if not has_meetings and filters_active:
+            try:
+                db_has_any_meetings = bool(self.controller.db.list_meetings(limit=1))
+            except Exception:
+                db_has_any_meetings = False
+        if hasattr(self, "empty_filter_bar"):
+            self.empty_filter_bar.setVisible(not has_meetings and filters_active and db_has_any_meetings)
+        show_empty = not has_meetings and self._selected_meeting_id is None and not db_has_any_meetings
         if show_empty:
             self.lbl_sel_title.blockSignals(True)
             self.lbl_sel_title.setText("Select a call note")
@@ -2773,6 +2847,7 @@ class NotetakerPage(QWidget):
             meeting_type="Meeting Reports",
             source_platform="Template",
             capture_mode="both",
+            folder_id=self._active_folder_id,
         )
         self.controller.db.update_meeting(mid, status="completed", notes=notes, summary=summary)
         for desc, owner, due in actions:
@@ -2824,7 +2899,7 @@ class NotetakerPage(QWidget):
             logging.getLogger(__name__).debug("_on_meeting_saved error: %s", exc)
 
     def _on_meeting_item_selected(self, current: Optional[QListWidgetItem], _prev: Optional[QListWidgetItem]) -> None:
-        if current is None:
+        if current is None or getattr(self, "_multi_select_mode", False):
             return
         mid = current.data(Qt.ItemDataRole.UserRole)
         if mid is not None:
@@ -2936,7 +3011,7 @@ class NotetakerPage(QWidget):
             self.btn_reprocess.setVisible(is_recoverable)
             if is_recoverable:
                 t_btn = get_theme_tokens(self._theme)
-                self.btn_reprocess.setText("↻ Recover & Re-Transcribe")
+                self.btn_reprocess.setText("↻ Recover && Re-Transcribe")
                 self.btn_reprocess.setStyleSheet(
                     f"background-color: {t_btn['status_warning_bg']}; color: {t_btn['status_warning_text']}; "
                     f"border: 1px solid {t_btn['status_warning']}; border-radius: 7px; padding: 4px 10px; font-weight: 600;"
@@ -3014,7 +3089,15 @@ class NotetakerPage(QWidget):
                 parts = it.text().split("\n", 1)
                 suffix = f"\n{parts[1]}" if len(parts) > 1 else ""
                 it.setText(f"{new_title}{suffix}")
+                meta = dict(it.data(VoxMeetingListDelegate.ROLE_META) or {})
+                meta["title"] = new_title
+                it.setData(VoxMeetingListDelegate.ROLE_META, meta)
+                self._last_meetings_sig = None
+                self.meetings_list.viewport().update()
                 break
+        if hasattr(self, "overall_view"):
+            self.overall_view._needs_refresh = True
+        self._refresh_ask_rail_ui()
 
     def _on_recover_interrupted_clicked(self) -> None:
         target_id = self._first_interrupted_id
@@ -3275,6 +3358,14 @@ class NotetakerPage(QWidget):
         if getattr(self, "_multi_select_mode", False):
             self._toggle_multi_select_mode(False)
         self.refresh_meetings_list(force=True)
+        if self.meetings_list.count() == 0 and (
+            self._active_folder_id is not None or self._library_filter != "all" or self.txt_search.text().strip()
+        ):
+            try:
+                if self.controller.db.list_meetings(limit=1):
+                    self._reset_library_filters()
+            except Exception:
+                pass
         if hasattr(self, "overall_view"):
             self.overall_view._needs_refresh = True
         toast_msg = f"Removed {len(ids)} meeting{'s' if len(ids) != 1 else ''}."
@@ -3655,7 +3746,7 @@ class NotetakerPage(QWidget):
                 self.btn_bulk_delete.setStyleSheet(
                     f"QPushButton#ntBulkDeleteBtn {{ background-color: {t['status_danger_bg']}; color: {t['status_danger_text']}; "
                     f"border: 1px solid {t['status_danger']}; border-radius: 7px; padding: 3px 9px; font-size: 11.5px; font-weight: 600; }} "
-                    f"QPushButton#ntBulkDeleteBtn:disabled {{ opacity: 0.45; }}"
+                    f"QPushButton#ntBulkDeleteBtn:disabled {{ background-color: {t['surface_well']}; color: {t['text_dim']}; border: 1px solid {t['outline_variant']}; }}"
                 )
             if hasattr(self, "lbl_mic_health"):
                 mic_col = t["status_success_text"] if self._mic_ok else t["status_warning_text"]
@@ -4588,6 +4679,10 @@ class NotetakerPage(QWidget):
                     self._responsive_rail_auto_hidden = False
                     self._ask_rail_open = True
                 self._dock_or_float_ask_panel(width_px=w)
+            if hasattr(self, "btn_ask_vox_rail"):
+                self.btn_ask_vox_rail.blockSignals(True)
+                self.btn_ask_vox_rail.setChecked(bool(self._ask_rail_open))
+                self.btn_ask_vox_rail.blockSignals(False)
         super().resizeEvent(event)
 
     set_theme = apply_theme

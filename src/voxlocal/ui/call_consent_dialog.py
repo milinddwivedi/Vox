@@ -12,15 +12,18 @@ from PyQt6.QtCore import QPoint, QTimer, Qt
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QRadioButton,
     QVBoxLayout,
     QWidget,
 )
+from PyQt6.QtGui import QGuiApplication
 
 from voxlocal.core.controller import AppController
 from voxlocal.ui.animations import AnimatedPushButton
@@ -59,16 +62,14 @@ class CallConsentDialog(QDialog):
         self.rb_window: Optional[QRadioButton] = None
         self.rb_fullscreen: Optional[QRadioButton] = None
 
-        # Non-activating, always-on-top tool window
+        # Always-on-top tool window that shows without stealing focus while still allowing title input when clicked
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         self._build_ui()
 
@@ -84,6 +85,14 @@ class CallConsentDialog(QDialog):
         hwnd = int(self.winId())
         self.controller.register_ui_hwnd(hwnd)
         apply_non_activating_floating_style(hwnd)
+        screen = QGuiApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            self.adjustSize()
+            self.move(
+                max(avail.left() + 16, avail.right() - self.width() - 24),
+                max(avail.top() + 16, avail.bottom() - self.height() - 24),
+            )
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -294,6 +303,8 @@ class CallConsentDialog(QDialog):
             screen_fps=rec_fps,
             target_hwnd=self.window_hwnd,
             resolution=rec_res,
+            is_auto_detected=True,
+            platform=self.app_name,
         )
         self.accept()
 

@@ -1065,13 +1065,20 @@ def find_active_presentation_window(
     }
     EXCLUDED_PROCESSES = {
         "explorer.exe", "shellexperiencehost.exe", "searchhost.exe",
-        "lockapp.exe", "logonui.exe", "voxlocal.exe", "python.exe", "pythonw.exe"
+        "lockapp.exe", "logonui.exe", "voxlocal.exe", "python.exe", "pythonw.exe",
+        "outlook.exe", "olk.exe", "slack.exe", "discord.exe", "whatsapp.exe",
+        "telegram.exe", "signal.exe", "keepass.exe", "1password.exe", "bitwarden.exe",
     }
     EXCLUDED_TITLES = {
         "program manager", "start", "windows input experience", "task switching"
     }
 
-    if cls_name in EXCLUDED_CLASSES or proc_name.lower() in EXCLUDED_PROCESSES or title.lower() in EXCLUDED_TITLES:
+    if (
+        cls_name in EXCLUDED_CLASSES
+        or proc_name.lower() in EXCLUDED_PROCESSES
+        or title.lower() in EXCLUDED_TITLES
+        or (meeting_pid and win_pid == meeting_pid)
+    ):
         return None
 
     rect = get_window_rect(fg_hwnd)
@@ -2343,6 +2350,7 @@ class MeetingVideoRecorder:
         self._pause_event.set()
 
         self._thread: Optional[threading.Thread] = None
+        self._descriptor_lock = threading.RLock()
         self._frame_count = 0
         self._start_time = 0.0
         self._pause_started = 0.0
@@ -2375,7 +2383,8 @@ class MeetingVideoRecorder:
         return max(0.0, time.monotonic() - self._start_time - paused)
 
     def get_capture_diagnostics(self) -> Dict[str, Any]:
-        diag = self.validator.get_diagnostics()
+        with self._descriptor_lock:
+            diag = self.validator.get_diagnostics()
         diag["frames_encoded"] = self._frame_count
         diag["resolution"] = f"{self._width}x{self._height}" if self._width and self._height else "0x0"
         diag["fps_configured"] = self.fps
@@ -2628,9 +2637,11 @@ class MeetingVideoRecorder:
         screen_x = rect[0] + crop_x
         screen_y = rect[1] + crop_y
 
-        # Foreground application check: ensure meeting window content is captured continuously
-        # even if user is multi-tasking or taking notes in an editor
-        is_foreign_app_foreground = False
+        # Foreground / Z-order occlusion check: never capture desktop pixels when another app covers stage
+        target_pid = getattr(self.source_descriptor, "pid", 0) or 0
+        is_foreign_app_foreground = is_window_occluded_by_foreign_app(
+            hwnd, (screen_x, screen_y, vis_w, vis_h), target_pid=target_pid
+        )
 
         # Fast path if already in window_bounded mode AND no foreign app is in foreground
         if self._capture_mode_preference == "window_bounded" and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
@@ -2751,6 +2762,13 @@ class MeetingVideoRecorder:
             cx, cy = self._width // 2, self._height // 2
             canvas[cy - 60 : cy + 60, cx - 200 : cx + 200] = (35, 38, 45)
 
+        while len(self._privacy_frame_cache) >= 8:
+            try:
+                oldest_key = next(iter(self._privacy_frame_cache))
+                self._privacy_frame_cache.pop(oldest_key, None)
+            except Exception:
+                self._privacy_frame_cache.clear()
+                break
         self._privacy_frame_cache[cache_key] = canvas
         return canvas
 
@@ -2765,12 +2783,15 @@ class MeetingVideoRecorder:
                 pass
 
         hdesk = None
+        orig_desk = None
         try:
+            orig_desk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
             hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
-            if hdesk:
-                user32.SetThreadDesktop(hdesk)
+            if hdesk and not user32.SetThreadDesktop(hdesk):
+                user32.CloseDesktop(hdesk)
+                hdesk = None
         except Exception:
-            pass
+            hdesk = None
 
         frame_interval = 1.0 / float(self.fps)
         bridge = LocalBrowserTabCaptureBridge.get_instance()
@@ -2937,9 +2958,11 @@ class MeetingVideoRecorder:
                         platform_hint=self.source_descriptor.platform_name if self.source_descriptor else ""
                     )
                     if re_desc and re_desc.hwnd and re_desc.hwnd != validation.active_hwnd:
-                        if self.source_descriptor:
-                            self.source_descriptor.hwnd = re_desc.hwnd
-                            self.source_descriptor.window_title = re_desc.window_title
+                        with self._descriptor_lock:
+                            if self.source_descriptor:
+                                self.source_descriptor.hwnd = re_desc.hwnd
+                                self.source_descriptor.window_title = re_desc.window_title
+                                self.target_hwnd = re_desc.hwnd
                         validation.active_hwnd = re_desc.hwnd
                         self.health_monitor.record_recovery(success=True, reason="rebound_to_new_stage")
                     else:
@@ -2981,6 +3004,8 @@ class MeetingVideoRecorder:
         finally:
             if hdesk:
                 try:
+                    if orig_desk:
+                        user32.SetThreadDesktop(orig_desk)
                     user32.CloseDesktop(hdesk)
                 except Exception:
                     pass

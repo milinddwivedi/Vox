@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 from voxlocal.ui.icons import get_pixmap
-from voxlocal.ui.theme import get_theme_tokens, get_ui_font
+from voxlocal.ui.theme import get_scrollbar_qss, get_theme_tokens, get_ui_font
 
 
 @dataclass
@@ -166,10 +166,10 @@ class VoxCommandPaletteDialog(QDialog):
         c_layout.addLayout(search_row)
 
         # Divider line
-        divider = QFrame()
-        divider.setFrameShape(QFrame.Shape.HLine)
-        divider.setStyleSheet("background: rgba(255, 255, 255, 0.08); min-height: 1px; max-height: 1px;")
-        c_layout.addWidget(divider)
+        self.divider = QFrame()
+        self.divider.setFrameShape(QFrame.Shape.HLine)
+        self.divider.setStyleSheet("background: rgba(255, 255, 255, 0.08); min-height: 1px; max-height: 1px;")
+        c_layout.addWidget(self.divider)
 
         # Results List
         self.list_widget = QListWidget()
@@ -178,6 +178,7 @@ class VoxCommandPaletteDialog(QDialog):
         self.list_widget.setAccessibleName("Command suggestions list")
         self.list_widget.setAccessibleDescription("Matching commands and actions. Navigate with Up and Down arrows, execute with Enter or Space, close with Escape.")
         self.list_widget.itemActivated.connect(self._on_item_activated)
+        self.list_widget.itemClicked.connect(self._on_item_activated)
         c_layout.addWidget(self.list_widget, 1)
 
         # Footer Hint
@@ -245,8 +246,19 @@ class VoxCommandPaletteDialog(QDialog):
             f"}} "
             f"QListWidget#paletteList::item:selected {{ "
             f"  background-color: {sel_bg}; "
-            f"}}"
+            f"}} "
+            f"{get_scrollbar_qss(self._theme)}"
         )
+        muted = t.get("text_secondary", t.get("text_muted", "#5F6368"))
+        div_col = t.get("border", t.get("line", "#E5E2D9"))
+        if hasattr(self, "lbl_esc"):
+            self.lbl_esc.setStyleSheet(
+                f"font-size: 10px; color: {muted}; border: 1px solid {div_col}; border-radius: 3px; padding: 2px 4px;"
+            )
+        if hasattr(self, "divider"):
+            self.divider.setStyleSheet(f"background: {div_col}; min-height: 1px; max-height: 1px;")
+        if hasattr(self, "lbl_hint"):
+            self.lbl_hint.setStyleSheet(f"font-size: 10.5px; color: {muted}; font-weight: 500;")
 
         # Refresh visible list items with theme tokens
         self._render_items()
@@ -279,11 +291,16 @@ class VoxCommandPaletteDialog(QDialog):
         db_path = getattr(db, "db_path", None) if db is not None else None
         if db is None or (db_path and ":memory:" not in str(db_path).lower() and not Path(str(db_path)).exists()):
             return
+        prev_row = self.list_widget.currentRow()
+        prev_key = None
+        if 0 <= prev_row < len(self._filtered_commands):
+            c_prev = self._filtered_commands[prev_row]
+            prev_key = (c_prev.id, c_prev.title)
         self._filter_commands_static(query)
         db_matches = self._search_database_matches(query)
         if db_matches:
             self._filtered_commands.extend(db_matches)
-            self._render_items()
+            self._render_items(preserve_key=prev_key)
 
     def _filter_commands(self, query: str) -> None:
         q = query.lower()
@@ -317,12 +334,21 @@ class VoxCommandPaletteDialog(QDialog):
                     ))
             for m in db.list_meetings(search_query=query, limit=3):
                 title = m.get("title") or "Untitled Meeting"
+                mid_val = int(m["id"])
+                p_win = self.parent()
+                def _open_mtg(mid_target: int = mid_val, pw: Any = p_win) -> None:
+                    if pw is not None and hasattr(pw, "_on_search_jump"):
+                        pw._on_search_jump("notetaker", mid_target)
+                    elif pw is not None and hasattr(pw, "notetaker_page"):
+                        pw.navigate_to_workspace("notetaker")
+                        pw.notetaker_page.select_meeting(mid_target)
                 matches.append(PaletteCommand(
                     id="notetaker",
                     title=title,
                     description="Meeting notes & deliverables",
                     category="Meeting",
                     shortcut="",
+                    handler=_open_mtg,
                 ))
             for v in db.search_vocabulary(query=query, active_only=False)[:3]:
                 spoken = v.get("spoken_phrase") or ""
@@ -345,28 +371,40 @@ class VoxCommandPaletteDialog(QDialog):
                 ))
             for n in db.list_notes(search_query=query)[:3]:
                 title = n.get("title") or "Untitled note"
+                nid_val = int(n["id"])
+                p_win = self.parent()
+                def _open_note(nid_target: int = nid_val, pw: Any = p_win) -> None:
+                    if pw is not None and hasattr(pw, "navigate_to_workspace"):
+                        pw.navigate_to_workspace("scratchpad")
+                        sp_page = getattr(pw, "scratchpad_page", None)
+                        if sp_page is not None and hasattr(sp_page, "_load_note"):
+                            sp_page._load_note(nid_target)
                 matches.append(PaletteCommand(
                     id="scratchpad",
                     title=title,
                     description="Scratchpad note",
                     category="Scratchpad",
                     shortcut="",
+                    handler=_open_note,
                 ))
         except Exception:
             pass
         return matches
 
-    def _render_items(self) -> None:
+    def _render_items(self, preserve_key: Optional[Any] = None) -> None:
         self.list_widget.clear()
-        for cmd in self._filtered_commands:
+        sel_row = 0
+        for idx, cmd in enumerate(self._filtered_commands):
             item = QListWidgetItem(self.list_widget)
             widget = CommandItemWidget(cmd, theme=self._theme, parent=self.list_widget)
             item.setSizeHint(widget.sizeHint())
             self.list_widget.addItem(item)
             self.list_widget.setItemWidget(item, widget)
+            if preserve_key is not None and (cmd.id, cmd.title) == preserve_key:
+                sel_row = idx
 
         if self.list_widget.count() > 0:
-            self.list_widget.setCurrentRow(0)
+            self.list_widget.setCurrentRow(sel_row)
 
     def _on_item_activated(self, item: QListWidgetItem) -> None:
         row = self.list_widget.row(item)
@@ -375,7 +413,8 @@ class VoxCommandPaletteDialog(QDialog):
             self.accept()
             if cmd.handler:
                 cmd.handler()
-            self.command_executed.emit(cmd.id)
+            else:
+                self.command_executed.emit(cmd.id)
 
     def execute_selected(self) -> None:
         """Execute the currently selected item in the list."""
@@ -385,7 +424,8 @@ class VoxCommandPaletteDialog(QDialog):
             self.accept()
             if cmd.handler:
                 cmd.handler()
-            self.command_executed.emit(cmd.id)
+            else:
+                self.command_executed.emit(cmd.id)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
@@ -551,6 +591,22 @@ def create_default_vox_commands(main_window: Any, controller: Optional[Any] = No
         elif hasattr(main_window, "replay_tour_requested"):
             main_window.replay_tour_requested.emit()
 
+    def _action_record_meeting() -> None:
+        if ctrl and hasattr(ctrl, "toggle_meeting_recording"):
+            ctrl.toggle_meeting_recording()
+        elif ctrl and hasattr(ctrl, "start_meeting_recording"):
+            if getattr(ctrl, "_capture_state", "idle") in ("recording", "paused"):
+                ctrl.stop_meeting_recording()
+            else:
+                ctrl.start_meeting_recording()
+
+    def _action_open_overall() -> None:
+        if hasattr(main_window, "navigate_to_workspace"):
+            main_window.navigate_to_workspace("notetaker")
+        nt = getattr(main_window, "notetaker_page", None)
+        if nt is not None and hasattr(nt, "set_workspace_context"):
+            nt.set_workspace_context("overall")
+
     cmds.append(PaletteCommand(
         id="action_dictation",
         title="Start Dictation",
@@ -558,6 +614,22 @@ def create_default_vox_commands(main_window: Any, controller: Optional[Any] = No
         category="Action",
         shortcut="Ctrl+Win",
         handler=_action_start_dictation,
+    ))
+    cmds.append(PaletteCommand(
+        id="action_record_meeting",
+        title="Start / Stop Meeting Recording",
+        description="Toggle local meeting audio & screen notetaker recording",
+        category="Meeting",
+        shortcut="Ctrl+Alt+R",
+        handler=_action_record_meeting,
+    ))
+    cmds.append(PaletteCommand(
+        id="overall_intelligence",
+        title="Overall Meeting Intelligence",
+        description="Open cross-meeting decisions, action items & RAG insights",
+        category="Meeting",
+        shortcut="",
+        handler=_action_open_overall,
     ))
     cmds.append(PaletteCommand(
         id="action_theme",

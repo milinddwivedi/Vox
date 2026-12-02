@@ -204,6 +204,7 @@ def detect_possible_silence_hallucinations(
     *,
     mic_audio_16k: Optional[np.ndarray] = None,
     sys_audio_16k: Optional[np.ndarray] = None,
+    mixed_audio_16k: Optional[np.ndarray] = None,
     mic_rms_thresh: float = 0.0020,
     sys_rms_thresh: float = 0.0007,
 ) -> List[Dict[str, Any]]:
@@ -214,7 +215,14 @@ def detect_possible_silence_hallucinations(
         if not txt:
             continue
         trk = str(seg.get("source_track") or "").lower()
-        aud = mic_audio_16k if trk == "mic" else (sys_audio_16k if trk == "system" else None)
+        if trk == "mic":
+            aud = mic_audio_16k
+        elif trk == "system":
+            aud = sys_audio_16k
+        else:
+            aud = mixed_audio_16k if (mixed_audio_16k is not None and mixed_audio_16k.size > 0) else (
+                sys_audio_16k if (sys_audio_16k is not None and sys_audio_16k.size > 0) else mic_audio_16k
+            )
         thresh = mic_rms_thresh if trk == "mic" else sys_rms_thresh
         if aud is None or aud.size == 0:
             continue
@@ -418,6 +426,7 @@ def build_completeness_report(
         segments,
         mic_audio_16k=mic_aud if mic_aud.size else None,
         sys_audio_16k=sys_aud if sys_aud.size else None,
+        mixed_audio_16k=mix_aud if mix_aud.size else None,
     )
     annotated_segments = mark_uncertain_segments(segments, silence_hallucinations=silence_hallucs)
     uncertain_list = [

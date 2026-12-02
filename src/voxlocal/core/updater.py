@@ -380,6 +380,7 @@ class UpdateManager:
         attempt = 0
         last_err = ""
         need_ticket_refresh = False
+        transfer_complete = False
 
         while attempt < max(1, int(max_retries)):
             attempt += 1
@@ -401,6 +402,7 @@ class UpdateManager:
 
             if expected_size > 0 and existing == expected_size:
                 # Partial file already holds exact expected byte count; jump to verification
+                transfer_complete = True
                 break
 
             try:
@@ -422,7 +424,7 @@ class UpdateManager:
                         existing = 0
 
                     total_bytes = expected_size
-                    if status == 200:
+                    if status == 200 and total_bytes <= 0:
                         try:
                             cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
                             if cl:
@@ -461,10 +463,18 @@ class UpdateManager:
                 if total_bytes > 0 and downloaded_bytes < total_bytes:
                     last_err = f"Incomplete transfer: {downloaded_bytes} < {total_bytes} bytes"
                     continue
+                transfer_complete = True
                 break
             except urllib.error.HTTPError as http_err:
-                if http_err.code == 416 and expected_size > 0 and existing == expected_size:
-                    break
+                if http_err.code == 416:
+                    if expected_size > 0 and existing == expected_size:
+                        transfer_complete = True
+                        break
+                    part.unlink(missing_ok=True)
+                    last_err = "Download range conflict (HTTP 416); retrying from start"
+                    if attempt < max(1, int(max_retries)):
+                        continue
+                    return False, last_err
                 if http_err.code in (401, 403):
                     # If ticket expired mid-transfer and caller holds auth_token, renew ticket once cleanly
                     if attempt < max_retries and auth_token and "ticket=" in dl_url:
@@ -481,6 +491,9 @@ class UpdateManager:
                 if attempt >= max_retries:
                     return False, last_err
                 time.sleep(min(1.5, 0.25 * attempt))
+
+        if not transfer_complete:
+            return False, last_err or "Installer download did not finish completely"
 
         # Verify trust chain before activating installer binary
         valid, reason = verify_release_trust_chain(manifest, part, self.public_key_hex)

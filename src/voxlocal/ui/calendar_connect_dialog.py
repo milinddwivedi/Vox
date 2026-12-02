@@ -633,8 +633,12 @@ class VoxCalendarConnectDialog(QDialog):
             current_tab = self.stack.currentIndex() if hasattr(self, "stack") else 0
             if current_tab in (0, 1) and hasattr(self.controller, "list_connected_calendar_accounts"):
                 self.btn_pick_calendars.setVisible(True)
+            if hasattr(self, "btn_close"):
+                self.btn_close.setText("Done")
+                self.btn_close.setObjectName("fathomBtn")
+                self.btn_close.style().unpolish(self.btn_close)
+                self.btn_close.style().polish(self.btn_close)
             self.connected.emit(msg)
-            QTimer.singleShot(1100, self._maybe_auto_accept)
         else:
             current_tab = self.stack.currentIndex() if hasattr(self, "stack") else 0
             provider_keys = ["ms_graph", "google", "zoom", "ics", "local_ics", "mapi"]
@@ -673,6 +677,9 @@ class VoxCalendarConnectDialog(QDialog):
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
+        code_fg = t.get("accent_sky", "#60A5FA") if self._theme == "dark" else t.get("accent_fathom", "#1A73E8")
+        if hasattr(self, "lbl_user_code"):
+            self.lbl_user_code.setStyleSheet(f"letter-spacing: 2px; color: {code_fg}; font-weight: 700;")
         self.setStyleSheet(
             get_dialog_stylesheet(self._theme)
             + f"""

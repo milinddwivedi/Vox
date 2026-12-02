@@ -690,9 +690,6 @@ class ZoomCalendarProvider(BaseCalendarProvider):
                             if occ.get("status") == "deleted":
                                 continue
                             occ_id = str(occ.get("occurrence_id") or "")
-                            full_id = f"{base_id}_{occ_id}" if occ_id else base_id
-                            if full_id in seen_ids:
-                                continue
                             st_str = str(occ.get("start_time") or "")
                             duration = int(occ.get("duration") or item.get("duration") or 30)
                             if not st_str:
@@ -703,6 +700,10 @@ class ZoomCalendarProvider(BaseCalendarProvider):
                                     start_time = start_time.replace(tzinfo=timezone.utc)
                                 end_time = start_time + timedelta(minutes=duration)
                             except Exception:
+                                continue
+                            occ_key = occ_id or str(int(start_time.timestamp()))
+                            full_id = f"{base_id}_{occ_key}"
+                            if full_id in seen_ids:
                                 continue
                             if start_time > horizon_dt or end_time < now_dt:
                                 continue

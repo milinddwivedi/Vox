@@ -1703,13 +1703,24 @@ class MainWindow(QMainWindow):
 
     def _show_pro_upgrade_dialog(self, reason: str = "") -> None:
         """Show the modern 2026 VOX Pro upgrade modal."""
+        if getattr(self, "_upgrade_dialog_open", False):
+            return
         try:
+            app = QApplication.instance()
+            plat = (app.platformName() if app else "").lower()
+            is_offscreen = plat == "offscreen" or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+            if is_offscreen and not self.isVisible():
+                logger.debug("Skipping modal Pro upgrade dialog while hidden under offscreen platform")
+                return
+            self._upgrade_dialog_open = True
             from voxlocal.ui.pro_upgrade_dialog import VoxProUpgradeDialog
             dlg = VoxProUpgradeDialog(self.controller, reason=reason, theme=self._theme, parent=self)
             dlg.exec()
         except Exception as exc:
             import logging
             logging.getLogger(__name__).error("Failed to show Pro Upgrade Dialog: %s", exc)
+        finally:
+            self._upgrade_dialog_open = False
 
     def prepare_force_quit(self) -> None:
         self._force_quit = True
@@ -1742,11 +1753,14 @@ class MainWindow(QMainWindow):
             if tab_sum is not None and hasattr(tab_sum, "flush_pending_saves"):
                 tab_sum.flush_pending_saves()
             tab_th = getattr(studio, "tab_thoughts", None)
-            th_timer = getattr(tab_th, "_save_timer", None) if tab_th is not None else None
-            if th_timer is not None and th_timer.isActive():
-                th_timer.stop()
-                if hasattr(tab_th, "_persist_thoughts"):
-                    tab_th._persist_thoughts()
+            if tab_th is not None and hasattr(tab_th, "flush_pending_saves"):
+                tab_th.flush_pending_saves()
+            else:
+                th_timer = getattr(tab_th, "_save_timer", None) if tab_th is not None else None
+                if th_timer is not None and th_timer.isActive():
+                    th_timer.stop()
+                    if hasattr(tab_th, "_persist_thoughts"):
+                        tab_th._persist_thoughts()
         if self._force_quit:
             event.accept()
             return

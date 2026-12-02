@@ -40,7 +40,13 @@ from PyQt6.QtWidgets import (
 from voxlocal.core.logger import get_logger
 from voxlocal.engine.meeting_intelligence import MeetingIntelligenceEngine
 from voxlocal.ui.components import VoxEmptyStateWidget, VoxPreMeetingBriefingDialog, VoxToggleSwitch
-from voxlocal.ui.theme import get_theme_tokens, get_ui_font
+from voxlocal.ui.theme import (
+    get_dialog_qss,
+    get_scrollbar_qss,
+    get_theme_palette,
+    get_theme_tokens,
+    get_ui_font,
+)
 
 if TYPE_CHECKING:
     from voxlocal.core.controller import AppController
@@ -766,12 +772,15 @@ class HomePage(QWidget):
         self.status_toast.emit("Copied", "Dictation copied to clipboard.")
 
     def _edit_entry(self, entry_id: int, current_txt: str) -> None:
-        new_txt, ok = QInputDialog.getMultiLineText(
-            self,
-            "Edit & Teach VOX Dictionary",
-            "Correct any spelling or name — VOX will automatically learn corrections into your Dictionary:",
-            current_txt,
-        )
+        dlg = QInputDialog(self)
+        dlg.setWindowTitle("Edit & Teach VOX Dictionary")
+        dlg.setLabelText("Correct any spelling or name — VOX will automatically learn corrections into your Dictionary:")
+        dlg.setOption(QInputDialog.InputDialogOption.UsePlainTextEditForTextInput, True)
+        dlg.setTextValue(current_txt)
+        dlg.setPalette(get_theme_palette(self._theme))
+        dlg.setStyleSheet(get_dialog_qss(self._theme))
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        new_txt = dlg.textValue()
         if ok and new_txt.strip() and new_txt.strip() != current_txt:
             self.controller.apply_dictation_correction(entry_id, new_txt.strip())
             self.refresh_feed()
@@ -868,6 +877,7 @@ class HomePage(QWidget):
                 padding: 6px 13px;
                 font-weight: 700;
             }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
         self._refresh_recent_meetings()
@@ -1016,19 +1026,20 @@ class DictionaryPage(QWidget):
 
             def _apply_dict_starter(key: str) -> None:
                 samples = {
-                    "chatgpt": ("ChatGPT", "OpenAI conversational language model", "AI"),
-                    "k8s": ("Kubernetes", "Container orchestration system", "DevOps"),
-                    "hinglish": ("Accha", "Understood / Okay conversational cue", "General"),
+                    "chatgpt": ("chat gpt", "ChatGPT", "Technical"),
+                    "k8s": ("kube net ease", "Kubernetes", "Technical"),
+                    "hinglish": ("acha", "Accha", "Hinglish"),
                 }
-                w, d, c = samples.get(key, ("", "", ""))
+                w, d, c = samples.get(key, ("", "", "General"))
                 if w:
-                    self.txt_word.setText(w)
-                    self.txt_notes.setText(d)
+                    self.txt_spoken.setText(w)
+                    self.txt_repl.setText(d)
                     self.combo_cat.setCurrentText(c)
+                    self.txt_spoken.setFocus()
 
             empty.starter_clicked.connect(_apply_dict_starter)
             empty.btn_action.setText("Add New Word")
-            empty.btn_action.clicked.connect(lambda: self.txt_word.setFocus())
+            empty.btn_action.clicked.connect(lambda: self.txt_spoken.setFocus())
             self.list_lay.addWidget(empty)
             self.list_lay.addStretch(1)
             return
@@ -1176,6 +1187,7 @@ class DictionaryPage(QWidget):
                 padding: 7px 14px;
                 font-weight: 700;
             }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
         self.refresh()
@@ -1385,12 +1397,15 @@ class SnippetsPage(QWidget):
             self.controller.snippets_updated.emit()
 
     def _edit_snippet(self, row: Dict[str, Any]) -> None:
-        new_exp, ok = QInputDialog.getMultiLineText(
-            self,
-            f"Edit Snippet: {row.get('trigger_phrase')}",
-            "Expansion text:",
-            str(row.get("expansion") or ""),
-        )
+        dlg = QInputDialog(self)
+        dlg.setWindowTitle(f"Edit Snippet: {row.get('trigger_phrase')}")
+        dlg.setLabelText("Expansion text:")
+        dlg.setOption(QInputDialog.InputDialogOption.UsePlainTextEditForTextInput, True)
+        dlg.setTextValue(str(row.get("expansion") or ""))
+        dlg.setPalette(get_theme_palette(self._theme))
+        dlg.setStyleSheet(get_dialog_qss(self._theme))
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        new_exp = dlg.textValue()
         if ok and new_exp.strip():
             self.controller.db.upsert_snippet(
                 str(row.get("trigger_phrase") or ""),
@@ -1443,6 +1458,7 @@ class SnippetsPage(QWidget):
                 padding: 7px 14px;
                 font-weight: 700;
             }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
         self.refresh()
@@ -1675,6 +1691,7 @@ class StylePage(QWidget):
             QWidget {{ background-color: {t['bg']}; color: {t['text']}; }}
             QLabel {{ background: transparent; border: none; color: {t['text']}; }}
             QLabel#styleMuted {{ color: {t['text_muted']}; font-size: 12px; }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
         tab_qss = (
@@ -1703,6 +1720,8 @@ class ScratchpadHubPage(QWidget):
         self._theme = getattr(controller, "theme", "light")
         self._current_note_id: Optional[int] = None
         self._loading = False
+        self._dirty = False
+        self._emitting_notes_update = False
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(450)
@@ -1831,7 +1850,12 @@ class ScratchpadHubPage(QWidget):
         self.controller.config.save()
 
     def refresh_notes(self) -> None:
+        if getattr(self, "_emitting_notes_update", False):
+            return
         notes = self.controller.db.list_notes(search_query=self.txt_search.text().strip())
+        valid_ids = {int(n["id"]) for n in notes}
+        if self._current_note_id is not None and int(self._current_note_id) not in valid_ids and not self.txt_search.text().strip():
+            self._current_note_id = None
         self.notes_list.blockSignals(True)
         self.notes_list.clear()
         for n in notes:
@@ -1843,15 +1867,32 @@ class ScratchpadHubPage(QWidget):
                 self.notes_list.setCurrentItem(item)
         self.notes_list.blockSignals(False)
 
-        if self._current_note_id is None and self.notes_list.count() > 0:
-            self.notes_list.setCurrentRow(0)
-            nid = self.notes_list.item(0).data(Qt.ItemDataRole.UserRole)
-            self._load_note(int(nid))
+        if self._current_note_id is None:
+            if self.notes_list.count() > 0:
+                self.notes_list.blockSignals(True)
+                self.notes_list.setCurrentRow(0)
+                self.notes_list.blockSignals(False)
+                nid = self.notes_list.item(0).data(Qt.ItemDataRole.UserRole)
+                self._load_note(int(nid))
+            else:
+                self._loading = True
+                self.txt_title.clear()
+                self.editor.clear()
+                self.btn_pin.setChecked(False)
+                self._dirty = False
+                self._loading = False
+
+    def _flush_save(self) -> None:
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+        if getattr(self, "_dirty", False):
+            self._persist_current()
 
     def _on_note_selected(self, curr: Optional[QListWidgetItem], _prev: Optional[QListWidgetItem]) -> None:
         if curr is not None:
             nid = curr.data(Qt.ItemDataRole.UserRole)
-            if nid is not None:
+            if nid is not None and int(nid) != (self._current_note_id or -1):
+                self._flush_save()
                 self._load_note(int(nid))
 
     def _load_note(self, note_id: int) -> None:
@@ -1861,26 +1902,71 @@ class ScratchpadHubPage(QWidget):
         self._loading = True
         self._current_note_id = note_id
         self.txt_title.setText(str(n.get("title") or ""))
-        self.editor.setPlainText(str(n.get("plain_text") or n.get("content") or ""))
+        content = str(n.get("content") or "")
+        if content.lstrip().startswith("<"):
+            self.editor.setHtml(content)
+        else:
+            self.editor.setPlainText(str(n.get("plain_text") or content))
         self.btn_pin.setChecked(bool(n.get("is_pinned")))
+        self._dirty = False
         self._loading = False
 
     def _schedule_save(self) -> None:
-        if not self._loading and self._current_note_id is not None:
-            self._save_timer.start()
+        if self._loading:
+            return
+        if self._current_note_id is None:
+            if self.editor.toPlainText().strip() or self.txt_title.text().strip():
+                nid = self.controller.db.create_note(
+                    self.txt_title.text().strip() or "Untitled note",
+                    self.editor.toHtml(),
+                    self.editor.toPlainText(),
+                )
+                self._current_note_id = int(nid)
+                self._dirty = True
+                self.refresh_notes()
+            return
+        self._dirty = True
+        self._save_timer.start()
 
     def _persist_current(self) -> None:
         if self._current_note_id is None:
             return
-        txt = self.editor.toPlainText()
+        plain = self.editor.toPlainText()
+        html_txt = self.editor.toHtml()
         title = self.txt_title.text().strip() or "Untitled note"
-        self.controller.db.update_note(self._current_note_id, title=title, content=txt, plain_text=txt)
+        updated = self.controller.db.update_note(
+            self._current_note_id, title=title, content=html_txt, plain_text=plain
+        )
+        if not updated:
+            self._current_note_id = int(
+                self.controller.db.create_note(title=title, content=html_txt, plain_text=plain)
+            )
+        self._dirty = False
+        for i in range(self.notes_list.count()):
+            it = self.notes_list.item(i)
+            if it and it.data(Qt.ItemDataRole.UserRole) == self._current_note_id:
+                pin = "★ " if self.btn_pin.isChecked() else ""
+                it.setText(f"{pin}{title}")
+                break
+        if hasattr(self.controller, "notes_updated"):
+            self._emitting_notes_update = True
+            try:
+                self.controller.notes_updated.emit()
+            finally:
+                self._emitting_notes_update = False
 
     def _create_note(self) -> None:
+        self._flush_save()
         nid = self.controller.db.create_note("Untitled note", "", "")
         self._current_note_id = nid
         self.refresh_notes()
         self._load_note(nid)
+        if hasattr(self.controller, "notes_updated"):
+            self._emitting_notes_update = True
+            try:
+                self.controller.notes_updated.emit()
+            finally:
+                self._emitting_notes_update = False
 
     def _toggle_pin(self) -> None:
         if self._current_note_id is None:
@@ -1952,6 +2038,7 @@ class ScratchpadHubPage(QWidget):
         self._schedule_save()
 
     def hideEvent(self, event) -> None:
+        self._flush_save()
         if hasattr(self.controller, "clear_in_app_dictation_target"):
             self.controller.clear_in_app_dictation_target(self.editor)
         super().hideEvent(event)
@@ -1984,11 +2071,22 @@ class ScratchpadHubPage(QWidget):
     def _delete_current(self) -> None:
         if self._current_note_id is None:
             return
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+        self._dirty = False
         self.controller.db.delete_note(self._current_note_id)
         self._current_note_id = None
+        self._loading = True
         self.txt_title.clear()
         self.editor.clear()
+        self._loading = False
         self.refresh_notes()
+        if hasattr(self.controller, "notes_updated"):
+            self._emitting_notes_update = True
+            try:
+                self.controller.notes_updated.emit()
+            finally:
+                self._emitting_notes_update = False
 
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
@@ -2012,6 +2110,7 @@ class ScratchpadHubPage(QWidget):
                 padding: 7px 14px;
                 font-weight: 700;
             }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
 
@@ -2185,6 +2284,7 @@ class InsightsPage(QWidget):
                 border: 1px solid {t['border']};
                 border-radius: 12px;
             }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
         self.refresh()

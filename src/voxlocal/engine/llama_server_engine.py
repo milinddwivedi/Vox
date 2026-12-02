@@ -643,6 +643,18 @@ class LlamaServerManager:
             with self._lock:
                 self._active_stream_resp = resp
             with resp:
+                pending_buf = ""
+                open_tag = "<think>"
+                close_tag = "</think>"
+
+                def _partial_suffix_len(txt: str, tag: str) -> int:
+                    low_t = txt.lower()
+                    max_k = min(len(txt), len(tag) - 1)
+                    for k in range(max_k, 0, -1):
+                        if low_t.endswith(tag[:k]):
+                            return k
+                    return 0
+
                 for raw_line in resp:
                     if cancel_check and cancel_check():
                         break
@@ -660,19 +672,41 @@ class LlamaServerManager:
                         delta = ((choices[0].get("delta") or {}).get("content")) or ""
                         if not delta:
                             continue
-                        if "<think>" in delta:
-                            in_think = True
-                        if in_think:
-                            if "</think>" in delta:
-                                delta = delta.split("</think>", 1)[1]
-                                in_think = False
+                        pending_buf += delta
+                        out_chunks: List[str] = []
+                        while pending_buf:
+                            if not in_think:
+                                idx_open = pending_buf.lower().find(open_tag)
+                                if idx_open >= 0:
+                                    if idx_open > 0:
+                                        out_chunks.append(pending_buf[:idx_open])
+                                    pending_buf = pending_buf[idx_open + len(open_tag) :]
+                                    in_think = True
+                                else:
+                                    hold = _partial_suffix_len(pending_buf, open_tag)
+                                    emit_len = len(pending_buf) - hold
+                                    if emit_len > 0:
+                                        out_chunks.append(pending_buf[:emit_len])
+                                        pending_buf = pending_buf[emit_len:]
+                                    break
                             else:
-                                continue
-                        if delta:
+                                idx_close = pending_buf.lower().find(close_tag)
+                                if idx_close >= 0:
+                                    pending_buf = pending_buf[idx_close + len(close_tag) :]
+                                    in_think = False
+                                else:
+                                    hold = _partial_suffix_len(pending_buf, close_tag)
+                                    pending_buf = pending_buf[len(pending_buf) - hold :] if hold else ""
+                                    break
+                        emit_txt = "".join(out_chunks)
+                        if emit_txt:
                             self._last_used_mono = time.monotonic()
-                            yield delta
+                            yield emit_txt
                     except Exception:
                         continue
+                if pending_buf and not in_think:
+                    self._last_used_mono = time.monotonic()
+                    yield pending_buf
         except Exception as exc:
             was_cancelled = self._shutting_down or bool(cancel_check and cancel_check())
             if not was_cancelled:
