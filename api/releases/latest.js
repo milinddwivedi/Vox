@@ -12,8 +12,8 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.6.2",
-    "build_number": 262,
+    "version": "2.6.3",
+    "build_number": 263,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
@@ -21,8 +21,8 @@ module.exports = async function handler(req, res) {
     "product_name": "VOX \u2014 Local AI Voice Assistant",
     "release_date": "2026-12-04",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 228997370,
-    "sha256": "e3f2ee51f0dd29ac0837de216c0eb45ecc22a4e1b656bfbcef5aa8547f55fa5d",
+    "installer_size_bytes": 229023527,
+    "sha256": "6a417a58023fbc5a292f35e57408bf6bbc4a7178534b65c1382408d18148f216",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,6 +35,7 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
+      "Smart Onboarding Tour Lifecycle & Google Material 3 Redesign (v2.6.3): Shows once for genuine first-time users on first visible open (including first Dashboard open after silent Windows login boot); never auto-shows again after Finish, Skip, Esc, or closing via X; never nags established/upgrading users with existing history; and never interrupts an active Teams/Zoom/Meet call or dictation. Replaying from Sidebar Tour, Settings, or Command Palette always resets cleanly to Step 1 and centers safely on multi-monitor/DPI screens. Redesigned all 4 steps with Google Material 3 calm whitespace (55%+ less copy), smooth OutCubic animated progress bar and morphing step indicators, gentle page reveal transitions respecting reduced motion, live-breathing obsidian Flow Bar preview, miniature Light/Dark theme swatches, 1-click segmented Flow Bar edge pills, and crisp vector icons.",
       "Call-Only Video Privacy Guard, WASAPI Call Detection & Real-Time Meeting Mute Guard (v2.6.2): Eliminated Teams Meeting compact view PiP hijacking, false full-desktop capture when minimizing Teams, and GetDC(0) occlusion leaks across VOX Notetaker/Excel/browsers/desktop; enabled Per-Monitor V2 DPI awareness, DWM shadow cropping, DPI partial-render margin trimming, clean 16:9 HD canvas normalization, multi-monitor negative coordinate clamping, and Teams/Zoom Web browser tab-switch privacy blocking; added pure-ctypes Windows 11 WASAPI live call detection (fixing missed popups when ConsentStore freezes or mic is muted), live Open Notes meeting title resolution, and real-time meeting-mute mic suppression across Teams, Zoom, Google Meet, Webex, and Windows hardware mute.",
       "Meeting Studio Scroll Layout Hotfix (v2.6.1): Eliminated large blank vertical scroll gaps in both Brief and Detailed Summary tabs caused by hidden or unlaid-out HTML sections wrapping at 0 px width before display; added auto-fitting text browsers with ancestor viewport width resolution and automatic refit on show, resize, and Brief/Detailed tab switches.",
       "Executive Meeting Intelligence, ReportLab PDF Engine & 16 GB Enterprise Model Tiering (v2.6.0): Added lossless Map-Reduce windowing for long calls, Chain-of-Fields decision grounding (separating Confirmed Decisions from Proposals & Explorations), field-level Requested Changes & Specifications preserving heading-vs-value distinctions, Options & Trade-Offs tables, Timeline-Update vs. Deliverable deadline guards, certainty-tagged Risks (Confirmed Blocker vs. System Constraint vs. Under Investigation), grounded Team Ownership (WFX Team, Merchandising Team, etc.), a publication-grade ReportLab PDF engine with a new Internal Meeting Notes (.pdf) memo mode, and optional 1-click Qwen3.5-9B Enterprise model tiering in Settings for 16 GB+ enterprise laptops (auto-falling back safely to universal Qwen3.5-4B on 8 GB systems).",

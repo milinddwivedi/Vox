@@ -97,6 +97,7 @@ class MainWindow(QMainWindow):
     """Primary VOX Hub desktop application window matching Wispr Flow UX."""
 
     replay_tour_requested = pyqtSignal()
+    first_shown = pyqtSignal()
     update_check_ui_result = pyqtSignal(bool, dict, str)
     update_download_progress = pyqtSignal(int, int, int, str)
     update_ready_to_install = pyqtSignal(str, str)
@@ -157,6 +158,7 @@ class MainWindow(QMainWindow):
         self.floating_widget = floating_widget
         self.on_exit_app = on_exit_app or (lambda: None)
         self._force_quit = False
+        self._has_been_shown = False
         self._theme = getattr(controller, "theme", "light")
         cfg = getattr(controller, "config", None)
         set_reduced_motion_preference(True if bool(getattr(cfg, "reduced_motion", False)) else None)
@@ -1724,6 +1726,12 @@ class MainWindow(QMainWindow):
 
     def prepare_force_quit(self) -> None:
         self._force_quit = True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._has_been_shown:
+            self._has_been_shown = True
+            self.first_shown.emit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         for page_attr, timer_attr in (

@@ -321,7 +321,10 @@ def main() -> int:
     from voxlocal.ui.floating_pill import DualTierFloatingPill, PillState
     from voxlocal.ui.main_window import MainWindow
     from voxlocal.ui.notetaker_drawer import VoxNotetakerDrawer
-    from voxlocal.ui.onboarding_wizard import VoxOnboardingWizard
+    from voxlocal.ui.onboarding_wizard import (
+        VoxOnboardingWizard,
+        should_auto_show_onboarding_tour,
+    )
     from voxlocal.ui.scratchpad_window import VoxScratchpadWindow
     from voxlocal.ui.theme import create_app_icon, ensure_google_fonts_loaded, get_ui_font
     from voxlocal.ui.tray_manager import SystemTrayManager
@@ -365,6 +368,7 @@ def main() -> int:
 
     main_win_ref = []
     tray_ref = []
+    onboarding_ref: list[VoxOnboardingWizard] = []
 
     def open_dashboard_tab(tab_idx: int = 0, maximize: bool = False) -> None:
         if main_win_ref:
@@ -376,6 +380,12 @@ def main() -> int:
             watchdog.stop()
         except Exception:
             pass
+        if onboarding_ref:
+            try:
+                onboarding_ref[0].prepare_force_quit()
+                onboarding_ref[0].close()
+            except Exception:
+                pass
         if main_win_ref:
             main_win_ref[0].prepare_force_quit()
             main_win_ref[0].close()
@@ -453,7 +463,7 @@ def main() -> int:
 
     notetaker_drawer.seek_requested.connect(_on_drawer_seek)
     cal_prompt = VoxMeetingPromptPopup(theme=getattr(controller, "theme", "light"))
-    onboarding_ref: list[VoxOnboardingWizard] = []
+    onboarding_auto_attempted = [False]
 
     def _toggle_or_show_scratchpad() -> None:
         if scratchpad_win.isVisible() and scratchpad_win.isActiveWindow():
@@ -469,15 +479,47 @@ def main() -> int:
         notetaker_drawer.raise_()
         notetaker_drawer.activateWindow()
 
-    def _launch_onboarding_tour() -> None:
+    def _launch_onboarding_tour(replay: bool = False) -> None:
         if not onboarding_ref:
-            wiz = VoxOnboardingWizard(controller=controller)
+            wiz = VoxOnboardingWizard(controller=controller, parent=main_window)
             controller.theme_changed.connect(wiz.apply_theme)
+            if hasattr(wiz, "tour_dismissed"):
+                wiz.tour_dismissed.connect(
+                    lambda skipped: main_window.show_toast(
+                        "Tour skipped",
+                        "Replay anytime from Tour in the sidebar.",
+                    )
+                    if skipped
+                    else None
+                )
             onboarding_ref.append(wiz)
         wiz = onboarding_ref[0]
+        if hasattr(wiz, "reset_for_replay"):
+            wiz.reset_for_replay(is_replay=bool(replay))
+        if hasattr(wiz, "center_on_host"):
+            wiz.center_on_host(main_window)
         wiz.show()
         wiz.raise_()
         wiz.activateWindow()
+
+    def _maybe_auto_show_onboarding_tour(hidden: bool = False) -> None:
+        if onboarding_auto_attempted[0]:
+            return
+        if not should_auto_show_onboarding_tour(
+            config=config,
+            db=getattr(controller, "db", None),
+            call_detector=getattr(controller, "call_detector", None),
+            controller=controller,
+            start_hidden=hidden,
+            smoke_test_ms=args.smoke_test_ms,
+        ):
+            # If blocked only because a live call/dictation is active, allow retry later when idle;
+            # otherwise mark attempted for this session.
+            if getattr(config, "onboarding_completed", False) or getattr(config, "first_run_done", False):
+                onboarding_auto_attempted[0] = True
+            return
+        onboarding_auto_attempted[0] = True
+        _launch_onboarding_tour(replay=False)
 
     if hasattr(controller, "open_scratchpad_requested"):
         controller.open_scratchpad_requested.connect(_toggle_or_show_scratchpad)
@@ -498,7 +540,7 @@ def main() -> int:
     cal_prompt.start_capture_requested.connect(
         lambda mtg: controller.start_meeting_recording(title=getattr(mtg, "title", "Scheduled Meeting"))
     )
-    main_window.replay_tour_requested.connect(_launch_onboarding_tour)
+    main_window.replay_tour_requested.connect(lambda: _launch_onboarding_tour(replay=True))
 
     tray = SystemTrayManager(
         parent_widget=main_window,
@@ -516,9 +558,15 @@ def main() -> int:
         floating.show()
         main_window._update_float_btn_text()
 
-    # Schedule onboarding tour on first run and optional smoke test exit
-    if not start_hidden and args.smoke_test_ms <= 0 and not getattr(config, "onboarding_completed", False):
-        QTimer.singleShot(350, _launch_onboarding_tour)
+    # Smart onboarding tour: auto-show once for genuine first-time users on first visible open
+    # (never on silent login boot, never during an active call, never for existing/upgraded users).
+    if args.smoke_test_ms <= 0:
+        if not start_hidden:
+            QTimer.singleShot(380, lambda: _maybe_auto_show_onboarding_tour(False))
+        else:
+            main_window.first_shown.connect(
+                lambda: QTimer.singleShot(380, lambda: _maybe_auto_show_onboarding_tour(False))
+            )
 
     if args.smoke_test_ms > 0:
         logger.info("Running smoke test for %d ms...", args.smoke_test_ms)

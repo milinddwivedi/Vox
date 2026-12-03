@@ -4,7 +4,7 @@
 #define MyAppName "VOX Voice Assistant"
 #define MyAppShortName "VOX"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.6.2"
+  #define MyAppVersion "2.6.3"
 #endif
 #define MyAppPublisher "VOX Local AI"
 #define MyAppURL "https://vox-voice-assistant.vercel.app/"

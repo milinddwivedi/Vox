@@ -122,6 +122,7 @@ class AppConfig:
     icon_y: int = -1
     first_run_done: bool = False
     onboarding_completed: bool = False
+    onboarding_version_seen: str = ""
     theme: str = "light"             # "light" | "dark" | "system"
     reduced_motion: bool = False     # Accessibility: disable UI transitions and continuous waveform animations
     flow_bar_edge: str = "right"     # "bottom" | "left" | "right" (default right edge vertically centered)
