@@ -2993,6 +2993,8 @@ class MeetingMinutesPipeline:
         participants = cls._stage2_participant_registry(evidence_items, calc_duration)
 
         local_user_name = str(kwargs.get("local_user_name") or "").strip()
+        calendar_attendees = str(kwargs.get("calendar_attendees") or "").strip()
+        calendar_organizer = str(kwargs.get("calendar_organizer") or "").strip()
 
         # Check for Local LLM Engine (when provided)
         llm_analysis = None
@@ -3006,14 +3008,26 @@ class MeetingMinutesPipeline:
                         duration_sec=calc_duration,
                         meeting_timestamp=meeting_timestamp,
                         local_user_name=local_user_name,
+                        calendar_attendees=calendar_attendees,
+                        calendar_organizer=calendar_organizer,
                     )
                 except TypeError:
-                    llm_analysis = llm_engine.generate_meeting_analysis(
-                        segments=segments,
-                        title=title,
-                        platform=platform,
-                        duration_sec=calc_duration,
-                    )
+                    try:
+                        llm_analysis = llm_engine.generate_meeting_analysis(
+                            segments=segments,
+                            title=title,
+                            platform=platform,
+                            duration_sec=calc_duration,
+                            meeting_timestamp=meeting_timestamp,
+                            local_user_name=local_user_name,
+                        )
+                    except TypeError:
+                        llm_analysis = llm_engine.generate_meeting_analysis(
+                            segments=segments,
+                            title=title,
+                            platform=platform,
+                            duration_sec=calc_duration,
+                        )
             except Exception as exc:
                 logger.warning("Local LLM meeting analysis failed (%s), falling back to rule-based extraction.", exc)
 
@@ -3144,6 +3158,9 @@ class MeetingMinutesPipeline:
                     "task": desc,
                     "description": desc,
                     "owner": owner,
+                    "owner_type": str(a.get("owner_type") or ("person" if owner else "unassigned")).strip().lower(),
+                    "commitment_kind": str(a.get("commitment_kind") or "deliverable").strip().lower(),
+                    "condition": a.get("condition"),
                     "due_date": due_date,
                     "due_date_resolution": due_date_resolution,
                     "priority": priority,
@@ -3208,6 +3225,7 @@ class MeetingMinutesPipeline:
                     "description": r_txt,
                     "item_type": itype,
                     "type": itype,
+                    "certainty": str(r.get("certainty") or ("confirmed_blocker" if itype == "blocker" else "potential_risk")).strip().lower(),
                     "impact": imp,
                     "severity": imp,
                     "mitigation_or_resolution": mit,
@@ -3227,6 +3245,7 @@ class MeetingMinutesPipeline:
             llm_detailed = clean_user_facing_text(str(llm_analysis.get("detailed_summary") or "").strip())
             suggested_title = clean_user_facing_text(str(llm_analysis.get("suggested_title") or "").strip())[:100]
             meeting_purpose = clean_user_facing_text(str(llm_analysis.get("meeting_purpose") or "").strip())
+            business_context = clean_user_facing_text(str(llm_analysis.get("business_context") or "").strip())
             overall_outcome = clean_user_facing_text(str(llm_analysis.get("overall_outcome") or "").strip())
             if llm_brief:
                 executive_summary = llm_brief
@@ -3236,6 +3255,8 @@ class MeetingMinutesPipeline:
             llm_key_points = list(llm_analysis.get("key_discussion_points") or [])
             llm_follow_ups = list(llm_analysis.get("follow_ups") or [])
             llm_topics_struct = list(llm_analysis.get("topics") or [])
+            llm_requirements_specs = list(llm_analysis.get("requirements_specs") or [])
+            llm_options_discussed = list(llm_analysis.get("options_discussed") or [])
             llm_model_name = str(llm_analysis.get("llm_model") or "")
             llm_device_name = str(llm_analysis.get("llm_device") or "")
             llm_fb_reason = str(llm_analysis.get("llm_fallback_reason") or "")
@@ -3251,10 +3272,13 @@ class MeetingMinutesPipeline:
             llm_detailed = ""
             suggested_title = ""
             meeting_purpose = ""
+            business_context = ""
             overall_outcome = ""
             llm_topics_struct = []
             llm_key_points = []
             llm_follow_ups = []
+            llm_requirements_specs = []
+            llm_options_discussed = []
             llm_model_name = "extractive-fallback"
             llm_device_name = "cpu"
             llm_fb_reason = "Local LLM (Qwen3.5-4B) unavailable; generated deterministic extractive fallback."
@@ -3301,6 +3325,9 @@ class MeetingMinutesPipeline:
             {
                 "description": a["description"],
                 "owner": a["owner"],
+                "owner_type": a.get("owner_type", "person" if a.get("owner") else "unassigned"),
+                "commitment_kind": a.get("commitment_kind", "deliverable"),
+                "condition": a.get("condition"),
                 "due_date": a["due_date"],
                 "due_date_resolution": a.get("due_date_resolution", ""),
                 "evidence_quote": a.get("evidence_quote", ""),
@@ -3347,17 +3374,21 @@ class MeetingMinutesPipeline:
                 "duration_sec": calc_duration,
                 "total_words": total_words,
                 "purpose": meeting_purpose,
+                "business_context": business_context,
                 "outcome": overall_outcome,
             },
             "brief_summary": llm_brief,
             "executive_summary": executive_summary,
             "detailed_summary": llm_detailed,
+            "business_context": business_context,
             "participants": participants,
             "agenda": agenda_items,
             "topics_structured": llm_topics_struct or [
                 {"title": a["title"], "summary": a["summary"], "details": a.get("discussion_points", []), "participants": [], "timestamp_str": format_seconds_hms(a["start_sec"])}
                 for a in agenda_items
             ],
+            "requirements_specs": llm_requirements_specs,
+            "options_discussed": llm_options_discussed,
             "decisions": decisions,
             "action_items": action_items,
             "follow_ups": llm_follow_ups,
@@ -3374,8 +3405,11 @@ class MeetingMinutesPipeline:
             "brief_summary": llm_brief,
             "detailed_summary": llm_detailed,
             "meeting_purpose": meeting_purpose,
+            "business_context": business_context,
             "overall_outcome": overall_outcome,
             "topics_structured": mom_json["topics_structured"],
+            "requirements_specs": llm_requirements_specs,
+            "options_discussed": llm_options_discussed,
             "key_discussion_points": llm_key_points,
             "follow_ups": llm_follow_ups,
             "open_questions": questions_list,

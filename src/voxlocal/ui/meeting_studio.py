@@ -2461,6 +2461,34 @@ class VoxSummaryDeliverablesTab(QWidget):
         self._section_cards["topics"] = self.card_topics
         doc_layout.addWidget(self.card_topics)
 
+        # 3B. Adaptive Requested Changes & Specifications Section (Detailed mode, hidden when empty)
+        self.card_requirements = VoxCollapsibleSectionCard(
+            "Requested Changes & Specifications",
+            section_id="requirements",
+            copy_label="Copy Specifications",
+            theme=self.theme,
+            flat_embedded=True,
+        )
+        self.card_requirements.copy_requested.connect(lambda: self._copy_section("requirements"))
+        self.requirements_browser = self._make_html_browser("No field-level specifications recorded.", min_h=40)
+        self.card_requirements.body_layout.addWidget(self.requirements_browser)
+        self._section_cards["requirements"] = self.card_requirements
+        doc_layout.addWidget(self.card_requirements)
+
+        # 3C. Adaptive Options & Trade-Offs Section (Detailed mode, hidden when empty)
+        self.card_options = VoxCollapsibleSectionCard(
+            "Options & Trade-Offs Evaluated",
+            section_id="options",
+            copy_label="Copy Options",
+            theme=self.theme,
+            flat_embedded=True,
+        )
+        self.card_options.copy_requested.connect(lambda: self._copy_section("options"))
+        self.options_browser = self._make_html_browser("No alternative options recorded.", min_h=40)
+        self.card_options.body_layout.addWidget(self.options_browser)
+        self._section_cards["options"] = self.card_options
+        doc_layout.addWidget(self.card_options)
+
         # 4. Decisions Section
         self.card_decisions = VoxCollapsibleSectionCard("Decisions", section_id="decisions", copy_label="Copy Decisions", theme=self.theme, flat_embedded=True)
         self.card_decisions.copy_requested.connect(lambda: self._copy_section("decisions"))
@@ -2627,6 +2655,16 @@ class VoxSummaryDeliverablesTab(QWidget):
             self.card_topics.setVisible((is_detailed or searching) and has_top)
             if has_top and (is_detailed or searching):
                 self.card_topics.set_collapsed(False)
+        if hasattr(self, "card_requirements"):
+            has_req = counts.get("requirements", 0) > 0
+            self.card_requirements.setVisible((is_detailed or searching) and has_req)
+            if has_req and (is_detailed or searching):
+                self.card_requirements.set_collapsed(False)
+        if hasattr(self, "card_options"):
+            has_opt = counts.get("options", 0) > 0
+            self.card_options.setVisible((is_detailed or searching) and has_opt)
+            if has_opt and (is_detailed or searching):
+                self.card_options.set_collapsed(False)
         if hasattr(self, "card_decisions"):
             has_dec = counts.get("decisions", 0) > 0
             self.card_decisions.setVisible(has_dec)
@@ -3118,6 +3156,8 @@ class VoxSummaryDeliverablesTab(QWidget):
         self._refresh_summary_browser()
         self._render_takeaways_html()
         self._render_topics_html()
+        self._render_requirements_html()
+        self._render_options_html()
         self._render_followups_html()
         self._render_risks_html()
         self._render_open_questions_html()
@@ -3290,12 +3330,14 @@ class VoxSummaryDeliverablesTab(QWidget):
                 own = str(r.get("owner") or r.get("raised_by") or "").strip()
                 if own.lower() in {"unassigned", "owner unknown", "none", "null", "n/a"}:
                     own = ""
+                cert = str(r.get("certainty") or "").strip().lower()
             else:
                 itype = "risk"
                 desc = clean_user_facing_text(str(r or "").lstrip("•-* "))
                 mit = ""
                 sev = "Medium"
                 own = ""
+                cert = ""
             if not desc or is_greeting_or_chatter(desc):
                 continue
             key = desc.lower()
@@ -3304,6 +3346,7 @@ class VoxSummaryDeliverablesTab(QWidget):
             seen.add(key)
             cleaned.append({
                 "item_type": itype,
+                "certainty": cert,
                 "description": desc,
                 "mitigation": mit,
                 "severity": sev,
@@ -3391,6 +3434,96 @@ class VoxSummaryDeliverablesTab(QWidget):
             )
         _fit_browser_height(self.topics_browser, min_h=38)
 
+    def _render_requirements_html(self) -> None:
+        if not hasattr(self, "requirements_browser"):
+            return
+        t = get_theme_tokens(self.theme)
+        reqs_raw = self._parse_json_list(
+            self.meeting_data.get("requirements_json") or self.meeting_data.get("requirements_specs")
+        )
+        rows: List[str] = []
+        for rq in reqs_raw:
+            if not isinstance(rq, dict):
+                continue
+            area = clean_user_facing_text(str(rq.get("area") or "General"))
+            flbl = clean_user_facing_text(str(rq.get("field_label") or "—"))
+            cur_b = clean_user_facing_text(str(rq.get("current_behavior") or ""))
+            chg = clean_user_facing_text(str(rq.get("requested_change") or ""))
+            if not chg:
+                continue
+            if not self._matches_search(f"{area} {flbl} {cur_b} {chg}"):
+                continue
+            stat = str(rq.get("status") or "requested").strip().lower()
+            st_lbl = stat.replace("_", " ").title()
+            st_bg = t["status_success_bg"] if stat == "confirmed" else (t["status_info_bg"] if stat in ("requested", "proposed") else t["status_warning_bg"])
+            st_fg = t["status_success_text"] if stat == "confirmed" else (t["status_info_text"] if stat in ("requested", "proposed") else t["status_warning_text"])
+            cur_html = f'<div style="color:{t["text_muted"]};font-size:11.5px;margin-top:2px;">Current: {html.escape(cur_b)}</div>' if cur_b else ""
+            rows.append(
+                f'<div style="padding:6px 0 8px 0;margin-bottom:6px;border-bottom:1px solid {t["line"]};">'
+                f'<span style="font-weight:700;color:{t["text_primary"]};">{html.escape(area)}</span>'
+                f' <span style="color:{t["text_muted"]};font-size:11.5px;">· {html.escape(flbl)}</span>'
+                f' <span style="background:{st_bg};color:{st_fg};border-radius:5px;padding:1px 6px;font-size:10.5px;font-weight:700;margin-left:6px;">{html.escape(st_lbl)}</span>'
+                f'<div style="color:{t["text_primary"]};margin-top:3px;">{html.escape(chg)}</div>'
+                f'{cur_html}</div>'
+            )
+        self._clean_counts["requirements"] = len(rows)
+        self.card_requirements.set_count_badge(f"{len(rows)}" if rows else "")
+        self.card_requirements.set_collapsed(len(rows) == 0)
+        html_font = get_html_font_family()
+        if rows:
+            self.requirements_browser.setHtml(
+                f'<div style="font-family:{html_font};font-size:13px;line-height:1.55;color:{t["text_primary"]};">{"".join(rows)}</div>'
+            )
+        else:
+            self.requirements_browser.setHtml(
+                f'<div style="color:{t["text_muted"]};font-style:italic;font-size:12.5px;">No field-level specifications recorded.</div>'
+            )
+        _fit_browser_height(self.requirements_browser, min_h=38)
+
+    def _render_options_html(self) -> None:
+        if not hasattr(self, "options_browser"):
+            return
+        t = get_theme_tokens(self.theme)
+        opts_raw = self._parse_json_list(
+            self.meeting_data.get("options_json") or self.meeting_data.get("options_discussed")
+        )
+        rows: List[str] = []
+        for op in opts_raw:
+            if not isinstance(op, dict):
+                continue
+            oname = clean_user_facing_text(str(op.get("option") or ""))
+            odesc = clean_user_facing_text(str(op.get("description") or ""))
+            ocons = clean_user_facing_text(str(op.get("considerations") or ""))
+            if not (oname or odesc):
+                continue
+            if not self._matches_search(f"{oname} {odesc} {ocons}"):
+                continue
+            stat = str(op.get("status") or "exploring").strip().lower()
+            st_lbl = stat.replace("_", " ").title()
+            st_bg = t["status_success_bg"] if stat == "selected" else (t["status_danger_bg"] if stat == "rejected" else t["status_info_bg"])
+            st_fg = t["status_success_text"] if stat == "selected" else (t["status_danger_text"] if stat == "rejected" else t["status_info_text"])
+            cons_html = f'<div style="color:{t["text_secondary"]};font-size:12px;margin-top:2px;"><strong>Trade-offs:</strong> {html.escape(ocons)}</div>' if ocons else ""
+            rows.append(
+                f'<div style="padding:6px 0 8px 0;margin-bottom:6px;border-bottom:1px solid {t["line"]};">'
+                f'<span style="font-weight:700;color:{t["text_primary"]};">{html.escape(oname or "Option")}</span>'
+                f' <span style="background:{st_bg};color:{st_fg};border-radius:5px;padding:1px 6px;font-size:10.5px;font-weight:700;margin-left:6px;">{html.escape(st_lbl)}</span>'
+                + (f'<div style="color:{t["text_primary"]};margin-top:3px;">{html.escape(odesc)}</div>' if odesc else "")
+                + f'{cons_html}</div>'
+            )
+        self._clean_counts["options"] = len(rows)
+        self.card_options.set_count_badge(f"{len(rows)}" if rows else "")
+        self.card_options.set_collapsed(len(rows) == 0)
+        html_font = get_html_font_family()
+        if rows:
+            self.options_browser.setHtml(
+                f'<div style="font-family:{html_font};font-size:13px;line-height:1.55;color:{t["text_primary"]};">{"".join(rows)}</div>'
+            )
+        else:
+            self.options_browser.setHtml(
+                f'<div style="color:{t["text_muted"]};font-style:italic;font-size:12.5px;">No alternative options recorded.</div>'
+            )
+        _fit_browser_height(self.options_browser, min_h=38)
+
     def _render_followups_html(self) -> None:
         t = get_theme_tokens(self.theme)
         fu_clean = self._clean_followups_list()
@@ -3428,16 +3561,21 @@ class VoxSummaryDeliverablesTab(QWidget):
         blocks: List[str] = []
         for r in risks_clean:
             itype = r["item_type"]
+            cert = str(r.get("certainty") or "").strip().lower()
             desc = r["description"]
             mit = r["mitigation"]
             sev = r["severity"]
             own = r["owner"]
-            if not self._matches_search(f"{itype} {desc} {mit} {own}"):
+            if not self._matches_search(f"{itype} {cert} {desc} {mit} {own}"):
                 continue
-            is_blk = (itype == "blocker")
-            badge_bg = t["status_danger_bg"] if is_blk else t["status_warning_bg"]
-            badge_fg = t["status_danger_text"] if is_blk else t["status_warning_text"]
-            badge_lbl = "Blocker" if is_blk else (f"{sev} Risk")
+            if cert == "under_investigation":
+                badge_bg, badge_fg, badge_lbl = t["status_info_bg"], t["status_info_text"], "Under Investigation"
+            elif cert == "system_constraint":
+                badge_bg, badge_fg, badge_lbl = t["status_neutral_bg"], t["status_neutral_text"], "System Constraint"
+            elif cert == "confirmed_blocker" or itype == "blocker":
+                badge_bg, badge_fg, badge_lbl = t["status_danger_bg"], t["status_danger_text"], "Confirmed Blocker"
+            else:
+                badge_bg, badge_fg, badge_lbl = t["status_warning_bg"], t["status_warning_text"], f"{sev} Risk"
             own_part = f' <span style="color:{t["text_muted"]};font-size:11.5px;">({html.escape(own)})</span>' if own else ""
             mit_html = (
                 f'<div style="margin-top:3px;color:{t["text_secondary"]};font-size:12px;">'
@@ -3655,6 +3793,8 @@ class VoxSummaryDeliverablesTab(QWidget):
             for heading, key in (
                 ("Key Takeaways", "takeaways"),
                 ("Topics Discussed", "topics"),
+                ("Requested Changes & Specifications", "requirements"),
+                ("Options & Trade-Offs", "options"),
                 ("Decisions", "decisions"),
                 ("Action Items", "actions"),
                 ("Follow-Ups & Next Steps", "followups"),
@@ -3679,6 +3819,31 @@ class VoxSummaryDeliverablesTab(QWidget):
                 for b in tp["bullets"]:
                     lines.append(f"  • {b}")
                 lines.append("")
+            return "\n".join(lines).strip()
+        if section == "requirements":
+            reqs = self._parse_json_list(m.get("requirements_json") or m.get("requirements_specs"))
+            lines = []
+            for rq in reqs:
+                if isinstance(rq, dict) and str(rq.get("requested_change") or "").strip():
+                    area = clean_user_facing_text(str(rq.get("area") or "General"))
+                    flbl = clean_user_facing_text(str(rq.get("field_label") or "—"))
+                    chg = clean_user_facing_text(str(rq.get("requested_change") or ""))
+                    st = str(rq.get("status") or "requested").replace("_", " ").title()
+                    lines.append(f"• [{area} · {flbl}] {chg} ({st})")
+            return "\n".join(lines).strip()
+        if section == "options":
+            opts = self._parse_json_list(m.get("options_json") or m.get("options_discussed"))
+            lines = []
+            for op in opts:
+                if isinstance(op, dict) and (str(op.get("option") or "").strip() or str(op.get("description") or "").strip()):
+                    oname = clean_user_facing_text(str(op.get("option") or "Option"))
+                    odesc = clean_user_facing_text(str(op.get("description") or ""))
+                    ocons = clean_user_facing_text(str(op.get("considerations") or ""))
+                    st = str(op.get("status") or "exploring").replace("_", " ").title()
+                    line = f"• {oname} ({st}): {odesc}"
+                    if ocons:
+                        line += f" — Trade-offs: {ocons}"
+                    lines.append(line)
             return "\n".join(lines).strip()
         if section == "decisions":
             decs = self._parse_json_list(m.get("decisions"))
@@ -3800,11 +3965,12 @@ class VoxSummaryDeliverablesTab(QWidget):
     def _show_export_menu(self) -> None:
         menu = QMenu(self)
         for label, ext in (
+            ("Export PDF Report (.pdf)", "pdf"),
+            ("Export Internal Meeting Notes (.pdf)", "pdf_internal"),
             ("Export Markdown (.md)", "md"),
             ("Export Plain Text (.txt)", "txt"),
             ("Export Structured JSON (.json)", "json"),
             ("Export HTML Report (.html)", "html"),
-            ("Export PDF Document (.pdf)", "pdf"),
         ):
             act = menu.addAction(label)
             act.triggered.connect(lambda _=False, e=ext: self._export_format(e))
@@ -3830,6 +3996,13 @@ class VoxSummaryDeliverablesTab(QWidget):
                 f"{render_safe_markdown_html(md_body, theme='light')}</body></html>"
             )
             out_path.write_text(html_doc, encoding="utf-8")
+        elif fmt_l == "pdf_internal":
+            return TranscriptExporter.to_pdf(
+                m,
+                target_path=out_path,
+                detail_mode="internal_notes",
+                include_transcript=False,
+            )
         elif fmt_l == "pdf":
             return TranscriptExporter.to_pdf(
                 m,
@@ -3841,8 +4014,10 @@ class VoxSummaryDeliverablesTab(QWidget):
 
     def _export_format(self, ext: str) -> None:
         safe_title = re.sub(r"[^A-Za-z0-9._-]+", "_", str(self.meeting_data.get("title") or "meeting")).strip("_") or "meeting"
-        default_name = f"{safe_title}.{ext}"
-        chosen, _ = QFileDialog.getSaveFileName(self, f"Export Meeting ({ext.upper()})", default_name, f"*.{ext}")
+        file_ext = "pdf" if ext == "pdf_internal" else ext
+        suffix_tag = "_Internal_Notes" if ext == "pdf_internal" else ""
+        default_name = f"{safe_title}{suffix_tag}.{file_ext}"
+        chosen, _ = QFileDialog.getSaveFileName(self, f"Export Meeting ({file_ext.upper()})", default_name, f"*.{file_ext}")
         if not chosen:
             return
         try:

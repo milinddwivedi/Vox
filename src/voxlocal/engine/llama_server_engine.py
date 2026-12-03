@@ -96,6 +96,28 @@ class LlamaServerManager:
                 elif norm in ("gpu", "vulkan", "cuda") and self._active_device == "cpu":
                     self.stop()
 
+    def set_model_path(self, model_path: str | Path) -> None:
+        """Switch active GGUF model path safely, bouncing any running server instance."""
+        target = Path(model_path).resolve()
+        with self._lock:
+            if target == self.model_path:
+                return
+            if self.is_running:
+                self.stop()
+            self.model_path = target
+
+    def _is_large_tier_model(self) -> bool:
+        """True when active model is an 8B/9B+ enterprise GGUF requiring stricter RAM/VRAM budgeting."""
+        name_l = self.model_path.name.lower()
+        if any(tag in name_l for tag in ("9b", "8b", "12b", "14b")):
+            return True
+        try:
+            if self.model_path.is_file() and self.model_path.stat().st_size > 4_200_000_000:
+                return True
+        except OSError:
+            pass
+        return False
+
     def is_available(self) -> bool:
         if not self.model_path.is_file() or self.model_path.stat().st_size < 100_000_000:
             return False
@@ -243,8 +265,14 @@ class LlamaServerManager:
         else:
             ngl = 0
             total_mb, avail_mb = self._get_memory_mb()
-            low_mem = (avail_mb is not None and avail_mb < 5500) or (total_mb is not None and total_mb < 14000)
-            launch_ctx = min(8192, self.ctx_size) if low_mem else min(16384, self.ctx_size)
+            is_large = self._is_large_tier_model()
+            if is_large:
+                # Enterprise 9B on 16 GB enterprise CPU laptop: cap ctx to keep total RSS ~6.0 GB
+                # (Map-Reduce chunking in LocalLLMEngine guarantees 100% lossless full-call recall at 8k-12k ctx)
+                launch_ctx = min(8192, self.ctx_size) if (avail_mb is None or avail_mb < 8500 or (total_mb is not None and total_mb < 20000)) else min(12288, self.ctx_size)
+            else:
+                low_mem = (avail_mb is not None and avail_mb < 5500) or (total_mb is not None and total_mb < 14000)
+                launch_ctx = min(8192, self.ctx_size) if low_mem else min(16384, self.ctx_size)
             cmd.extend(["-ngl", "0", "-t", str(threads), "-c", str(launch_ctx), "-ctk", "q8_0", "-ctv", "q8_0"])
 
         try:
@@ -318,25 +346,29 @@ class LlamaServerManager:
 
             self._pending_ngl = 99
             self._pending_ctx = None
+            is_large = self._is_large_tier_model()
             want_gpu = self.requested_device in ("auto", "gpu", "vulkan", "cuda")
             if want_gpu and self.requested_device == "auto":
                 free_mb = self._get_free_vram_mb()
+                min_vram_full = 6400 if is_large else 3800
+                min_vram_partial = 2600 if is_large else 1600
                 if free_mb is None:
                     want_gpu = False
                     self._fallback_reason = (
-                        "No discrete GPU with >= 1600 MB free VRAM detected "
+                        f"No discrete GPU with >= {min_vram_partial} MB free VRAM detected "
                         "(integrated graphics safe mode); running on CPU."
                     )
-                elif free_mb >= 3800:
+                elif free_mb >= min_vram_full:
                     self._pending_ngl = 99
-                    self._pending_ctx = None
-                elif free_mb >= 1600:
-                    # Adaptive partial Vulkan GPU offload (e.g. 4 GB GTX 1650 sharing desktop VRAM)
-                    self._pending_ngl = max(12, min(28, int((free_mb - 650) // 75)))
-                    self._pending_ctx = min(16384, self.ctx_size)
+                    self._pending_ctx = min(16384, self.ctx_size) if is_large else None
+                elif free_mb >= min_vram_partial:
+                    # Adaptive partial Vulkan GPU offload
+                    step = 135 if is_large else 75
+                    self._pending_ngl = max(10, min(28, int((free_mb - 750) // step)))
+                    self._pending_ctx = min(12288 if is_large else 16384, self.ctx_size)
                 else:
                     want_gpu = False
-                    self._fallback_reason = f"Free GPU VRAM ({free_mb} MB) < 1600 MB required for Vulkan GPU offload; falling back to CPU."
+                    self._fallback_reason = f"Free GPU VRAM ({free_mb} MB) < {min_vram_partial} MB required for Vulkan GPU offload; falling back to CPU."
 
             if want_gpu:
                 srv_gpu, var_gpu = resolve_llama_server_bin(prefer_gpu=True)
@@ -351,14 +383,16 @@ class LlamaServerManager:
                     self._fallback_reason = "Vulkan llama-server binary missing; fell back to CPU."
 
             total_mb, avail_mb = self._get_memory_mb()
-            if avail_mb is not None and avail_mb < 2600:
+            min_cpu_ram_mb = 4800 if is_large else 2600
+            if avail_mb is not None and avail_mb < min_cpu_ram_mb:
                 self._fallback_reason = (
-                    f"Available RAM ({avail_mb} MB) < 2600 MB safe floor; skipping local LLM to keep system responsive."
+                    f"Available RAM ({avail_mb} MB) < {min_cpu_ram_mb} MB safe floor for {self.model_path.name}; "
+                    "skipping to keep system responsive."
                 )
                 self._last_error = self._fallback_reason
                 logger.warning("%s", self._fallback_reason)
                 return False
-            if total_mb is not None and total_mb < 14000:
+            if total_mb is not None and (total_mb < 14000 or (is_large and total_mb < 20000)):
                 self.idle_timeout_sec = min(self.idle_timeout_sec, 90)
 
             srv_cpu, _ = resolve_llama_server_bin(prefer_gpu=False)

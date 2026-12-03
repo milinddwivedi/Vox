@@ -617,15 +617,23 @@ class LocalDatabase:
                 # meetings structured deliverable fields
                 "ALTER TABLE meetings ADD COLUMN brief_summary TEXT DEFAULT '';",
                 "ALTER TABLE meetings ADD COLUMN meeting_purpose TEXT DEFAULT '';",
+                "ALTER TABLE meetings ADD COLUMN business_context TEXT DEFAULT '';",
                 "ALTER TABLE meetings ADD COLUMN overall_outcome TEXT DEFAULT '';",
                 "ALTER TABLE meetings ADD COLUMN topics_json TEXT DEFAULT '[]';",
                 "ALTER TABLE meetings ADD COLUMN open_questions_json TEXT DEFAULT '[]';",
+                "ALTER TABLE meetings ADD COLUMN requirements_json TEXT DEFAULT '[]';",
+                "ALTER TABLE meetings ADD COLUMN options_json TEXT DEFAULT '[]';",
                 # action_items rich fields
                 "ALTER TABLE action_items ADD COLUMN priority TEXT DEFAULT '';",
                 "ALTER TABLE action_items ADD COLUMN context TEXT DEFAULT '';",
                 "ALTER TABLE action_items ADD COLUMN related_topic TEXT DEFAULT '';",
                 "ALTER TABLE action_items ADD COLUMN confirmation_state TEXT DEFAULT 'confirmed';",
                 "ALTER TABLE action_items ADD COLUMN notes TEXT DEFAULT '';",
+                "ALTER TABLE action_items ADD COLUMN owner_type TEXT DEFAULT 'unassigned';",
+                "ALTER TABLE action_items ADD COLUMN commitment_kind TEXT DEFAULT 'deliverable';",
+                "ALTER TABLE action_items ADD COLUMN condition_text TEXT DEFAULT '';",
+                # risks_and_blockers certainty field
+                "ALTER TABLE risks_and_blockers ADD COLUMN certainty TEXT DEFAULT '';",
                 # decisions rich fields
                 "ALTER TABLE decisions ADD COLUMN speaker TEXT DEFAULT '';",
                 "ALTER TABLE decisions ADD COLUMN context TEXT DEFAULT '';",
@@ -1348,9 +1356,12 @@ class LocalDatabase:
             "knowledge_indexed_at",
             "brief_summary",
             "meeting_purpose",
+            "business_context",
             "overall_outcome",
             "topics_json",
             "open_questions_json",
+            "requirements_json",
+            "options_json",
         }
         fields = {k: v for k, v in kwargs.items() if k in allowed}
         if not fields:
@@ -2254,6 +2265,9 @@ class LocalDatabase:
         related_topic: str = "",
         confirmation_state: str = "confirmed",
         notes: str = "",
+        owner_type: str = "",
+        commitment_kind: str = "deliverable",
+        condition_text: str = "",
     ) -> int:
         clean_desc = (description or "").strip()
         if not clean_desc:
@@ -2266,6 +2280,13 @@ class LocalDatabase:
         conf_val = str(confirmation_state or "confirmed").strip().lower()
         if conf_val not in ("confirmed", "suggested", "needs_confirmation"):
             conf_val = "confirmed"
+        otype_val = str(owner_type or "").strip().lower()
+        if otype_val not in ("person", "team", "unassigned"):
+            otype_val = "person" if owner_val else "unassigned"
+        ckind_val = str(commitment_kind or "deliverable").strip().lower()
+        if ckind_val not in ("deliverable", "timeline_update", "investigation", "conditional"):
+            ckind_val = "deliverable"
+        cond_val = str(condition_text or "").strip()
         norm_desc = " ".join(clean_desc.lower().split())
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._lock, self._connect() as conn:
@@ -2282,8 +2303,9 @@ class LocalDatabase:
                 INSERT INTO action_items (
                     meeting_id, description, owner, due_date, status, timestamp_sec, created_at,
                     due_date_resolution, evidence_quote, is_manual, user_edited,
-                    priority, context, related_topic, confirmation_state, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    priority, context, related_topic, confirmation_state, notes,
+                    owner_type, commitment_kind, condition_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     meeting_id,
@@ -2302,6 +2324,9 @@ class LocalDatabase:
                     str(related_topic or "").strip(),
                     conf_val,
                     str(notes or "").strip(),
+                    otype_val,
+                    ckind_val,
+                    cond_val,
                 ),
             )
             conn.commit()
@@ -2715,6 +2740,7 @@ class LocalDatabase:
         is_manual: int = 0,
         user_edited: int = 0,
         resolved_at: Optional[str] = None,
+        certainty: str = "",
     ) -> int:
         """Add a project risk or blocker with type-specific status validation."""
         valid_types = {"risk", "blocker"}
@@ -2740,6 +2766,10 @@ class LocalDatabase:
         ) and not resolved_at:
             resolved_at = now
 
+        cert_val = str(certainty or "").strip().lower()
+        if cert_val not in ("confirmed_blocker", "system_constraint", "potential_risk", "under_investigation"):
+            cert_val = "confirmed_blocker" if item_type == "blocker" else "potential_risk"
+
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
@@ -2747,8 +2777,8 @@ class LocalDatabase:
                     meeting_id, item_type, title, description, impact, status,
                     mitigation_or_resolution, linked_action_id, linked_decision_id,
                     source_timestamp_sec, evidence_quote, is_manual, user_edited,
-                    created_at, resolved_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, resolved_at, certainty
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     meeting_id,
@@ -2766,6 +2796,7 @@ class LocalDatabase:
                     user_edited,
                     now,
                     resolved_at,
+                    cert_val,
                 ),
             )
             conn.commit()

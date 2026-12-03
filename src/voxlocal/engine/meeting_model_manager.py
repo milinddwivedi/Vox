@@ -68,7 +68,7 @@ MEETING_ARTIFACTS: Dict[str, Dict[str, Any]] = {
     "meeting_llm": {
         "key": "meeting_llm",
         "display_name": "Qwen3.5-4B (Q4_K_M GGUF)",
-        "role": "Local Meeting Intelligence, Summaries, Decisions, Actions, Knowledge & Ask VOX",
+        "role": "Universal Local Meeting Intelligence (8 GB+ Safe Floor)",
         "license": "Apache-2.0",
         "version": "Qwen3.5-4B-Q4_K_M",
         "expected_size_mb": 2614,
@@ -79,6 +79,23 @@ MEETING_ARTIFACTS: Dict[str, Dict[str, Any]] = {
         },
         "hf_repo_id": "unsloth/Qwen3.5-4B-GGUF",
         "hf_allow_patterns": ["Qwen3.5-4B-Q4_K_M.gguf"],
+    },
+    "meeting_llm_enterprise": {
+        "key": "meeting_llm_enterprise",
+        "display_name": "Qwen3.5-9B Enterprise (Q4_K_M GGUF)",
+        "role": "High-Accuracy Enterprise Meeting Intelligence (Recommended on 16 GB+ RAM)",
+        "license": "Apache-2.0",
+        "version": "Qwen3.5-9B-Q4_K_M",
+        "expected_size_mb": 5417,
+        "min_disk_space_mb": 6500,
+        "optional": True,
+        "min_ram_gb": 14.0,
+        "subdir": ("meeting_llm",),
+        "required_files": {
+            "Qwen3.5-9B-Q4_K_M.gguf": 4_500_000_000,
+        },
+        "hf_repo_id": "unsloth/Qwen3.5-9B-GGUF",
+        "hf_allow_patterns": ["Qwen3.5-9B-Q4_K_M.gguf"],
     },
     "meeting_embeddings": {
         "key": "meeting_embeddings",
@@ -187,12 +204,14 @@ class MeetingModelManager:
             "path": str(target_dir),
             "installed": installed,
             "verified": installed,
+            "optional": bool(spec.get("optional", False)),
+            "min_ram_gb": float(spec.get("min_ram_gb", 0.0) or 0.0),
             "missing_files": missing,
             "size_mb": round(size_bytes / (1024 * 1024), 1),
             "expected_size_mb": spec["expected_size_mb"],
             "downloadable": bool(spec.get("hf_repo_id")),
         }
-        if key == "meeting_llm":
+        if key in ("meeting_llm", "meeting_llm_enterprise"):
             srv_gpu, _ = resolve_llama_server_bin(prefer_gpu=True)
             srv_cpu, _ = resolve_llama_server_bin(prefer_gpu=False)
             out["runtime_vulkan_ready"] = srv_gpu is not None

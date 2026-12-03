@@ -1230,7 +1230,13 @@ class TranscriptExporter:
         for high-DPI PDF rendering with zero raw transcript/greeting clutter.
         """
         m = meeting if isinstance(meeting, dict) else {}
-        mode_l = "brief" if str(detail_mode or "").strip().lower() == "brief" else "detailed"
+        raw_mode = str(detail_mode or "").strip().lower()
+        if raw_mode == "brief":
+            mode_l = "brief"
+        elif raw_mode in ("internal_notes", "internal", "memo"):
+            mode_l = "internal_notes"
+        else:
+            mode_l = "detailed"
         title = html.escape(str(m.get("title") or "Untitled Meeting").strip())
         started = format_meeting_local_datetime(
             m.get("started_at") or m.get("created_at") or "",
@@ -1249,24 +1255,30 @@ class TranscriptExporter:
                 parts_raw = [x.strip() for x in rp.split(",") if x.strip()]
         participants = ", ".join(str(p).strip() for p in parts_raw if str(p).strip())
 
-        meta_items = [x for x in (started, f"Duration: {dur_str}", plat) if x]
+        meta_items = [x for x in (f"Meeting Date: {started}" if started else "", f"Duration: {dur_str}", plat) if x]
         meta_line = html.escape("  |  ".join(meta_items))
 
         raw_brief = str(m.get("brief_summary") or m.get("summary") or "").strip()
         raw_det = str(m.get("detailed_summary") or "").strip()
-        chosen_sum = raw_det if (mode_l == "detailed" and raw_det) else (raw_brief or raw_det)
+        biz_ctx = clean_user_facing_text(str(m.get("business_context") or "").strip())
+        chosen_sum = raw_det if (mode_l in ("detailed", "internal_notes") and raw_det) else (raw_brief or raw_det)
         sum_html = cls._pdf_prose_to_html(chosen_sum)
 
         sections: List[str] = []
 
         # Executive Summary Box
-        if sum_html:
+        if sum_html or biz_ctx:
+            ctx_part = (
+                f"<p style='margin:0 0 6pt 0;font-size:9.8pt;color:#334155;'><b>Business Context:</b> {html.escape(biz_ctx)}</p>"
+                if biz_ctx and biz_ctx.lower() not in (chosen_sum or "").lower()
+                else ""
+            )
             sections.append(
-                "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Executive Summary</h2>"
+                "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Executive Summary</h2>"
                 "<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;margin-bottom:8pt;'>"
                 "<tr><td style='background-color:#F8FAFC;border:1px solid #E2E8F0;border-left:4px solid #1A73E8;"
-                f"padding:10pt 12pt;font-size:10pt;line-height:1.45;color:#1E293B;'>{sum_html}</td></tr>"
+                f"padding:10pt 12pt;font-size:10pt;line-height:1.45;color:#1E293B;'>{ctx_part}{sum_html}</td></tr>"
                 "</table>"
             )
 
@@ -1291,13 +1303,13 @@ class TranscriptExporter:
             tk_items.append(f"<li style='margin:0 0 5pt 0;'>{prefix}{html.escape(sm)}</li>")
         if tk_items:
             sections.append(
-                "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Key Takeaways</h2>"
+                "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Key Takeaways</h2>"
                 f"<ul style='margin:4pt 0 8pt 16pt;padding:0;font-size:10pt;line-height:1.45;color:#1E293B;'>{''.join(tk_items)}</ul>"
             )
 
-        # Detailed-only: Topics Discussed
-        if mode_l == "detailed":
+        # Detailed & Internal Notes: Topics Discussed, Requirements/Specs, Options & Trade-offs
+        if mode_l in ("detailed", "internal_notes"):
             topics_raw = cls._pdf_safe_list(m.get("topics_json") or m.get("topics_structured"))
             top_blocks: List[str] = []
             for top in topics_raw:
@@ -1328,28 +1340,106 @@ class TranscriptExporter:
                 )
             if top_blocks:
                 sections.append(
-                    "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                    "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Topics Discussed</h2>"
+                    "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                    "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Topics Discussed</h2>"
                     + "".join(top_blocks)
                 )
 
-        # Decisions
+            reqs_raw = cls._pdf_safe_list(m.get("requirements_json") or m.get("requirements_specs"))
+            req_rows: List[str] = []
+            for idx, rq in enumerate(reqs_raw):
+                if not isinstance(rq, dict):
+                    continue
+                area = clean_user_facing_text(str(rq.get("area") or "General"))
+                flbl = clean_user_facing_text(str(rq.get("field_label") or "—"))
+                cur_b = clean_user_facing_text(str(rq.get("current_behavior") or ""))
+                chg = clean_user_facing_text(str(rq.get("requested_change") or ""))
+                if not chg:
+                    continue
+                rstat = str(rq.get("status") or "requested").replace("_", " ").title()
+                detail_cell = f"{html.escape(chg)}" + (f"<br><span style='color:#64748B;font-size:8.8pt;'>Current: {html.escape(cur_b)}</span>" if cur_b else "")
+                bg = "#FFFFFF" if idx % 2 == 0 else "#F8FAFC"
+                req_rows.append(
+                    f"<tr style='background-color:{bg};'>"
+                    f"<td style='border:1px solid #E2E8F0;padding:5pt 7pt;font-size:9.5pt;'><b>{html.escape(area)}</b><br><span style='color:#475569;font-size:8.8pt;'>{html.escape(flbl)}</span></td>"
+                    f"<td style='border:1px solid #E2E8F0;padding:5pt 7pt;font-size:9.5pt;'>{detail_cell}</td>"
+                    f"<td style='border:1px solid #E2E8F0;padding:5pt 7pt;font-size:9pt;color:#1B365D;'><b>{html.escape(rstat)}</b></td>"
+                    "</tr>"
+                )
+            if req_rows:
+                sections.append(
+                    "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                    "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Requested Changes &amp; Specifications</h2>"
+                    "<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;margin-bottom:8pt;'>"
+                    "<tr style='background-color:#1B365D;color:#FFFFFF;'>"
+                    "<th align='left' width='26%' style='border:1px solid #1B365D;padding:6pt 7pt;font-size:9pt;color:#FFFFFF;'>Area / Field Label</th>"
+                    "<th align='left' width='58%' style='border:1px solid #1B365D;padding:6pt 7pt;font-size:9pt;color:#FFFFFF;'>Requested Change</th>"
+                    "<th align='left' width='16%' style='border:1px solid #1B365D;padding:6pt 7pt;font-size:9pt;color:#FFFFFF;'>Status</th>"
+                    "</tr>" + "".join(req_rows) + "</table>"
+                )
+
+            opts_raw = cls._pdf_safe_list(m.get("options_json") or m.get("options_discussed"))
+            opt_rows: List[str] = []
+            for idx, op in enumerate(opts_raw):
+                if not isinstance(op, dict):
+                    continue
+                oname = clean_user_facing_text(str(op.get("option") or ""))
+                odesc = clean_user_facing_text(str(op.get("description") or ""))
+                ocons = clean_user_facing_text(str(op.get("considerations") or ""))
+                if not (oname or odesc):
+                    continue
+                ostat = str(op.get("status") or "exploring").replace("_", " ").title()
+                bg = "#FFFFFF" if idx % 2 == 0 else "#F8FAFC"
+                body = html.escape(odesc) + (f"<br><span style='color:#64748B;font-size:8.8pt;'>Trade-offs: {html.escape(ocons)}</span>" if ocons else "")
+                opt_rows.append(
+                    f"<tr style='background-color:{bg};'>"
+                    f"<td style='border:1px solid #E2E8F0;padding:5pt 7pt;font-size:9.5pt;'><b>{html.escape(oname or 'Option')}</b></td>"
+                    f"<td style='border:1px solid #E2E8F0;padding:5pt 7pt;font-size:9.5pt;'>{body}</td>"
+                    f"<td style='border:1px solid #E2E8F0;padding:5pt 7pt;font-size:9pt;color:#1B365D;'><b>{html.escape(ostat)}</b></td>"
+                    "</tr>"
+                )
+            if opt_rows:
+                sections.append(
+                    "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                    "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Options &amp; Trade-Offs Evaluated</h2>"
+                    "<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;margin-bottom:8pt;'>"
+                    "<tr style='background-color:#1B365D;color:#FFFFFF;'>"
+                    "<th align='left' width='24%' style='border:1px solid #1B365D;padding:6pt 7pt;font-size:9pt;color:#FFFFFF;'>Option</th>"
+                    "<th align='left' width='60%' style='border:1px solid #1B365D;padding:6pt 7pt;font-size:9pt;color:#FFFFFF;'>Description &amp; Considerations</th>"
+                    "<th align='left' width='16%' style='border:1px solid #1B365D;padding:6pt 7pt;font-size:9pt;color:#FFFFFF;'>Status</th>"
+                    "</tr>" + "".join(opt_rows) + "</table>"
+                )
+
+        # Decisions — cleanly separated into Confirmed Decisions vs Proposals & Pending Alignment
         decs_raw = cls._pdf_safe_list(m.get("decisions_list") or m.get("decisions"))
-        dec_items: List[str] = []
+        conf_items: List[str] = []
+        prop_items: List[str] = []
         for d in decs_raw:
             d_txt = clean_user_facing_text(str(d.get("decision") or "") if isinstance(d, dict) else str(d or ""))
             if not d_txt or is_greeting_or_chatter(d_txt):
                 continue
-            stat = str(d.get("status") or "confirmed").strip().lower() if isinstance(d, dict) else "confirmed"
+            raw_st = str((d.get("decision_state") or d.get("status") or "confirmed") if isinstance(d, dict) else "confirmed").strip().lower()
             rat = clean_user_facing_text(str(d.get("rationale") or "")) if isinstance(d, dict) else ""
-            stat_tag = f" <span style='color:#64748B;font-size:9pt;'>({html.escape(stat.capitalize())})</span>" if stat != "confirmed" else ""
-            rat_html = f"<div style='font-size:9.5pt;color:#475569;margin-top:2pt;'>{html.escape(rat)}</div>" if rat else ""
-            dec_items.append(f"<li style='margin:0 0 5pt 0;'><b>{html.escape(d_txt)}</b>{stat_tag}{rat_html}</li>")
-        if dec_items:
+            rat_html = f"<div style='font-size:9.3pt;color:#475569;margin-top:2pt;'>{html.escape(rat)}</div>" if rat else ""
+            if raw_st == "confirmed":
+                conf_items.append(f"<li style='margin:0 0 5pt 0;'><b>{html.escape(d_txt)}</b>{rat_html}</li>")
+            else:
+                st_lbl = raw_st.replace("_", " ").title()
+                prop_items.append(
+                    f"<li style='margin:0 0 5pt 0;'><b>{html.escape(d_txt)}</b> "
+                    f"<span style='color:#B45309;font-size:9pt;'>[{html.escape(st_lbl)}]</span>{rat_html}</li>"
+                )
+        if conf_items:
             sections.append(
-                "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Key Decisions</h2>"
-                f"<ul style='margin:4pt 0 8pt 16pt;padding:0;font-size:10pt;line-height:1.45;color:#1E293B;'>{''.join(dec_items)}</ul>"
+                "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Confirmed Decisions</h2>"
+                f"<ul style='margin:4pt 0 8pt 16pt;padding:0;font-size:10pt;line-height:1.45;color:#1E293B;'>{''.join(conf_items)}</ul>"
+            )
+        if prop_items:
+            sections.append(
+                "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Proposals &amp; Pending Decisions</h2>"
+                f"<ul style='margin:4pt 0 8pt 16pt;padding:0;font-size:10pt;line-height:1.45;color:#1E293B;'>{''.join(prop_items)}</ul>"
             )
 
         # Action Items Table
@@ -1364,18 +1454,27 @@ class TranscriptExporter:
                 due = str(a.get("due_date") or "").strip()
                 if not due or due.lower() in {"not specified", "no due date", "tbd", "none", "null", "n/a"}:
                     due = "-"
+                ckind = str(a.get("commitment_kind") or "").strip().lower()
+                cond_t = str(a.get("condition") or a.get("condition_text") or "").strip()
+                if cond_t and due == "-":
+                    due = f"If: {cond_t}"
                 prio = str(a.get("priority") or "").strip().capitalize() or "-"
                 done = str(a.get("status") or "").strip().lower() == "completed"
+                kind_tag = (
+                    " [Timeline Update]" if ckind == "timeline_update"
+                    else (" [Investigation]" if ckind == "investigation"
+                          else (" [Conditional]" if ckind == "conditional" else ""))
+                )
             else:
                 desc = clean_user_facing_text(str(a or ""))
-                own, due, prio, done = "-", "-", "-", False
+                own, due, prio, done, kind_tag = "-", "-", "-", False, ""
             if not desc or is_greeting_or_chatter(desc):
                 continue
             bg = "#FFFFFF" if idx % 2 == 0 else "#F8FAFC"
             prefix = "[Done] " if done else ""
             act_rows.append(
                 f"<tr style='background-color:{bg};'>"
-                f"<td style='border:1px solid #E2E8F0;padding:6pt 8pt;font-size:9.8pt;color:#1E293B;'>{html.escape(prefix + desc)}</td>"
+                f"<td style='border:1px solid #E2E8F0;padding:6pt 8pt;font-size:9.8pt;color:#1E293B;'>{html.escape(prefix + desc)}{html.escape(kind_tag)}</td>"
                 f"<td style='border:1px solid #E2E8F0;padding:6pt 8pt;font-size:9.5pt;color:#334155;'>{html.escape(own)}</td>"
                 f"<td style='border:1px solid #E2E8F0;padding:6pt 8pt;font-size:9.5pt;color:#334155;'>{html.escape(due)}</td>"
                 f"<td style='border:1px solid #E2E8F0;padding:6pt 8pt;font-size:9.5pt;color:#334155;'>{html.escape(prio)}</td>"
@@ -1383,21 +1482,21 @@ class TranscriptExporter:
             )
         if act_rows:
             sections.append(
-                "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Action Items</h2>"
+                "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Action Items</h2>"
                 "<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;margin-bottom:8pt;'>"
-                "<tr style='background-color:#F1F5F9;'>"
-                "<th align='left' width='52%' style='border:1px solid #CBD5E1;padding:6pt 8pt;font-size:9pt;color:#334155;'>Task</th>"
-                "<th align='left' width='18%' style='border:1px solid #CBD5E1;padding:6pt 8pt;font-size:9pt;color:#334155;'>Owner</th>"
-                "<th align='left' width='16%' style='border:1px solid #CBD5E1;padding:6pt 8pt;font-size:9pt;color:#334155;'>Due</th>"
-                "<th align='left' width='14%' style='border:1px solid #CBD5E1;padding:6pt 8pt;font-size:9pt;color:#334155;'>Priority</th>"
+                "<tr style='background-color:#1B365D;'>"
+                "<th align='left' width='50%' style='border:1px solid #1B365D;padding:6pt 8pt;font-size:9pt;color:#FFFFFF;'>Task</th>"
+                "<th align='left' width='20%' style='border:1px solid #1B365D;padding:6pt 8pt;font-size:9pt;color:#FFFFFF;'>Owner</th>"
+                "<th align='left' width='17%' style='border:1px solid #1B365D;padding:6pt 8pt;font-size:9pt;color:#FFFFFF;'>Due / Trigger</th>"
+                "<th align='left' width='13%' style='border:1px solid #1B365D;padding:6pt 8pt;font-size:9pt;color:#FFFFFF;'>Priority</th>"
                 "</tr>"
                 + "".join(act_rows)
                 + "</table>"
             )
 
-        # Detailed-only: Follow-Ups, Risks & Blockers, Open Questions
-        if mode_l == "detailed":
+        # Detailed & Internal Notes: Follow-Ups, Risks & Blockers, Open Questions
+        if mode_l in ("detailed", "internal_notes"):
             fu_raw = cls._pdf_safe_list(m.get("follow_ups_json") or m.get("follow_ups"))
             fu_items: List[str] = []
             for fu in fu_raw:
@@ -1415,8 +1514,8 @@ class TranscriptExporter:
                 fu_items.append(f"<li style='margin:0 0 4pt 0;'>{html.escape(desc)}{own_tag}</li>")
             if fu_items:
                 sections.append(
-                    "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                    "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Follow-Ups &amp; Next Steps</h2>"
+                    "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                    "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Follow-Ups &amp; Next Steps</h2>"
                     f"<ul style='margin:4pt 0 8pt 16pt;padding:0;font-size:10pt;line-height:1.45;color:#1E293B;'>{''.join(fu_items)}</ul>"
                 )
 
@@ -1430,12 +1529,19 @@ class TranscriptExporter:
             for r in rk_iter:
                 if isinstance(r, dict):
                     itype = str(r.get("item_type") or r.get("type") or "risk").strip().lower()
+                    cert = str(r.get("certainty") or "").strip().lower()
                     desc = clean_user_facing_text(str(r.get("description") or r.get("risk") or r.get("title") or ""))
                     mit = clean_user_facing_text(str(r.get("mitigation_or_resolution") or r.get("mitigation") or ""))
                     if mit.lower() in {"none", "n/a", "null", "under review"}:
                         mit = ""
                     sev = str(r.get("impact") or r.get("severity") or "Medium").strip().capitalize()
-                    lbl = "Blocker" if itype == "blocker" else f"{sev} Risk"
+                    cert_labels = {
+                        "confirmed_blocker": "Confirmed Blocker",
+                        "system_constraint": "System Constraint",
+                        "under_investigation": "Under Investigation",
+                        "potential_risk": f"{sev} Risk",
+                    }
+                    lbl = cert_labels.get(cert, "Blocker" if itype == "blocker" else f"{sev} Risk")
                 else:
                     desc = clean_user_facing_text(str(r or "").lstrip("•-* "))
                     mit = ""
@@ -1448,8 +1554,8 @@ class TranscriptExporter:
                 )
             if rk_items:
                 sections.append(
-                    "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                    "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Risks &amp; Blockers</h2>"
+                    "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                    "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Risks &amp; Blockers</h2>"
                     f"<ul style='margin:4pt 0 8pt 16pt;padding:0;font-size:10pt;line-height:1.45;color:#1E293B;'>{''.join(rk_items)}</ul>"
                 )
 
@@ -1466,8 +1572,8 @@ class TranscriptExporter:
                 oq_items.append(f"<li style='margin:0 0 4pt 0;'>{html.escape(qt)}</li>")
             if oq_items:
                 sections.append(
-                    "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                    "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Open Questions</h2>"
+                    "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                    "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Open Questions</h2>"
                     f"<ul style='margin:4pt 0 8pt 16pt;padding:0;font-size:10pt;line-height:1.45;color:#1E293B;'>{''.join(oq_items)}</ul>"
                 )
 
@@ -1486,8 +1592,8 @@ class TranscriptExporter:
                         )
                 if seg_rows:
                     sections.append(
-                        "<h2 style='font-size:12pt;font-weight:bold;color:#0F172A;margin:14pt 0 6pt 0;"
-                        "padding-bottom:3pt;border-bottom:1px solid #E2E8F0;'>Transcript</h2>"
+                        "<h2 style='font-size:12pt;font-weight:bold;color:#1B365D;margin:14pt 0 6pt 0;"
+                        "padding-bottom:3pt;border-bottom:1px solid #CBD5E1;'>Transcript</h2>"
                         + "".join(seg_rows)
                     )
 
@@ -1498,17 +1604,20 @@ class TranscriptExporter:
             f"<div style='font-size:9.5pt;color:#475569;margin-top:3pt;'><b>Participants:</b> {html.escape(participants)}</div>"
             if participants else ""
         )
-        mode_tag = "BRIEF SUMMARY" if mode_l == "brief" else "DETAILED SUMMARY"
+        mode_tag = (
+            "BRIEF SUMMARY" if mode_l == "brief"
+            else ("INTERNAL MEETING NOTES" if mode_l == "internal_notes" else "DETAILED SUMMARY")
+        )
         gen_ts = datetime.now().strftime("%b %d, %Y · %I:%M %p").replace(" 0", " ")
 
         return f"""<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family:'Segoe UI',Arial,sans-serif;font-size:10pt;color:#1E293B;line-height:1.45;">
-  <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin-bottom:10pt;border-bottom:2px solid #1A73E8;">
+  <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin-bottom:10pt;border-bottom:2px solid #1B365D;">
     <tr>
       <td style="padding:0 0 10pt 0;">
-        <div style="font-size:8.5pt;font-weight:bold;color:#1A73E8;letter-spacing:1px;margin-bottom:3pt;">VOX MEETING SUMMARY · {mode_tag}</div>
+        <div style="font-size:8.5pt;font-weight:bold;color:#1A73E8;letter-spacing:1px;margin-bottom:3pt;">VOX MEETING REPORT · {mode_tag}</div>
         <div style="font-size:18pt;font-weight:bold;color:#0F172A;margin-bottom:4pt;">{title}</div>
         <div style="font-size:9.5pt;color:#475569;">{meta_line}</div>
         {part_html}
@@ -1523,6 +1632,682 @@ class TranscriptExporter:
 </html>
 """
 
+    @staticmethod
+    def _rl_escape(text: Any) -> str:
+        """Escape arbitrary text safely for ReportLab Paragraph XML markup."""
+        s = str(text or "")
+        s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+        return html.escape(s, quote=False)
+
+    @classmethod
+    def _render_pdf_reportlab(
+        cls,
+        meeting: Dict[str, Any],
+        target_path: Path,
+        detail_mode: str = "detailed",
+        include_transcript: bool = False,
+    ) -> Path:
+        """
+        Publication-grade ReportLab Platypus PDF renderer with:
+        - Clean executive A4 layout, generous whitespace & KeepTogether orphan prevention
+        - Repeating deep-navy table headers, zebra rows & semantic status color badges
+        - Explicit separation of Meeting Date vs. Report Generated timestamp
+        - Confirmed Decisions separated from Proposals & Pending Alignment
+        - Adaptive Requested Changes/Specs & Options/Trade-offs tables
+        - Three modes: `brief`, `detailed`, and `internal_notes` (executive memo)
+        - Custom two-pass NumberedCanvas with running header & `Page X of Y` footer
+        """
+        from reportlab.lib import colors
+        from reportlab.lib.enums import TA_LEFT
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.pdfgen import canvas as rl_canvas
+        from reportlab.platypus import (
+            HRFlowable,
+            KeepTogether,
+            Paragraph,
+            SimpleDocTemplate,
+            Spacer,
+            Table,
+            TableStyle,
+        )
+
+        from voxlocal.engine.intelligence_verifier import (
+            clean_user_facing_text,
+            is_greeting_or_chatter,
+            is_noisy_topic_fragment,
+            is_non_substantive_question,
+        )
+
+        m = meeting if isinstance(meeting, dict) else {}
+        raw_mode = str(detail_mode or "").strip().lower()
+        if raw_mode == "brief":
+            mode_l = "brief"
+        elif raw_mode in ("internal_notes", "internal", "memo"):
+            mode_l = "internal_notes"
+        else:
+            mode_l = "detailed"
+
+        # Color tokens (Refined Navy & Google Blue Enterprise Palette)
+        NAVY = colors.HexColor("#1B365D")
+        ACCENT = colors.HexColor("#1A73E8")
+        TEXT_MAIN = colors.HexColor("#0F172A")
+        TEXT_BODY = colors.HexColor("#1E293B")
+        TEXT_MUTED = colors.HexColor("#475569")
+        TEXT_DIM = colors.HexColor("#64748B")
+        BG_CALLOUT = colors.HexColor("#F1F5F9")
+        BG_ZEBRA = colors.HexColor("#F8FAFC")
+        BORDER_LIGHT = colors.HexColor("#CBD5E1")
+        BORDER_SUBTLE = colors.HexColor("#E2E8F0")
+
+        title_raw = str(m.get("title") or "Untitled Meeting").strip()
+        started = format_meeting_local_datetime(
+            m.get("started_at") or m.get("created_at") or "",
+            str(m.get("timezone") or ""),
+        )
+        dur_s = float(m.get("duration_sec") or 0.0)
+        dur_str = format_seconds_hms(dur_s) if dur_s > 0 else "—"
+        plat = str(m.get("source_platform") or "Desktop Meeting").strip()
+        gen_ts = datetime.now().strftime("%b %d, %Y · %I:%M %p").replace(" 0", " ")
+
+        parts_raw = cls._pdf_safe_list(m.get("participants_json"))
+        if not parts_raw:
+            rp = m.get("participants")
+            if isinstance(rp, list):
+                parts_raw = rp
+            elif isinstance(rp, str) and rp.strip():
+                parts_raw = [x.strip() for x in rp.split(",") if x.strip()]
+        participants = ", ".join(str(p).strip() for p in parts_raw if str(p).strip())
+
+        mode_banner = (
+            "VOX EXECUTIVE BRIEF" if mode_l == "brief"
+            else ("VOX INTERNAL MEETING NOTES" if mode_l == "internal_notes" else "VOX DETAILED MEETING REPORT")
+        )
+
+        # Register clean system TTF font if available for crisp Unicode support, else Helvetica
+        base_font = "Helvetica"
+        bold_font = "Helvetica-Bold"
+        italic_font = "Helvetica-Oblique"
+        try:
+            from reportlab.pdfbase import pdfmetrics
+            from reportlab.pdfbase.ttfonts import TTFont
+            win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+            reg_ttf = win_fonts / "segoeui.ttf"
+            bold_ttf = win_fonts / "segoeuib.ttf"
+            ital_ttf = win_fonts / "segoeuii.ttf"
+            if reg_ttf.is_file() and bold_ttf.is_file():
+                if "VoxSegoe" not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont("VoxSegoe", str(reg_ttf)))
+                    pdfmetrics.registerFont(TTFont("VoxSegoe-Bold", str(bold_ttf)))
+                    if ital_ttf.is_file():
+                        pdfmetrics.registerFont(TTFont("VoxSegoe-Italic", str(ital_ttf)))
+                    else:
+                        pdfmetrics.registerFont(TTFont("VoxSegoe-Italic", str(reg_ttf)))
+                    pdfmetrics.registerFontFamily(
+                        "VoxSegoe",
+                        normal="VoxSegoe",
+                        bold="VoxSegoe-Bold",
+                        italic="VoxSegoe-Italic",
+                        boldItalic="VoxSegoe-Bold",
+                    )
+                base_font = "VoxSegoe"
+                bold_font = "VoxSegoe-Bold"
+                italic_font = "VoxSegoe-Italic"
+        except Exception:
+            base_font, bold_font, italic_font = "Helvetica", "Helvetica-Bold", "Helvetica-Oblique"
+
+        styles = getSampleStyleSheet()
+        st_eyebrow = ParagraphStyle(
+            "VoxEyebrow", parent=styles["Normal"], fontName=bold_font, fontSize=8.5,
+            leading=11, textColor=ACCENT, spaceAfter=3, alignment=TA_LEFT,
+        )
+        st_title = ParagraphStyle(
+            "VoxTitle", parent=styles["Title"], fontName=bold_font, fontSize=18,
+            leading=22, textColor=NAVY, spaceAfter=5, alignment=TA_LEFT,
+        )
+        st_meta = ParagraphStyle(
+            "VoxMeta", parent=styles["Normal"], fontName=base_font, fontSize=9,
+            leading=13, textColor=TEXT_MUTED, spaceAfter=2,
+        )
+        st_h2 = ParagraphStyle(
+            "VoxH2", parent=styles["Heading2"], fontName=bold_font, fontSize=12,
+            leading=15, textColor=NAVY, spaceBefore=12, spaceAfter=5, keepWithNext=True,
+        )
+        st_h3 = ParagraphStyle(
+            "VoxH3", parent=styles["Heading3"], fontName=bold_font, fontSize=10.3,
+            leading=13.5, textColor=TEXT_MAIN, spaceBefore=6, spaceAfter=3, keepWithNext=True,
+        )
+        st_body = ParagraphStyle(
+            "VoxBody", parent=styles["Normal"], fontName=base_font, fontSize=9.6,
+            leading=14, textColor=TEXT_BODY, spaceAfter=5,
+        )
+        st_small = ParagraphStyle(
+            "VoxSmall", parent=styles["Normal"], fontName=base_font, fontSize=8.8,
+            leading=12.5, textColor=TEXT_MUTED, spaceAfter=3,
+        )
+        st_bullet = ParagraphStyle(
+            "VoxBullet", parent=styles["Normal"], fontName=base_font, fontSize=9.5,
+            leading=13.8, textColor=TEXT_BODY, leftIndent=12, firstLineIndent=-8, spaceAfter=4,
+        )
+        st_th = ParagraphStyle(
+            "VoxTH", parent=styles["Normal"], fontName=bold_font, fontSize=8.8,
+            leading=11.5, textColor=colors.white,
+        )
+        st_td = ParagraphStyle(
+            "VoxTD", parent=styles["Normal"], fontName=base_font, fontSize=8.9,
+            leading=12.2, textColor=TEXT_BODY,
+        )
+        st_td_bold = ParagraphStyle(
+            "VoxTDBold", parent=styles["Normal"], fontName=bold_font, fontSize=8.9,
+            leading=12.2, textColor=TEXT_MAIN,
+        )
+
+        # Two-pass numbered canvas for crisp running headers & `Page X of Y` footers
+        class _VoxNumberedCanvas(rl_canvas.Canvas):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._saved_page_states: List[Dict[str, Any]] = []
+
+            def showPage(self) -> None:
+                self._saved_page_states.append(dict(self.__dict__))
+                self._startPage()
+
+            def save(self) -> None:
+                total_pages = len(self._saved_page_states)
+                for state in self._saved_page_states:
+                    self.__dict__.update(state)
+                    self._draw_chrome(total_pages)
+                    super().showPage()
+                super().save()
+
+            def _draw_chrome(self, total_pages: int) -> None:
+                page_w, page_h = A4
+                margin_x = 18 * mm
+                self.saveState()
+                # Running header on pages 2+
+                if self._pageNumber > 1:
+                    self.setStrokeColor(BORDER_SUBTLE)
+                    self.setLineWidth(0.6)
+                    self.line(margin_x, page_h - 13 * mm, page_w - margin_x, page_h - 13 * mm)
+                    self.setFont(bold_font, 8)
+                    self.setFillColor(NAVY)
+                    short_t = title_raw if len(title_raw) <= 68 else (title_raw[:65] + "...")
+                    self.drawString(margin_x, page_h - 11 * mm, f"VOX  ·  {short_t}")
+                    self.setFont(base_font, 7.8)
+                    self.setFillColor(TEXT_DIM)
+                    self.drawRightString(page_w - margin_x, page_h - 11 * mm, mode_banner)
+                # Footer on every page
+                self.setStrokeColor(BORDER_SUBTLE)
+                self.setLineWidth(0.6)
+                self.line(margin_x, 13 * mm, page_w - margin_x, 13 * mm)
+                self.setFont(base_font, 7.8)
+                self.setFillColor(TEXT_DIM)
+                self.drawString(margin_x, 9.5 * mm, f"Generated by VOX Local Meeting Intelligence (100% Offline)  ·  {gen_ts}")
+                self.drawRightString(page_w - margin_x, 9.5 * mm, f"Page {self._pageNumber} of {total_pages}")
+                self.restoreState()
+
+        doc = SimpleDocTemplate(
+            str(target_path),
+            pagesize=A4,
+            leftMargin=18 * mm,
+            rightMargin=18 * mm,
+            topMargin=18 * mm,
+            bottomMargin=18 * mm,
+            title=title_raw,
+            author="VOX Local Meeting Intelligence",
+        )
+        usable_w = A4[0] - 36 * mm
+        story: List[Any] = []
+        sec_num = 0
+
+        def _add_section_header(heading_title: str) -> List[Any]:
+            nonlocal sec_num
+            if mode_l == "internal_notes":
+                sec_num += 1
+                txt = f"{sec_num}. {heading_title}"
+            else:
+                txt = heading_title
+            return [
+                Paragraph(cls._rl_escape(txt), st_h2),
+                HRFlowable(width="100%", thickness=0.8, color=BORDER_LIGHT, spaceBefore=0, spaceAfter=6),
+            ]
+
+        def _status_color_hex(status_val: str) -> str:
+            sl = str(status_val or "").strip().lower()
+            if sl in ("confirmed", "selected", "completed"):
+                return "#15803D"
+            if sl in ("proposed", "requested"):
+                return "#1D4ED8"
+            if sl in ("under_investigation",):
+                return "#6D28D9"
+            if sl in ("system_constraint",):
+                return "#475569"
+            if sl in ("confirmed_blocker", "blocker", "rejected"):
+                return "#B91C1C"
+            return "#B45309"
+
+        # ── Document Header Block ──────────────────────────────────────────
+        story.append(Paragraph(cls._rl_escape(mode_banner), st_eyebrow))
+        story.append(Paragraph(cls._rl_escape(title_raw), st_title))
+
+        meta_rows = [
+            [
+                Paragraph(f"<b>Meeting Date:</b> {cls._rl_escape(started or '—')}", st_meta),
+                Paragraph(f"<b>Duration:</b> {cls._rl_escape(dur_str)}  ·  <b>Platform:</b> {cls._rl_escape(plat)}", st_meta),
+            ]
+        ]
+        if participants:
+            meta_rows.append([
+                Paragraph(f"<b>Participants:</b> {cls._rl_escape(participants)}", st_meta),
+                Paragraph(f"<b>Report Generated:</b> {cls._rl_escape(gen_ts)}", st_meta),
+            ])
+        else:
+            meta_rows.append([
+                Paragraph(f"<b>Report Generated:</b> {cls._rl_escape(gen_ts)}", st_meta),
+                Paragraph("", st_meta),
+            ])
+        meta_tbl = Table(meta_rows, colWidths=[usable_w * 0.54, usable_w * 0.46])
+        meta_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), BG_ZEBRA),
+            ("BOX", (0, 0), (-1, -1), 0.6, BORDER_SUBTLE),
+            ("LINEABOVE", (0, 0), (-1, 0), 2.2, NAVY),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        story.append(meta_tbl)
+        story.append(Spacer(1, 6))
+
+        # ── 1. Executive Summary & Business Context Callout ────────────────
+        raw_brief = clean_user_facing_text(str(m.get("brief_summary") or m.get("summary") or "").strip())
+        raw_det = clean_user_facing_text(str(m.get("detailed_summary") or "").strip())
+        purpose_txt = clean_user_facing_text(str(m.get("meeting_purpose") or "").strip())
+        biz_ctx = clean_user_facing_text(str(m.get("business_context") or "").strip())
+        outcome_txt = clean_user_facing_text(str(m.get("overall_outcome") or "").strip())
+        chosen_sum = raw_det if (mode_l in ("detailed", "internal_notes") and raw_det) else (raw_brief or raw_det)
+
+        callout_paras: List[Any] = []
+        if purpose_txt and purpose_txt.lower() not in (chosen_sum or "").lower():
+            callout_paras.append(Paragraph(f"<b>Meeting Purpose:</b> {cls._rl_escape(purpose_txt)}", st_body))
+        if biz_ctx and biz_ctx.lower() not in (chosen_sum or "").lower():
+            callout_paras.append(Paragraph(f"<b>Business Context:</b> {cls._rl_escape(biz_ctx)}", st_body))
+        if chosen_sum:
+            for para in [p.strip() for p in re.split(r"\n{2,}", chosen_sum) if p.strip()]:
+                if not is_greeting_or_chatter(para):
+                    clean_p = re.sub(r"^#{1,4}\s+", "", para).strip()
+                    callout_paras.append(Paragraph(cls._rl_escape(clean_p), st_body))
+        if outcome_txt and outcome_txt.lower() not in (chosen_sum or "").lower():
+            callout_paras.append(Paragraph(f"<b>Overall Outcome:</b> {cls._rl_escape(outcome_txt)}", st_body))
+
+        if callout_paras:
+            callout_tbl = Table([[callout_paras]], colWidths=[usable_w])
+            callout_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), BG_CALLOUT),
+                ("BOX", (0, 0), (-1, -1), 0.5, BORDER_SUBTLE),
+                ("LINEBEFORE", (0, 0), (0, -1), 3.2, ACCENT),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+            ]))
+            hdr_title = "Executive Overview & Business Context" if mode_l == "internal_notes" else "Executive Summary"
+            story.append(KeepTogether(_add_section_header(hdr_title) + [callout_tbl]))
+
+        # ── 2. Key Takeaways ───────────────────────────────────────────────
+        kp_raw = cls._pdf_safe_list(m.get("key_points_json") or m.get("key_discussion_points"))
+        tk_flows: List[Any] = []
+        seen_tk: set[str] = set()
+        for kp in kp_raw:
+            if isinstance(kp, dict):
+                top = clean_user_facing_text(str(kp.get("topic") or ""))
+                sm = clean_user_facing_text(str(kp.get("summary") or kp.get("point") or ""))
+            else:
+                top = ""
+                sm = clean_user_facing_text(str(kp or ""))
+            if not sm or is_greeting_or_chatter(sm):
+                continue
+            key = f"{top.lower()}::{sm.lower()}"
+            if key in seen_tk:
+                continue
+            seen_tk.add(key)
+            pref = f"<b>{cls._rl_escape(top)}:</b> " if top and not is_greeting_or_chatter(top) else ""
+            tk_flows.append(Paragraph(f"•  {pref}{cls._rl_escape(sm)}", st_bullet))
+        if tk_flows:
+            story.append(KeepTogether(_add_section_header("Key Takeaways") + tk_flows[:2]))
+            story.extend(tk_flows[2:])
+
+        # ── 3. Topics Discussed (Detailed & Internal Notes) ────────────────
+        if mode_l in ("detailed", "internal_notes"):
+            topics_raw = cls._pdf_safe_list(m.get("topics_json") or m.get("topics_structured"))
+            topic_cards: List[Any] = []
+            for top in topics_raw:
+                if not isinstance(top, dict):
+                    continue
+                raw_t_title = str(top.get("title") or top.get("topic") or "").strip()
+                raw_t_sum = str(top.get("summary") or "").strip()
+                raw_t_buls = top.get("key_points") or top.get("details") or []
+                if is_noisy_topic_fragment(raw_t_title, raw_t_sum, raw_t_buls):
+                    continue
+                t_title = clean_user_facing_text(raw_t_title)
+                t_sum = clean_user_facing_text(raw_t_sum)
+                t_buls = [clean_user_facing_text(str(b)) for b in raw_t_buls]
+                t_buls = [b for b in t_buls if b and not is_greeting_or_chatter(b)]
+                if t_title and is_greeting_or_chatter(t_title):
+                    continue
+                if not t_title and not t_sum and not t_buls:
+                    continue
+                ts_ref = str(top.get("timestamp_str") or "").strip()
+                ts_tag = f"  <font color='#64748B' size='8'>[{cls._rl_escape(ts_ref)}]</font>" if ts_ref else ""
+                block: List[Any] = [Paragraph(f"{cls._rl_escape(t_title or 'Discussion Topic')}{ts_tag}", st_h3)]
+                if t_sum and not is_greeting_or_chatter(t_sum):
+                    block.append(Paragraph(cls._rl_escape(t_sum), st_body))
+                for b in t_buls:
+                    block.append(Paragraph(f"•  {cls._rl_escape(b)}", st_bullet))
+                topic_cards.append(KeepTogether(block))
+            if topic_cards:
+                hdr_t = "Detailed Topic Notes" if mode_l == "internal_notes" else "Topics Discussed"
+                story.append(KeepTogether(_add_section_header(hdr_t) + [topic_cards[0]]))
+                story.extend(topic_cards[1:])
+
+            # ── 4. Requested Changes & Field-Level Specifications ──────────
+            reqs_raw = cls._pdf_safe_list(m.get("requirements_json") or m.get("requirements_specs"))
+            req_data: List[List[Any]] = [[
+                Paragraph("Area / Field Label", st_th),
+                Paragraph("Requested Change & Current State", st_th),
+                Paragraph("Status", st_th),
+                Paragraph("Ref", st_th),
+            ]]
+            for rq in reqs_raw:
+                if not isinstance(rq, dict):
+                    continue
+                area = clean_user_facing_text(str(rq.get("area") or "General"))
+                flbl = clean_user_facing_text(str(rq.get("field_label") or "—"))
+                cur_b = clean_user_facing_text(str(rq.get("current_behavior") or ""))
+                chg = clean_user_facing_text(str(rq.get("requested_change") or ""))
+                if not chg:
+                    continue
+                rstat = str(rq.get("status") or "requested").strip().lower()
+                rhex = _status_color_hex(rstat)
+                ts_s = str(rq.get("timestamp_str") or "").strip() or "—"
+                desc_html = cls._rl_escape(chg) + (
+                    f"<br/><font color='#64748B' size='8'>Current: {cls._rl_escape(cur_b)}</font>" if cur_b else ""
+                )
+                req_data.append([
+                    Paragraph(f"<b>{cls._rl_escape(area)}</b><br/><font color='#475569' size='8'>{cls._rl_escape(flbl)}</font>", st_td),
+                    Paragraph(desc_html, st_td),
+                    Paragraph(f"<font color='{rhex}'><b>{cls._rl_escape(rstat.replace('_', ' ').title())}</b></font>", st_td),
+                    Paragraph(cls._rl_escape(ts_s), st_small),
+                ])
+            if len(req_data) > 1:
+                req_tbl = Table(req_data, colWidths=[usable_w * 0.25, usable_w * 0.51, usable_w * 0.14, usable_w * 0.10], repeatRows=1)
+                req_tbl.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, BG_ZEBRA]),
+                    ("GRID", (0, 0), (-1, -1), 0.45, BORDER_LIGHT),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]))
+                story.extend(_add_section_header("Requested Changes & Specifications"))
+                story.append(req_tbl)
+                story.append(Spacer(1, 4))
+
+            # ── 5. Options & Trade-Offs Evaluated ──────────────────────────
+            opts_raw = cls._pdf_safe_list(m.get("options_json") or m.get("options_discussed"))
+            opt_data: List[List[Any]] = [[
+                Paragraph("Option", st_th),
+                Paragraph("Approach & Considerations", st_th),
+                Paragraph("Status", st_th),
+            ]]
+            for op in opts_raw:
+                if not isinstance(op, dict):
+                    continue
+                oname = clean_user_facing_text(str(op.get("option") or ""))
+                odesc = clean_user_facing_text(str(op.get("description") or ""))
+                ocons = clean_user_facing_text(str(op.get("considerations") or ""))
+                if not (oname or odesc):
+                    continue
+                ostat = str(op.get("status") or "exploring").strip().lower()
+                ohex = _status_color_hex(ostat)
+                body_html = cls._rl_escape(odesc) + (
+                    f"<br/><font color='#64748B' size='8'>Trade-offs: {cls._rl_escape(ocons)}</font>" if ocons else ""
+                )
+                opt_data.append([
+                    Paragraph(cls._rl_escape(oname or "Option"), st_td_bold),
+                    Paragraph(body_html, st_td),
+                    Paragraph(f"<font color='{ohex}'><b>{cls._rl_escape(ostat.replace('_', ' ').title())}</b></font>", st_td),
+                ])
+            if len(opt_data) > 1:
+                opt_tbl = Table(opt_data, colWidths=[usable_w * 0.24, usable_w * 0.60, usable_w * 0.16], repeatRows=1)
+                opt_tbl.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, BG_ZEBRA]),
+                    ("GRID", (0, 0), (-1, -1), 0.45, BORDER_LIGHT),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]))
+                story.extend(_add_section_header("Options & Trade-Offs Evaluated"))
+                story.append(opt_tbl)
+                story.append(Spacer(1, 4))
+
+        # ── 6. Decisions (Confirmed vs. Proposals & Pending Alignment) ─────
+        decs_raw = cls._pdf_safe_list(m.get("decisions_list") or m.get("decisions"))
+        conf_flows: List[Any] = []
+        prop_flows: List[Any] = []
+        for d in decs_raw:
+            d_txt = clean_user_facing_text(str(d.get("decision") or "") if isinstance(d, dict) else str(d or ""))
+            if not d_txt or is_greeting_or_chatter(d_txt):
+                continue
+            raw_st = str((d.get("decision_state") or d.get("status") or "confirmed") if isinstance(d, dict) else "confirmed").strip().lower()
+            rat = clean_user_facing_text(str(d.get("rationale") or "")) if isinstance(d, dict) else ""
+            ts_sec = float(d.get("timestamp_sec") or 0.0) if isinstance(d, dict) else 0.0
+            ts_str = str(d.get("timestamp_str") or "").strip() if isinstance(d, dict) else ""
+            if not ts_str and ts_sec > 0:
+                mm_i, ss_i = divmod(int(round(ts_sec)), 60)
+                ts_str = f"{mm_i:02d}:{ss_i:02d}"
+            ts_part = f"  <font color='#64748B' size='8'>[{cls._rl_escape(ts_str)}]</font>" if ts_str else ""
+            st_hex = _status_color_hex(raw_st)
+            st_lbl = raw_st.replace("_", " ").title()
+            rat_line = f"<br/><font color='#475569' size='8.6'>{cls._rl_escape(rat)}</font>" if rat else ""
+            if raw_st == "confirmed":
+                conf_flows.append(Paragraph(
+                    f"•  <b>{cls._rl_escape(d_txt)}</b>  <font color='{st_hex}' size='8.2'><b>[Confirmed]</b></font>{ts_part}{rat_line}",
+                    st_bullet,
+                ))
+            else:
+                prop_flows.append(Paragraph(
+                    f"•  <b>{cls._rl_escape(d_txt)}</b>  <font color='{st_hex}' size='8.2'><b>[{cls._rl_escape(st_lbl)}]</b></font>{ts_part}{rat_line}",
+                    st_bullet,
+                ))
+        if conf_flows:
+            story.append(KeepTogether(_add_section_header("Confirmed Decisions") + conf_flows[:2]))
+            story.extend(conf_flows[2:])
+        if prop_flows:
+            story.append(KeepTogether(_add_section_header("Proposals & Pending Decisions") + prop_flows[:2]))
+            story.extend(prop_flows[2:])
+
+        # ── 7. Action & Commitment Register ────────────────────────────────
+        acts_raw = cls._pdf_safe_list(m.get("actions_list") or m.get("action_items"))
+        act_data: List[List[Any]] = [[
+            Paragraph("Action / Commitment", st_th),
+            Paragraph("Owner", st_th),
+            Paragraph("Due / Trigger", st_th),
+            Paragraph("Type / Priority", st_th),
+        ]]
+        for a in acts_raw:
+            if isinstance(a, dict):
+                desc = clean_user_facing_text(str(a.get("description") or ""))
+                own = str(a.get("owner") or "").strip()
+                if not own or own.lower() in {"unassigned", "unassigned — confirmation required", "owner unknown", "none", "null", "n/a"}:
+                    own = "Owner needed"
+                otype = str(a.get("owner_type") or "").strip().lower()
+                due = str(a.get("due_date") or "").strip()
+                if not due or due.lower() in {"not specified", "no due date", "tbd", "none", "null", "n/a"}:
+                    due = "—"
+                cond_t = str(a.get("condition") or a.get("condition_text") or "").strip()
+                if cond_t:
+                    due = f"{due} ({cond_t})" if due != "—" else f"If: {cond_t}"
+                ckind = str(a.get("commitment_kind") or "deliverable").strip().lower()
+                prio = str(a.get("priority") or "").strip().capitalize()
+                done = str(a.get("status") or "").strip().lower() == "completed"
+                ts_sec = float(a.get("timestamp_sec") or 0.0)
+                ts_str = str(a.get("timestamp_str") or "").strip()
+                if not ts_str and ts_sec > 0:
+                    mm_i, ss_i = divmod(int(round(ts_sec)), 60)
+                    ts_str = f"{mm_i:02d}:{ss_i:02d}"
+                ctx_note = clean_user_facing_text(str(a.get("context") or ""))
+            else:
+                desc = clean_user_facing_text(str(a or ""))
+                own, otype, due, ckind, prio, done, ts_str, ctx_note = "Owner needed", "unassigned", "—", "deliverable", "", False, "", ""
+            if not desc or is_greeting_or_chatter(desc):
+                continue
+            prefix = "[Done] " if done else ""
+            ts_tag = f" <font color='#64748B' size='7.8'>[{cls._rl_escape(ts_str)}]</font>" if ts_str else ""
+            show_ctx = bool(ctx_note and ctx_note.lower() != own.lower() and len(ctx_note) > 12)
+            ctx_sub = f"<br/><font color='#64748B' size='7.8'>{cls._rl_escape(ctx_note)}</font>" if show_ctx else ""
+            own_html = (
+                f"<b>{cls._rl_escape(own)}</b>" + ("<br/><font color='#64748B' size='7.6'>Team</font>" if otype == "team" else "")
+                if own != "Owner needed"
+                else "<font color='#64748B'><i>Owner needed</i></font>"
+            )
+            kind_lbl = {
+                "timeline_update": "Timeline Update",
+                "investigation": "Investigation",
+                "conditional": "Conditional",
+                "deliverable": "Deliverable",
+            }.get(ckind, "Deliverable")
+            tp_parts = [f"<b>{kind_lbl}</b>"] + ([prio] if prio else [])
+            act_data.append([
+                Paragraph(f"{cls._rl_escape(prefix + desc)}{ts_tag}{ctx_sub}", st_td),
+                Paragraph(own_html, st_td),
+                Paragraph(cls._rl_escape(due), st_td),
+                Paragraph("<br/>".join(tp_parts), st_small),
+            ])
+        if len(act_data) > 1:
+            act_tbl = Table(act_data, colWidths=[usable_w * 0.45, usable_w * 0.21, usable_w * 0.19, usable_w * 0.15], repeatRows=1)
+            act_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, BG_ZEBRA]),
+                ("GRID", (0, 0), (-1, -1), 0.45, BORDER_LIGHT),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]))
+            hdr_a = "Agreed Next Steps & Ownership" if mode_l == "internal_notes" else "Action Items & Commitments"
+            story.extend(_add_section_header(hdr_a))
+            story.append(act_tbl)
+            story.append(Spacer(1, 4))
+
+        # ── 8. Follow-Ups, Risks & Constraints, Open Questions ─────────────
+        if mode_l in ("detailed", "internal_notes"):
+            fu_raw = cls._pdf_safe_list(m.get("follow_ups_json") or m.get("follow_ups"))
+            fu_flows: List[Any] = []
+            for fu in fu_raw:
+                if isinstance(fu, dict):
+                    desc = clean_user_facing_text(str(fu.get("item") or fu.get("description") or ""))
+                    own = str(fu.get("owner") or "").strip()
+                    if own.lower() in {"unassigned", "owner unknown", "none", "null", "n/a"}:
+                        own = ""
+                else:
+                    desc = clean_user_facing_text(str(fu or ""))
+                    own = ""
+                if not desc or is_greeting_or_chatter(desc):
+                    continue
+                own_tag = f"  <font color='#475569' size='8.5'>({cls._rl_escape(own)})</font>" if own else ""
+                fu_flows.append(Paragraph(f"•  {cls._rl_escape(desc)}{own_tag}", st_bullet))
+            if fu_flows:
+                story.append(KeepTogether(_add_section_header("Follow-Ups & Next Steps") + fu_flows[:2]))
+                story.extend(fu_flows[2:])
+
+            raw_risks = (
+                m.get("risks_and_blockers_list")
+                or m.get("risks_and_blockers")
+                or m.get("risks", [])
+            )
+            rk_iter = raw_risks if isinstance(raw_risks, list) else (raw_risks.splitlines() if isinstance(raw_risks, str) else [])
+            rk_flows: List[Any] = []
+            for r in rk_iter:
+                if isinstance(r, dict):
+                    itype = str(r.get("item_type") or r.get("type") or "risk").strip().lower()
+                    cert = str(r.get("certainty") or "").strip().lower()
+                    desc = clean_user_facing_text(str(r.get("description") or r.get("risk") or r.get("title") or ""))
+                    mit = clean_user_facing_text(str(r.get("mitigation_or_resolution") or r.get("mitigation") or ""))
+                    if mit.lower() in {"none", "n/a", "null", "under review"}:
+                        mit = ""
+                    sev = str(r.get("impact") or r.get("severity") or "Medium").strip().capitalize()
+                    cert_labels = {
+                        "confirmed_blocker": ("Confirmed Blocker", "#B91C1C"),
+                        "system_constraint": ("System Constraint", "#475569"),
+                        "under_investigation": ("Under Investigation", "#6D28D9"),
+                        "potential_risk": (f"{sev} Risk", "#B45309"),
+                    }
+                    lbl, c_hex = cert_labels.get(
+                        cert,
+                        ("Confirmed Blocker", "#B91C1C") if itype == "blocker" else (f"{sev} Risk", "#B45309"),
+                    )
+                else:
+                    desc = clean_user_facing_text(str(r or "").lstrip("•-* "))
+                    mit, lbl, c_hex = "", "Risk", "#B45309"
+                if not desc or is_greeting_or_chatter(desc):
+                    continue
+                mit_line = f"<br/><font color='#475569' size='8.6'><b>Mitigation:</b> {cls._rl_escape(mit)}</font>" if mit else ""
+                rk_flows.append(Paragraph(
+                    f"•  <font color='{c_hex}'><b>[{cls._rl_escape(lbl)}]</b></font>  {cls._rl_escape(desc)}{mit_line}",
+                    st_bullet,
+                ))
+            if rk_flows:
+                hdr_r = "System Constraints, Risks & Under Investigation" if mode_l == "internal_notes" else "Risks, Constraints & Blockers"
+                story.append(KeepTogether(_add_section_header(hdr_r) + rk_flows[:2]))
+                story.extend(rk_flows[2:])
+
+            oq_raw = cls._pdf_safe_list(m.get("open_questions_json") or m.get("open_questions"))
+            oq_flows: List[Any] = []
+            seen_oq: set[str] = set()
+            for q in oq_raw:
+                qt = clean_user_facing_text(str(q.get("question") or q.get("description") or "") if isinstance(q, dict) else str(q or ""))
+                if not qt or is_greeting_or_chatter(qt) or is_non_substantive_question(qt):
+                    continue
+                if qt.lower() in seen_oq:
+                    continue
+                seen_oq.add(qt.lower())
+                oq_flows.append(Paragraph(f"•  {cls._rl_escape(qt)}", st_bullet))
+            if oq_flows:
+                story.append(KeepTogether(_add_section_header("Open Questions & Pending Confirmations") + oq_flows[:2]))
+                story.extend(oq_flows[2:])
+
+        if include_transcript:
+            segments = m.get("segments") or []
+            seg_flows: List[Any] = []
+            for s in segments:
+                txt = str(s.get("text") or "").strip()
+                if not txt:
+                    continue
+                ts = format_seconds_hms(float(s.get("start_time", 0.0)))
+                spk = str(s.get("speaker") or "Speaker")
+                seg_flows.append(Paragraph(
+                    f"<font color='#64748B' size='8.2'>[{cls._rl_escape(ts)}]</font> <b>{cls._rl_escape(spk)}:</b> {cls._rl_escape(txt)}",
+                    st_small,
+                ))
+            if seg_flows:
+                story.append(KeepTogether(_add_section_header("Transcript") + seg_flows[:2]))
+                story.extend(seg_flows[2:])
+
+        if len(story) <= 4:
+            story.append(Paragraph("No meeting summary details recorded.", st_small))
+
+        doc.build(story, canvasmaker=_VoxNumberedCanvas)
+        return target_path
+
     @classmethod
     def to_pdf(
         cls,
@@ -1532,9 +2317,29 @@ class TranscriptExporter:
         include_transcript: bool = False,
     ) -> Path:
         """
-        Renders an executive PDF document at crisp 150 DPI resolution using QPdfWriter
-        and QTextDocument HTML4/CSS2.1 layout.
+        Renders a publication-grade executive PDF document using ReportLab Platypus
+        (with automatic graceful fallback to PyQt6 QPdfWriter + QTextDocument if ReportLab is absent).
+        Supports `brief`, `detailed`, and `internal_notes` modes.
         """
+        if target_path is None:
+            import tempfile
+            tf = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+            target_path = Path(tf.name)
+            tf.close()
+        else:
+            target_path = Path(target_path)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            return cls._render_pdf_reportlab(
+                meeting=meeting,
+                target_path=target_path,
+                detail_mode=detail_mode,
+                include_transcript=include_transcript,
+            )
+        except Exception as rl_exc:
+            logger.debug("ReportLab PDF rendering unavailable (%s); falling back to Qt PDF writer.", rl_exc)
+
         from PyQt6.QtCore import QMarginsF, QSizeF
         from PyQt6.QtGui import QFont, QFontDatabase, QPageLayout, QPageSize, QPdfWriter, QTextDocument
         from PyQt6.QtWidgets import QApplication
@@ -1558,15 +2363,6 @@ class TranscriptExporter:
                 pdf_font_family = "Arial"
             elif families:
                 pdf_font_family = sorted(families)[0]
-
-        if target_path is None:
-            import tempfile
-            tf = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
-            target_path = Path(tf.name)
-            tf.close()
-        else:
-            target_path = Path(target_path)
-            target_path.parent.mkdir(parents=True, exist_ok=True)
 
         writer = QPdfWriter(str(target_path))
         writer.setResolution(150)
@@ -1669,6 +2465,8 @@ class LocalMeetingSummarizer:
         meeting_timestamp: Optional[str] = None,
         timezone: Optional[str] = None,
         local_user_name: str = "",
+        calendar_attendees: str = "",
+        calendar_organizer: str = "",
     ) -> Dict[str, Any]:
         """
         Comprehensive 7-stage Minutes of Meeting (MoM) intelligence pipeline.
@@ -1687,6 +2485,8 @@ class LocalMeetingSummarizer:
             meeting_timestamp=meeting_timestamp,
             timezone=timezone,
             local_user_name=local_user_name,
+            calendar_attendees=calendar_attendees,
+            calendar_organizer=calendar_organizer,
         )
 
         # 1. Speaker word counts & talk times

@@ -884,19 +884,60 @@ class SettingsWorkspaceWidget(QWidget):
         lbl_mod_hdr = QLabel("Meeting AI Models (100% Local · Separate from Voice Dictation)")
         lbl_mod_hdr.setStyleSheet("font-size: 13px; font-weight: 700;")
         lbl_mod_sub = QLabel(
-            "Dedicated local English Meeting ASR, neural speaker diarization, Qwen3.5-4B intelligence, "
-            "and BGE-Small-EN RAG embeddings. Voice Dictation Whisper models remain untouched."
+            "Dedicated local English Meeting ASR, neural speaker diarization, hardware-adaptive Qwen3.5 intelligence "
+            "(4B universal / 9B Enterprise for 16 GB+ laptops), and BGE-Small-EN RAG embeddings. "
+            "Voice Dictation Whisper models remain untouched."
         )
         lbl_mod_sub.setObjectName("settingsMuted")
         lbl_mod_sub.setWordWrap(True)
         mod_lay.addWidget(lbl_mod_hdr)
         mod_lay.addWidget(lbl_mod_sub)
 
+        # Hardware-adaptive Local LLM Model Tier selector (16 GB Enterprise 9B vs 8 GB Standard 4B)
+        ram_gb_label = ""
+        try:
+            from voxlocal.engine.llama_server_engine import LlamaServerManager
+            tot_mb, _av_mb = LlamaServerManager._get_memory_mb()
+            if tot_mb is not None and tot_mb > 0:
+                ram_gb = round(tot_mb / 1024.0)
+                if tot_mb >= 14000:
+                    ram_gb_label = f"Detected ~{ram_gb} GB RAM — Enterprise 9B recommended for highest decision & nuance accuracy."
+                else:
+                    ram_gb_label = f"Detected ~{ram_gb} GB RAM — Standard 4B recommended for smooth low-memory operation."
+        except Exception:
+            ram_gb_label = ""
+
+        tier_row = QHBoxLayout()
+        tier_row.setSpacing(10)
+        tier_col = QVBoxLayout()
+        tier_col.setSpacing(2)
+        lbl_tier_t = QLabel("Meeting Intelligence Model Tier")
+        lbl_tier_t.setStyleSheet("font-size: 12px; font-weight: 600;")
+        lbl_tier_d = QLabel(
+            ram_gb_label
+            or "Auto uses Enterprise 9B when installed on 16 GB+ laptops and falls back automatically to Standard 4B when RAM is tight."
+        )
+        lbl_tier_d.setObjectName("settingsMuted")
+        lbl_tier_d.setWordWrap(True)
+        tier_col.addWidget(lbl_tier_t)
+        tier_col.addWidget(lbl_tier_d)
+        tier_row.addLayout(tier_col, 1)
+
+        self.combo_llm_tier = QComboBox()
+        self.combo_llm_tier.addItem("Auto (9B on 16 GB+ when installed, else 4B)", "auto")
+        self.combo_llm_tier.addItem("Standard 4B (Fast · 8 GB+ Safe)", "standard_4b")
+        self.combo_llm_tier.addItem("Enterprise 9B (High Accuracy · 16 GB+)", "enterprise_9b")
+        self.combo_llm_tier.setMinimumWidth(260)
+        self.combo_llm_tier.currentIndexChanged.connect(self._on_llm_tier_changed)
+        tier_row.addWidget(self.combo_llm_tier)
+        mod_lay.addLayout(tier_row)
+
         self._meeting_model_rows: Dict[str, tuple[QLabel, QPushButton, QPushButton]] = {}
         model_defs = (
             ("meeting_asr", "Cohere Transcribe 2B (ONNX INT8 · ~2.75 GB)", "Primary Indian & US English post-call meeting ASR (CPU)"),
             ("meeting_diarization", "Sherpa Neural Diarization (PyAnnote 3.0 + WeSpeaker · ~32 MB)", "Multi-speaker segmentation & clustering (CPU)"),
-            ("meeting_llm", "Qwen3.5-4B (Q4_K_M GGUF · ~2.55 GB)", "Executive/Detailed MoM, Decisions, Actions, Knowledge & Ask VOX"),
+            ("meeting_llm", "Qwen3.5-4B Standard (Q4_K_M GGUF · ~2.55 GB)", "Universal fast local Meeting Intelligence (8 GB+ Safe Floor)"),
+            ("meeting_llm_enterprise", "Qwen3.5-9B Enterprise (Q4_K_M GGUF · ~5.29 GB · Optional)", "Higher nuance, spec precision & executive reasoning for 16 GB+ enterprise laptops"),
             ("meeting_embeddings", "BGE-Small-EN v1.5 (ONNX INT8 · ~34 MB)", "384-d semantic vectors for cross-meeting local RAG search"),
         )
         for m_key, m_title, m_desc in model_defs:
@@ -1586,6 +1627,8 @@ class SettingsWorkspaceWidget(QWidget):
         self._set_combo_by_data(self.combo_edge, getattr(cfg, "flow_bar_edge", "bottom"))
         self._set_combo_by_data(self.combo_rec_mode, getattr(cfg, "meeting_recording_mode", "audio_video"))
         self._set_combo_by_data(self.combo_llm_device, str(getattr(cfg, "llm_device", "auto") or "auto").lower())
+        if hasattr(self, "combo_llm_tier"):
+            self._set_combo_by_data(self.combo_llm_tier, str(getattr(cfg, "llm_model_tier", "auto") or "auto").lower())
         self._set_combo_by_data(self.combo_drawer_start, getattr(cfg, "notetaker_notepad_on_start", "open"))
         self._set_combo_by_data(self.combo_lead_min, int(getattr(cfg, "calendar_reminder_lead_min", 1)))
         self._set_combo_by_data(self.combo_retention, int(getattr(cfg, "retention_days", 0)))
@@ -1618,6 +1661,7 @@ class SettingsWorkspaceWidget(QWidget):
             for m_key, (lbl_st, btn_dl, btn_verify) in self._meeting_model_rows.items():
                 info = dict(statuses.get(m_key) or {})
                 is_ok = bool(info.get("installed", False))
+                is_opt = bool(info.get("optional", False))
                 sz_mb = float(info.get("size_mb") or 0.0)
                 if is_ok:
                     lbl_st.setText(f"Installed ({sz_mb:.0f} MB)" if sz_mb > 0 else "Installed")
@@ -1625,13 +1669,24 @@ class SettingsWorkspaceWidget(QWidget):
                     btn_dl.setEnabled(True)
                     btn_verify.setEnabled(True)
                 else:
-                    lbl_st.setText("Missing")
+                    lbl_st.setText("Optional" if is_opt else "Missing")
                     btn_dl.setText("Download")
                     btn_dl.setEnabled(True)
                     btn_verify.setEnabled(False)
         except RuntimeError:
             self._disconnect_controller_signals()
             return
+
+    def _on_llm_tier_changed(self) -> None:
+        if not hasattr(self, "combo_llm_tier"):
+            return
+        tier = str(self.combo_llm_tier.currentData() or "auto").strip().lower()
+        if hasattr(self.controller, "set_llm_model_tier"):
+            note = self.controller.set_llm_model_tier(tier)
+        else:
+            self._save_cfg("llm_model_tier", tier)
+            note = tier
+        self.status_toast.emit("Intelligence Model Tier Updated", str(note))
 
     def _verify_meeting_model(self, model_key: str) -> None:
         ok, msg = (False, "Unavailable")

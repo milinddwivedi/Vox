@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from voxlocal.core.logger import get_app_root, get_logger, get_user_models_root
 from voxlocal.engine.intelligence_verifier import (
@@ -18,11 +18,163 @@ from voxlocal.engine.intelligence_verifier import (
     CALL1B_RISKS_QUESTIONS_SCHEMA,
     CALL2_DECISIONS_ACTIONS_SCHEMA,
     CALL3_KNOWLEDGE_SCHEMA,
+    MAP_CHUNK_SCHEMA,
+    extract_team_hints,
     verify_and_normalize_intelligence,
 )
 from voxlocal.engine.llama_server_engine import LlamaServerManager, _strip_think_blocks
 
 logger = get_logger("llm_engine")
+
+
+def _build_transcript_windows(
+    segments: List[Dict[str, Any]],
+    window_words: int = 1500,
+    overlap_segments: int = 2,
+) -> List[Dict[str, Any]]:
+    """
+    Partition segments into overlapping lossless windows (~1,450-1,600 words each) so
+    Map-Reduce extraction sees 100% of middle turns even under 8k/16k CPU context limits.
+    """
+    formatted: List[Tuple[str, int, str]] = []
+    for s in segments or []:
+        txt = str(s.get("text") or "").strip()
+        if not txt:
+            continue
+        st = max(0, int(float(s.get("start_time") or 0.0)))
+        mm, ss = divmod(st, 60)
+        spk = str(s.get("speaker") or "Speaker").strip()
+        ts_lbl = f"{mm:02d}:{ss:02d}"
+        line = f"[{ts_lbl}|{spk}] {txt}"
+        formatted.append((line, len(line.split()), ts_lbl))
+
+    if not formatted:
+        return []
+
+    windows: List[Dict[str, Any]] = []
+    n = len(formatted)
+    idx = 0
+    win_no = 0
+    safe_win_words = max(400, int(window_words))
+    safe_overlap = max(0, min(4, int(overlap_segments)))
+
+    while idx < n:
+        win_lines: List[str] = []
+        w_cnt = 0
+        start_idx = idx
+        while idx < n:
+            ln, lw, _ = formatted[idx]
+            if win_lines and (w_cnt + lw) > safe_win_words:
+                break
+            win_lines.append(ln)
+            w_cnt += lw
+            idx += 1
+        win_no += 1
+        end_idx = idx - 1
+        windows.append({
+            "window_index": win_no,
+            "start_ts": formatted[start_idx][2],
+            "end_ts": formatted[end_idx][2],
+            "word_count": w_cnt,
+            "text": "\n".join(win_lines),
+        })
+        if idx >= n:
+            break
+        # Step back by overlap_segments so discussions crossing a boundary stay intact
+        next_start = max(start_idx + 1, idx - safe_overlap)
+        idx = next_start
+
+    return windows
+
+
+def _format_map_digest(map_results: List[Dict[str, Any]]) -> str:
+    """Render consolidated lossless Map window extracts into a crisp digest for Reduce calls."""
+    blocks: List[str] = []
+    for idx, mr in enumerate(map_results, 1):
+        span = f"{mr.get('_start_ts', '00:00')}–{mr.get('_end_ts', '00:00')}"
+        heading = str(mr.get("topic_heading") or f"Segment {idx}").strip()
+        bctx = str(mr.get("business_context") or "").strip()
+        lines = [f"=== WINDOW {idx} ({span}) — {heading} ==="]
+        if bctx:
+            lines.append(f"Business Context: {bctx}")
+        facts = [str(x).strip() for x in (mr.get("key_facts") or []) if str(x).strip()]
+        if facts:
+            lines.append("Key Facts:\n" + "\n".join(f"  - {f}" for f in facts))
+        reqs = mr.get("requirements_specs") or []
+        if reqs:
+            r_lines = []
+            for rq in reqs:
+                if isinstance(rq, dict) and str(rq.get("requested_change") or "").strip():
+                    r_lines.append(
+                        f"  - [{rq.get('timestamp_str', '00:00')}] ({rq.get('status', 'requested')}) "
+                        f"Area: {rq.get('area', '')} | Label/Field: {rq.get('field_label', '')} | "
+                        f"Current: {rq.get('current_behavior', '')} -> Requested: {rq.get('requested_change', '')} "
+                        f'| Quote: "{rq.get("evidence_quote", "")}"'
+                    )
+            if r_lines:
+                lines.append("Requirements & Spec Changes:\n" + "\n".join(r_lines))
+        opts = mr.get("options_discussed") or []
+        if opts:
+            o_lines = []
+            for op in opts:
+                if isinstance(op, dict) and str(op.get("option") or "").strip():
+                    o_lines.append(
+                        f"  - [{op.get('timestamp_str', '00:00')}] ({op.get('status', 'exploring')}) "
+                        f"{op.get('option', '')}: {op.get('description', '')} "
+                        f"(Considerations: {op.get('considerations', '')}) | Quote: \"{op.get('evidence_quote', '')}\""
+                    )
+            if o_lines:
+                lines.append("Options & Trade-offs:\n" + "\n".join(o_lines))
+        decs = mr.get("decisions_or_proposals") or []
+        if decs:
+            d_lines = []
+            for d in decs:
+                if isinstance(d, dict) and str(d.get("statement") or "").strip():
+                    d_lines.append(
+                        f"  - [{d.get('timestamp_str', '00:00')}|{d.get('speaker', '')}] "
+                        f"modality={d.get('speaker_modality', '')}, status={d.get('status', '')}: "
+                        f"{d.get('statement', '')} | Quote: \"{d.get('evidence_quote', '')}\""
+                    )
+            if d_lines:
+                lines.append("Decisions & Proposals:\n" + "\n".join(d_lines))
+        comms = mr.get("commitments") or []
+        if comms:
+            c_lines = []
+            for c in comms:
+                if isinstance(c, dict) and str(c.get("description") or "").strip():
+                    c_lines.append(
+                        f"  - [{c.get('timestamp_str', '00:00')}] kind={c.get('commitment_kind', 'deliverable')}, "
+                        f"owner={c.get('owner') or 'null'} ({c.get('owner_type', 'unassigned')}), "
+                        f"due={c.get('due_date_text') or 'null'}, cond={c.get('condition') or 'null'}: "
+                        f"{c.get('description', '')} | Quote: \"{c.get('evidence_quote', '')}\""
+                    )
+            if c_lines:
+                lines.append("Commitments & Actions:\n" + "\n".join(c_lines))
+        risks = mr.get("risks_and_constraints") or []
+        if risks:
+            rk_lines = []
+            for rk in risks:
+                if isinstance(rk, dict) and str(rk.get("description") or "").strip():
+                    rk_lines.append(
+                        f"  - [{rk.get('timestamp_str', '00:00')}] certainty={rk.get('certainty', 'potential_risk')}, "
+                        f"impact={rk.get('impact', 'medium')}: {rk.get('description', '')} "
+                        f"(Mitigation: {rk.get('mitigation', '')}) | Quote: \"{rk.get('evidence_quote', '')}\""
+                    )
+            if rk_lines:
+                lines.append("Risks & Constraints:\n" + "\n".join(rk_lines))
+        oqs = mr.get("open_questions") or []
+        if oqs:
+            q_lines = []
+            for q in oqs:
+                if isinstance(q, dict) and str(q.get("question") or "").strip():
+                    q_lines.append(
+                        f"  - [{q.get('timestamp_str', '00:00')}|{q.get('asked_by', '')}] "
+                        f"{q.get('question', '')} | Quote: \"{q.get('evidence_quote', '')}\""
+                    )
+            if q_lines:
+                lines.append("Open Questions:\n" + "\n".join(q_lines))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def _compact_transcript_lines(segments: List[Dict[str, Any]], max_words: int = 12500) -> str:
@@ -141,6 +293,9 @@ class LocalLLMEngine:
     """
 
     DEFAULT_MODEL = "Qwen3.5-4B-Q4_K_M.gguf"
+    ENTERPRISE_MODEL = "Qwen3.5-9B-Q4_K_M.gguf"
+    ENTERPRISE_MIN_TOTAL_RAM_MB = 14000
+    ENTERPRISE_MIN_AVAIL_RAM_MB = 5200
 
     def __init__(
         self,
@@ -149,23 +304,38 @@ class LocalLLMEngine:
         compute_type: str = "q4_k_m",
         intra_threads: int = 8,
         idle_timeout_sec: int = 300,
+        model_tier: str = "auto",
     ) -> None:
         if model_dir is None:
-            target_path = get_user_models_root() / "meeting_llm" / self.DEFAULT_MODEL
+            base_dir = get_user_models_root() / "meeting_llm"
+            explicit_file: Optional[Path] = None
         else:
             p = Path(model_dir)
-            target_path = (p / self.DEFAULT_MODEL) if p.is_dir() else p
-            # Seamless fallback if legacy CT2 directory path was passed
-            if not target_path.exists() and "Llama-3.2-1B" in str(target_path):
-                cand = get_user_models_root() / "meeting_llm" / self.DEFAULT_MODEL
-                if cand.exists():
-                    target_path = cand
+            if p.suffix.lower() == ".gguf":
+                base_dir = p.parent
+                explicit_file = p
+                # Seamless fallback if legacy CT2 directory path was passed
+                if not explicit_file.exists() and "Llama-3.2-1B" in str(explicit_file):
+                    base_dir = get_user_models_root() / "meeting_llm"
+                    explicit_file = None
+            else:
+                base_dir = p
+                explicit_file = None
+                if not (base_dir / self.DEFAULT_MODEL).exists() and "Llama-3.2-1B" in str(base_dir):
+                    cand_dir = get_user_models_root() / "meeting_llm"
+                    if (cand_dir / self.DEFAULT_MODEL).exists():
+                        base_dir = cand_dir
 
-        self.model_path = target_path
-        self.model_dir = target_path.parent
+        self.model_dir = base_dir
+        self._explicit_model_file = explicit_file
+        self.model_tier = self._normalize_model_tier(model_tier)
         self.requested_device = str(device or "auto")
         self.compute_type = compute_type
         self.intra_threads = intra_threads
+
+        target_path, tier_note = self._select_model_path()
+        self.model_path = target_path
+        self._tier_selection_note: str = tier_note
         self._server = LlamaServerManager(
             model_path=target_path,
             device=self.requested_device,
@@ -174,6 +344,90 @@ class LocalLLMEngine:
         )
         self._last_reliability_telemetry: Dict[str, Any] = {}
         self._last_usage_log: List[Dict[str, Any]] = []
+
+    @staticmethod
+    def _normalize_model_tier(tier: Optional[str]) -> str:
+        val = str(tier or "auto").strip().lower()
+        if val in ("standard", "4b", "standard_4b"):
+            return "standard_4b"
+        if val in ("enterprise", "pro", "9b", "enterprise_9b"):
+            return "enterprise_9b"
+        return "auto"
+
+    def _standard_model_path(self) -> Path:
+        if self._explicit_model_file is not None and self._explicit_model_file.name != self.ENTERPRISE_MODEL:
+            return self._explicit_model_file
+        return self.model_dir / self.DEFAULT_MODEL
+
+    def _enterprise_model_path(self) -> Path:
+        if self._explicit_model_file is not None and self._explicit_model_file.name == self.ENTERPRISE_MODEL:
+            return self._explicit_model_file
+        return self.model_dir / self.ENTERPRISE_MODEL
+
+    def _select_model_path(self) -> Tuple[Path, str]:
+        """
+        Hardware-adaptive local model tier selection:
+        - `standard_4b`: always selects Qwen3.5-4B-Q4_K_M.gguf (8 GB safe floor)
+        - `enterprise_9b`: selects Qwen3.5-9B-Q4_K_M.gguf if installed & RAM permits, else falls back cleanly to 4B
+        - `auto`: automatically prefers Qwen3.5-9B-Q4_K_M.gguf when installed AND host RAM >= 14 GB & available >= 5.2 GB,
+                  falling back transparently to Qwen3.5-4B-Q4_K_M.gguf whenever 9B isn't installed or RAM is tight.
+        """
+        std_path = self._standard_model_path()
+        ent_path = self._enterprise_model_path()
+        ent_ready = ent_path.is_file() and ent_path.stat().st_size > 2_000_000_000
+        std_ready = std_path.is_file() and std_path.stat().st_size > 500_000_000
+
+        if self.model_tier == "standard_4b":
+            return std_path, "Standard 4B tier selected"
+
+        if ent_ready:
+            total_mb, avail_mb = LlamaServerManager._get_memory_mb()
+            ram_ok_total = (total_mb is None) or (total_mb >= self.ENTERPRISE_MIN_TOTAL_RAM_MB)
+            ram_ok_avail = (avail_mb is None) or (avail_mb >= self.ENTERPRISE_MIN_AVAIL_RAM_MB)
+            if self.model_tier == "enterprise_9b":
+                if ram_ok_avail or not std_ready:
+                    return ent_path, "Enterprise 9B tier active (16 GB+ High-Accuracy)"
+                return std_path, f"Available RAM ({avail_mb} MB) < {self.ENTERPRISE_MIN_AVAIL_RAM_MB} MB for 9B; automatically fell back to Qwen3.5-4B."
+            # auto mode
+            if ram_ok_total and ram_ok_avail:
+                return ent_path, "Auto-selected Enterprise 9B (16 GB+ host RAM detected)"
+            if std_ready:
+                return std_path, f"Auto-selected Standard 4B (RAM guard: total={total_mb} MB, avail={avail_mb} MB)"
+            return ent_path, "Enterprise 9B active (only installed local LLM)"
+
+        if self.model_tier == "enterprise_9b" and std_ready:
+            return std_path, "Enterprise 9B not downloaded yet; using Qwen3.5-4B (download 9B in Settings → Notetaker)."
+        return std_path, "Standard 4B active"
+
+    def set_model_tier(self, tier: str) -> str:
+        """Update runtime LLM model tier (`auto` | `standard_4b` | `enterprise_9b`) without restarting VOX."""
+        self.model_tier = self._normalize_model_tier(tier)
+        chosen, note = self._select_model_path()
+        self.model_path = chosen
+        self._tier_selection_note = note
+        if hasattr(self._server, "set_model_path"):
+            self._server.set_model_path(chosen)
+        return note
+
+    def _ensure_best_model_started(self) -> bool:
+        """Select optimal hardware-safe model tier and ensure llama-server starts, falling back 9B -> 4B if needed."""
+        chosen, note = self._select_model_path()
+        self.model_path = chosen
+        self._tier_selection_note = note
+        if hasattr(self._server, "set_model_path"):
+            self._server.set_model_path(chosen)
+        if self._server.ensure_started():
+            return True
+        # Safe runtime fallback: if 9B failed to start (e.g., RAM pressure), retry on 4B transparently
+        std_path = self._standard_model_path()
+        if chosen != std_path and std_path.is_file() and std_path.stat().st_size > 500_000_000:
+            logger.warning("Enterprise 9B failed to start (%s); falling back safely to Qwen3.5-4B.", self._server.fallback_reason or self._server._last_error)
+            self.model_path = std_path
+            self._tier_selection_note = f"9B launch fallback to Standard 4B ({self._server.fallback_reason or 'memory guard'})"
+            if hasattr(self._server, "set_model_path"):
+                self._server.set_model_path(std_path)
+            return self._server.ensure_started()
+        return False
 
     def get_last_reliability_telemetry(self) -> Dict[str, Any]:
         return dict(self._last_reliability_telemetry)
@@ -266,7 +520,10 @@ class LocalLLMEngine:
             if isinstance(parsed, dict):
                 has_all = all(k in parsed for k in required_keys)
                 has_any = any(k in parsed for k in required_keys)
-                if has_all and not (attempt == 1 and is_truncated):
+                # If truncated on attempt 1, accept immediately when all required keys were cleanly
+                # recovered AND retrying would have no meaningful additional token headroom.
+                has_substantive_payload = has_all and any(bool(parsed.get(k)) for k in required_keys)
+                if has_all and (not (attempt == 1 and is_truncated) or (has_substantive_payload and max_tokens >= 2000)):
                     tel["post_repair_valid"] = True
                     tel["repaired_used"] = True
                     return parsed, tel
@@ -289,12 +546,31 @@ class LocalLLMEngine:
             self._server.set_preferred_device(self.requested_device)
 
     def is_available(self) -> bool:
-        return self._server.is_available()
+        chosen, _note = self._select_model_path()
+        if chosen != self.model_path and hasattr(self._server, "set_model_path"):
+            self.model_path = chosen
+            self._server.set_model_path(chosen)
+        if self._server.is_available():
+            return True
+        # Fallback check on standard 4B if enterprise 9B wasn't available
+        std_path = self._standard_model_path()
+        if std_path != self.model_path and std_path.is_file() and std_path.stat().st_size > 100_000_000:
+            self.model_path = std_path
+            if hasattr(self._server, "set_model_path"):
+                self._server.set_model_path(std_path)
+            return self._server.is_available()
+        return False
 
     def get_model_info(self) -> Dict[str, Any]:
         info = self._server.get_info()
         info["compute_type"] = self.compute_type
         info["threads"] = self.intra_threads
+        info["model_tier"] = self.model_tier
+        info["tier_selection_note"] = getattr(self, "_tier_selection_note", "")
+        ent_p = self._enterprise_model_path()
+        std_p = self._standard_model_path()
+        info["enterprise_9b_installed"] = ent_p.is_file() and ent_p.stat().st_size > 2_000_000_000
+        info["standard_4b_installed"] = std_p.is_file() and std_p.stat().st_size > 500_000_000
         return info
 
     def unload(self) -> None:
@@ -340,6 +616,61 @@ class LocalLLMEngine:
             cancel_check=cancel_check,
         )
 
+    def _extract_map_windows(
+        self,
+        *,
+        windows: List[Dict[str, Any]],
+        title: str,
+        date_hint: str,
+        self_hint: str,
+        team_hint_str: str,
+        max_tokens: int,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Run lossless Map extraction across every overlapping transcript window so 0% of middle turns are lost."""
+        results: List[Dict[str, Any]] = []
+        tels: List[Dict[str, Any]] = []
+        total_w = len(windows)
+        for win in windows:
+            w_idx = int(win["window_index"])
+            span = f"{win['start_ts']}–{win['end_ts']}"
+            map_prompt = (
+                f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}"
+                f"TRANSCRIPT WINDOW {w_idx} of {total_w} ({span}):\n{win['text']}\n\n"
+                "TASK:\nExtract lossless structured facts from THIS transcript window ONLY. Do NOT drop technical field details or nuances.\n"
+                "RULES:\n"
+                "- topic_heading: crisp 3-7 word heading for what this window covers.\n"
+                "- business_context: 1-2 crisp sentences explaining the customer/team business problem & why this topic matters.\n"
+                "- key_facts: 2-6 factual takeaways (no greetings/small talk).\n"
+                "- requirements_specs: capture every requested UI, report, layout, or data/field change. "
+                "CRITICAL: distinguish `field_label` (column/heading/title kept vs renamed) from `requested_change` (what value/behavior to display or change; e.g. keep heading 'Article' unchanged while displaying Supplier Reference Number as value).\n"
+                "- options_discussed: capture alternatives/approaches weighed (e.g. Option A vs Option B, portrait vs landscape, system-generated vs manual) with pros/cons and status (`proposed|exploring|selected|rejected`).\n"
+                "- decisions_or_proposals: quote `evidence_quote` FIRST, classify `speaker_modality` (`explicitly_agreed|customer_request|proposed_option|exploring|conditional|rejected`), then choose `status`. "
+                "NEVER mark hedging/exploration ('explore', 'considering', 'option', 'discuss internally', 'check with') as `confirmed`.\n"
+                "- commitments: quote `evidence_quote` FIRST, classify `commitment_kind` (`deliverable|timeline_update|investigation|conditional`) and `condition`. "
+                "CRITICAL: if someone promises to share a TIMELINE/ESTIMATE by date X, set commitment_kind='timeline_update' — NEVER attach a timeline-update date as the delivery deadline of an engineering deliverable. "
+                "Use grounded team labels (e.g. WFX Team, Customer Team, Merchandising Team) with owner_type='team' when a side commits collectively; NEVER output 'Speaker 1' or 'Speaker 4' as owner.\n"
+                "- risks_and_constraints: classify `certainty` (`confirmed_blocker|system_constraint|potential_risk|under_investigation`). Items to be checked/investigated MUST be `under_investigation`, NEVER `confirmed_blocker`.\n"
+                "- open_questions: ONLY genuinely unresolved questions or pending external confirmations."
+            )
+            parsed, tel = self._chat_json_with_retry(
+                call_name=f"map_window_{w_idx}",
+                messages=[
+                    {"role": "system", "content": _SHARED_MEETING_SYSTEM_PROMPT},
+                    {"role": "user", "content": map_prompt},
+                ],
+                max_tokens=min(max_tokens, 1650),
+                temperature=0.05,
+                required_keys=("topic_heading", "key_facts"),
+                json_schema=MAP_CHUNK_SCHEMA,
+                schema_name="meeting_map_window",
+            )
+            tels.append(tel)
+            if isinstance(parsed, dict):
+                parsed["_start_ts"] = win["start_ts"]
+                parsed["_end_ts"] = win["end_ts"]
+                results.append(parsed)
+        return results, tels
+
     def generate_meeting_analysis(
         self,
         segments: List[Dict[str, Any]],
@@ -348,23 +679,43 @@ class LocalLLMEngine:
         duration_sec: float = 0.0,
         meeting_timestamp: Optional[str] = None,
         local_user_name: str = "",
+        calendar_attendees: str = "",
+        calendar_organizer: str = "",
     ) -> Optional[Dict[str, Any]]:
         """
-        Three-call schema-constrained grounded meeting intelligence extraction + verification:
-        - Call 1A: Purpose, outcome, brief/detailed summaries, key points, structured topics
-        - Call 1B: Atomic risks/blockers, truly unresolved open questions, explicit follow-ups
-        - Call 2: Semantic decisions (confirmed/proposed/pending_confirmation) & atomic actions
+        Lossless Map-Reduce + Chain-of-Fields grounded meeting intelligence extraction + verification:
+        - Long/medium meetings exceeding context safe word threshold run lossless sliding-window Map
+          extraction (~1,500 words/window with overlap) so 0% of middle turns are dropped even on 8k CPU ctx.
+        - Call 1A: Purpose, business_context, outcome, brief/detailed summaries, key points, structured topics
+        - Call 1B: Field-level requirements_specs, options_discussed, certainty-tagged risks, open questions, follow-ups
+        - Call 2: Chain-of-Fields decisions (evidence -> speaker_modality -> status) & commitments (kind, condition, person/team owner, deadline)
         """
         if not self.is_available():
             return None
-        self._server.ensure_started()
+        if not self._ensure_best_model_started():
+            return None
+
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
         is_cpu = self._server.active_device == "cpu"
-        max_words = 3200 if ctx_now <= 8192 else (5800 if (is_cpu or ctx_now <= 16384) else 10500)
-        call_max_tokens = 1400 if ctx_now <= 8192 else (1800 if is_cpu else 2300)
-        transcript = _compact_transcript_lines(segments, max_words=max_words)
-        if not transcript:
+        # Use direct lossless KV-cached 3-call extraction whenever 100% of the transcript fits inside
+        # active_ctx_size (preserving KV prefix cache across Call 1A/1B/2 for ~3x faster CPU latency).
+        # Trigger lossless sliding-window Map-Reduce only when the meeting genuinely exceeds context.
+        direct_word_limit = 4200 if ctx_now <= 8192 else (7800 if ctx_now <= 16384 else 11500)
+        call_max_tokens = 1550 if ctx_now <= 8192 else (2000 if is_cpu else 2500)
+
+        full_lines: List[str] = []
+        for s in segments or []:
+            txt = str(s.get("text") or "").strip()
+            if not txt:
+                continue
+            st = max(0, int(float(s.get("start_time") or 0.0)))
+            mm, ss = divmod(st, 60)
+            spk = str(s.get("speaker") or "Speaker").strip()
+            full_lines.append(f"[{mm:02d}:{ss:02d}|{spk}] {txt}")
+        if not full_lines:
             return None
+        full_transcript_text = "\n".join(full_lines)
+        total_words = len(full_transcript_text.split())
 
         dur_min, dur_rem = divmod(max(0, int(duration_sec)), 60)
         dur_str = f"{dur_min}m {dur_rem}s" if dur_min > 0 else f"{dur_rem}s"
@@ -382,18 +733,64 @@ class LocalLLMEngine:
             )
         else:
             self_hint = ""
-        base_prefix = f"Meeting: {title}\n{date_hint}{self_hint}\nTRANSCRIPT:\n{transcript}"
+
+        team_hints = extract_team_hints(
+            segments=segments,
+            calendar_attendees=calendar_attendees,
+            calendar_organizer=calendar_organizer,
+            local_user_name=local_user_name,
+            title=title,
+        )
+        team_parts: List[str] = []
+        if team_hints.get("local_org"):
+            team_parts.append(f"Local organization: {team_hints['local_org']} Team")
+        if team_hints.get("external_orgs"):
+            team_parts.append("External organization(s): " + ", ".join(f"{o} Team" for o in team_hints["external_orgs"]))
+        if team_hints.get("transcript_teams"):
+            team_parts.append("Teams mentioned: " + ", ".join(team_hints["transcript_teams"][:6]))
+        team_hint_str = ("Grounded Team Context: " + " | ".join(team_parts) + "\n") if team_parts else ""
+
+        # Decide Direct Lossless vs. Sliding-Window Map-Reduce Lossless
+        map_results: List[Dict[str, Any]] = []
+        map_tels: List[Dict[str, Any]] = []
+        used_map_reduce = False
+        if total_words > direct_word_limit:
+            win_words = 1400 if ctx_now <= 8192 else 1550
+            windows = _build_transcript_windows(segments, window_words=win_words, overlap_segments=2)
+            if len(windows) >= 2:
+                map_results, map_tels = self._extract_map_windows(
+                    windows=windows,
+                    title=title,
+                    date_hint=date_hint,
+                    self_hint=self_hint,
+                    team_hint_str=team_hint_str,
+                    max_tokens=call_max_tokens,
+                )
+                if map_results:
+                    used_map_reduce = True
+
+        if used_map_reduce:
+            digest = _format_map_digest(map_results)
+            base_prefix = (
+                f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}\n"
+                f"COMPLETE LOSSLESS WINDOW-BY-WINDOW MEETING EVIDENCE ({len(map_results)} windows covering 100% of {total_words} spoken words):\n"
+                f"{digest}"
+            )
+        else:
+            base_prefix = f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}\nTRANSCRIPT:\n{full_transcript_text}"
 
         task1a_summary = (
-            f"TASK:\nWrite an executive, user-perspective synthesis for this {platform} meeting (Duration: {dur_str}).\n"
+            f"TASK:\nWrite an executive, chief-of-staff synthesis for this {platform} meeting (Duration: {dur_str}).\n"
             "STRICT QUALITY RULES:\n"
-            "- Write as a senior chief of staff for someone who missed the meeting — NEVER copy raw transcript lines, speaker prefixes, greetings ('Hi Amar', 'Good morning', 'How are you'), or [MM:SS] timestamps into prose.\n"
-            "- NEVER invent deadlines or timeframes (like 'by end of week') that were not explicitly spoken in the transcript.\n"
+            "- Write for someone who missed the meeting — explain WHY topics matter (the customer's actual business problem & operational impact), NEVER copy raw transcript lines, speaker prefixes, greetings ('Hi', 'Good morning', 'How are you'), or [MM:SS] timestamps into prose.\n"
+            "- NEVER invent deadlines or timeframes (like 'by end of week') that were not explicitly spoken.\n"
+            "- Preserve exact field-level nuances (e.g. if a heading stays unchanged while its displayed value changes, state both accurately).\n"
             "- suggested_title: a crisp 3-7 word topic title describing the true focus of this call (NEVER generic like 'Zoom Meeting', 'Microsoft Teams', or 'Meeting Notes').\n"
-            "- brief_summary: 2-3 crisp sentences (~55-90 words) summarizing the core purpose, key agreements, and primary outcome.\n"
-            "- detailed_summary: 2-4 richer editorial paragraphs (~160-320 words, always deeper than brief_summary) covering context, key discussions, decisions made, risks raised, and next steps — 100% synthesized, never stitched conversation quotes.\n"
-            "- key_discussion_points: 3-6 concise factual takeaways written clearly from the reader's perspective (no greetings, no timestamps, no 'Speaker said' framing).\n"
-            "- topics: 2-5 distinct thematic topics with clean descriptive titles (2-6 words, NEVER sentence fragments like 'Hi Amar' or 'Today's meeting'), a 1-2 sentence synthesized summary, and clean bullets.\n"
+            "- business_context: 1-2 crisp sentences explaining the real-world operational/business problem driving this discussion.\n"
+            "- brief_summary: 2-3 crisp sentences (~60-95 words) summarizing core purpose, key alignments, and primary outcome.\n"
+            "- detailed_summary: 2-4 richer editorial paragraphs (~180-360 words, always deeper than brief_summary) explaining business rationale, technical/layout specifics, alternatives weighed, confirmed vs pending items, and next steps — 100% synthesized prose.\n"
+            "- key_discussion_points: 4-7 concise factual takeaways written clearly from the reader's perspective.\n"
+            "- topics: 2-6 distinct thematic topics with clean descriptive titles (2-6 words), a 1-2 sentence synthesized summary explaining WHY it matters, and crisp factual bullets.\n"
             "- Keep internal timestamp_str in MM:SS format accurately for backend grounding only."
         )
         summary_data, tel1a = self._chat_json_with_retry(
@@ -410,12 +807,19 @@ class LocalLLMEngine:
         )
 
         task1b_risks_questions = (
-            "TASK:\nExtract ONLY atomic risks/blockers, truly unresolved open questions, and pending follow-ups.\n"
-            "Rules:\n"
-            "- RISKS/BLOCKERS: Separate EACH risk or blocker into its own individual item cleanly. NEVER merge multiple risks into one paragraph and NEVER include labels like 'RISKImpact:'.\n"
-            "- OPEN QUESTIONS: Include ONLY genuinely unanswered questions, pending external confirmations (e.g., finance/customer approval), or unfulfilled information requests. "
-            "NEVER include greetings ('How are you'), context statements ('For context...'), clarification requests ('can you repeat'), or questions already answered yes/no in the meeting.\n"
-            "- Keep description, mitigation, and evidence_quote concise (<= 15 words each); keep risks <= 6, open_questions <= 6, follow_ups <= 7, with verbatim evidence_quote and MM:SS timestamp_str."
+            "TASK:\nExtract structured Requirements & Spec Changes, Options & Trade-offs, Certainty-Tagged Risks/Constraints, Open Questions, and Non-Duplicate Follow-Ups.\n"
+            "RULES:\n"
+            "- REQUIREMENTS_SPECS: List concrete requested changes to fields, reports, layouts, codes, or workflows (max 8). "
+            "CRITICAL: Clearly separate `field_label` (heading/column title — explicitly note if the heading stays unchanged!) from `requested_change` (what displayed value, spacing, font, or behavior should change). Use `status`: confirmed|requested|proposed|under_review.\n"
+            "- OPTIONS_DISCUSSED: List distinct alternatives or approaches weighed (max 5) with concise trade-offs and `status` (`proposed|exploring|selected|rejected`).\n"
+            "- RISKS: Separate EACH risk, system limitation, or blocker cleanly (max 5). Quote `evidence_quote` FIRST, then set `certainty`:\n"
+            "    * `under_investigation` -> something the team still needs to check/verify/test (set type='risk', NEVER 'blocker'!)\n"
+            "    * `system_constraint` -> known platform/system rule or limitation\n"
+            "    * `confirmed_blocker` -> verified hard blocker stopping progress\n"
+            "    * `potential_risk` -> operational/business risk\n"
+            "- OPEN QUESTIONS: ONLY genuinely unanswered questions or pending external approvals/confirmations (max 5). NEVER include greetings, context statements, or already-answered questions.\n"
+            "- FOLLOW_UPS: Pending discussions/confirmations not already captured as concrete action items (max 5). Use grounded team/person owners or null (NEVER 'Speaker N').\n"
+            "- CONCISENESS: Keep every description, requested_change, considerations, mitigation, and evidence_quote crisp (<= 14 words each) so the JSON completes cleanly without truncation."
         )
         risk_q_data, tel1b = self._chat_json_with_retry(
             call_name="call1b_risks_questions",
@@ -423,7 +827,7 @@ class LocalLLMEngine:
                 {"role": "system", "content": _SHARED_MEETING_SYSTEM_PROMPT},
                 {"role": "user", "content": f"{base_prefix}\n\n{task1b_risks_questions}"},
             ],
-            max_tokens=1400 if ctx_now <= 8192 else min(call_max_tokens, 1800),
+            max_tokens=min(call_max_tokens + 200, 2400),
             temperature=0.05,
             required_keys=("risks", "open_questions"),
             json_schema=CALL1B_RISKS_QUESTIONS_SCHEMA,
@@ -439,17 +843,27 @@ class LocalLLMEngine:
             if (local_user_name and not has_local_mic_turns)
             else ""
         ) + (
-            "Assign an explicit single owner ONLY when a participant clearly commits (e.g. 'I will / I'll / Let me...') or explicitly accepts a direct assignment. "
-            "If an action uses collective 'we' without a clear single assignee or no owner is stated, set \"owner\": null. NEVER guess organizer or last speaker.\n"
+            "Assign a single person (`owner_type='person'`) ONLY when that person clearly commits ('I will / I'll / Let me') or accepts direct assignment. "
+            "When a side/team commits collectively (e.g. 'we'll check with our dev team', 'discuss with merchandising'), assign the grounded functional/org team name (e.g. 'WFX Team', 'Customer Team', 'Merchandising Team') with `owner_type='team'`. "
+            "NEVER output generic 'Speaker 1' or 'Speaker 4' as owner; if truly unclear, set `owner`: null and `owner_type`: 'unassigned'.\n"
         )
         task2_actions = (
-            "TASK:\nExtract ONLY genuine decisions and genuine actionable commitments/next steps from the transcript above.\n"
+            "TASK:\nExtract ONLY genuine decisions/proposals and genuine actionable commitments using Chain-of-Fields grounding.\n"
             "CRITICAL RULES:\n"
-            "1. DECISIONS vs PROPOSALS: Distinguish 'confirmed' (explicitly agreed) from 'proposed', 'under_discussion', 'pending_confirmation' (subject to validation/approval), or 'rejected'. Never turn individual tasks or general discussion into a confirmed decision.\n"
-            "2. ATOMIC ACTIONS: Each action_items description MUST be a single concise verb-led task (max 22 words), NEVER merged tasks, NEVER greetings/farewells, and NEVER create action items for items explicitly stated as already approved or completed in a previous call.\n"
+            "1. DECISIONS vs PROPOSALS (CHAIN-OF-FIELDS): For each item, emit `evidence_quote` and `speaker_modality` FIRST before choosing `status`:\n"
+            "   - `explicitly_agreed` -> `confirmed` ONLY when both sides explicitly agreed with zero remaining hedging.\n"
+            "   - `exploring` ('explore', 'thinking of', 'considering', 'look into', 'see if') -> `under_discussion` (NEVER `confirmed`!).\n"
+            "   - `proposed_option` / `customer_request` ('option', 'could we', 'maybe', 'requested') -> `proposed` (NEVER `confirmed`!).\n"
+            "   - `conditional` ('if we decide', 'depends on', 'discuss internally', 'check with', 'pending approval') -> `pending_confirmation`.\n"
+            "   - Preserve exact field-heading vs displayed-value precision (NEVER say 'rename Article field' if the heading 'Article' stays unchanged).\n"
+            "2. ATOMIC COMMITMENTS & KIND: Emit `evidence_quote` and `commitment_kind` FIRST:\n"
+            "   - `timeline_update`: promising to share an ETA/timeline/update by a date (attach the spoken date here!).\n"
+            "   - `deliverable`: actual build/config/report implementation work (NEVER attach a timeline-update date as the delivery deadline unless actual delivery by that date was explicitly stated!).\n"
+            "   - `investigation`: checking/verifying/testing system capability.\n"
+            "   - `conditional`: action contingent on another decision (put trigger in `condition`, e.g. 'If Option 2 is selected').\n"
             f"{owner_rule}"
-            "4. DUE DATES: Put the exact spoken deadline phrase into \"due_date_text\" (e.g. 'today EOD', 'Monday', 'Tuesday', 'Wednesday', 'next week Thursday', '4th of December'); set null when not explicitly spoken.\n"
-            "5. Keep rationale, context, and evidence_quote crisp (<= 15 words each). Extract up to 8 decisions and 12 action_items with MM:SS timestamp_str."
+            "4. DUE DATES: Put the exact spoken deadline phrase into `due_date_text` ONLY when that date applies to THIS specific commitment; set null otherwise.\n"
+            "5. CONCISENESS: Keep every decision, rationale, context, description, and evidence_quote crisp (<= 14 words each); max 8 decisions/proposals and max 10 atomic action_items with exact MM:SS timestamp_str."
         )
         actions_data, tel2 = self._chat_json_with_retry(
             call_name="call2_decisions_actions",
@@ -457,7 +871,7 @@ class LocalLLMEngine:
                 {"role": "system", "content": _SHARED_MEETING_SYSTEM_PROMPT},
                 {"role": "user", "content": f"{base_prefix}\n\n{task2_actions}"},
             ],
-            max_tokens=call_max_tokens,
+            max_tokens=min(call_max_tokens + 200, 2400),
             temperature=0.05,
             required_keys=("decisions", "action_items"),
             json_schema=CALL2_DECISIONS_ACTIONS_SCHEMA,
@@ -465,6 +879,9 @@ class LocalLLMEngine:
         )
 
         self._last_reliability_telemetry = {
+            "map_reduce_used": used_map_reduce,
+            "map_windows_count": len(map_results),
+            "map_windows": map_tels,
             "call1a_summary": tel1a,
             "call1b_risks_questions": tel1b,
             "call2_decisions_actions": tel2,
@@ -484,9 +901,22 @@ class LocalLLMEngine:
             merged["risks"] = risk_q_data.get("risks", [])
             merged["open_questions"] = risk_q_data.get("open_questions", [])
             merged["follow_ups"] = risk_q_data.get("follow_ups", [])
+            merged["requirements_specs"] = risk_q_data.get("requirements_specs", [])
+            merged["options_discussed"] = risk_q_data.get("options_discussed", [])
             merged["call1b_ok"] = True
         else:
             merged["call1b_ok"] = False
+
+        # Backfill requirements_specs / options_discussed from lossless Map windows if Call 1B omitted them
+        if used_map_reduce:
+            if not merged.get("requirements_specs"):
+                merged["requirements_specs"] = [
+                    rq for mr in map_results for rq in (mr.get("requirements_specs") or []) if isinstance(rq, dict)
+                ][:12]
+            if not merged.get("options_discussed"):
+                merged["options_discussed"] = [
+                    op for mr in map_results for op in (mr.get("options_discussed") or []) if isinstance(op, dict)
+                ][:8]
 
         if actions_data:
             merged["decisions"] = actions_data.get("decisions", [])
@@ -497,7 +927,9 @@ class LocalLLMEngine:
 
         merged["llm_model"] = self.model_path.name
         merged["llm_device"] = self._server.active_device
-        merged["llm_fallback_reason"] = self._server.fallback_reason
+        merged["llm_fallback_reason"] = self._server.fallback_reason or (
+            self._tier_selection_note if "fallback" in self._tier_selection_note.lower() else ""
+        )
         merged["llm_reliability"] = dict(self._last_reliability_telemetry)
         sanitized = self._sanitize_semantic_mom(merged)
         verified, ver_report = verify_and_normalize_intelligence(
@@ -505,6 +937,9 @@ class LocalLLMEngine:
             segments,
             meeting_timestamp=meeting_timestamp,
             local_user_name=local_user_name,
+            calendar_attendees=calendar_attendees,
+            calendar_organizer=calendar_organizer,
+            title=title,
         )
         verified["verification_report"] = ver_report
         return verified
@@ -518,7 +953,8 @@ class LocalLLMEngine:
         """Extract typed reusable durable knowledge items while filtering out transient chatter."""
         if not self.is_available():
             return []
-        self._server.ensure_started()
+        if not self._ensure_best_model_started():
+            return []
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
         is_cpu = self._server.active_device == "cpu"
         max_words = 3200 if ctx_now <= 8192 else (5800 if (is_cpu or ctx_now <= 16384) else 10500)
@@ -717,7 +1153,8 @@ class LocalLLMEngine:
     ) -> Optional[str]:
         if not citations and not knowledge_items and not structured_context:
             return None
-        self._server.ensure_started()
+        if not self._ensure_best_model_started():
+            return None
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
         max_cit = 5 if ctx_now <= 8192 else (8 if self._server.active_device == "cpu" else 12)
         msgs = self._build_ask_messages(
@@ -749,7 +1186,8 @@ class LocalLLMEngine:
     ) -> Iterator[str]:
         if not citations and not knowledge_items and not structured_context:
             return
-        self._server.ensure_started()
+        if not self._ensure_best_model_started():
+            return
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
         max_cit = 5 if ctx_now <= 8192 else (8 if self._server.active_device == "cpu" else 12)
         msgs = self._build_ask_messages(

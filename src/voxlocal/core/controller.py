@@ -278,13 +278,14 @@ class AppController(QObject):
         self.meeting_model_manager = MeetingModelManager(models_dir=self.config.models_dir)
         self.knowledge_store = LocalKnowledgeStore(self.db, models_dir=self.config.models_dir)
 
-        # Initialize Local LLM engine lazily (Qwen3.5-4B-Q4_K_M via isolated llama-server.exe)
+        # Initialize Local LLM engine lazily (Qwen3.5-4B / Enterprise 9B via isolated llama-server.exe)
         try:
             from voxlocal.engine.llm_engine import LocalLLMEngine
             self.llm_engine = LocalLLMEngine(
                 model_dir=self.config.meeting_llm_path,
                 device=self.config.llm_device,
                 idle_timeout_sec=int(getattr(self.config, "llm_idle_unload_sec", 300) or 300),
+                model_tier=str(getattr(self.config, "llm_model_tier", "auto") or "auto"),
             )
         except Exception as exc:
             logger.debug("LocalLLMEngine initialization: %s", exc)
@@ -4716,11 +4717,14 @@ class AppController(QObject):
                 brief_summary = ""
                 detailed_summary = ""
                 meeting_purpose = ""
+                business_context = ""
                 overall_outcome = ""
                 topics_json = "[]"
                 key_points_json = "[]"
                 follow_ups_json = "[]"
                 open_questions_json = "[]"
+                requirements_json = "[]"
+                options_json = "[]"
                 llm_model_used = ""
                 llm_device_used = ""
                 llm_fallback_reason = ""
@@ -4785,6 +4789,8 @@ class AppController(QObject):
                         )
                         if self.llm_engine is not None and hasattr(self.llm_engine, "set_preferred_device"):
                             self.llm_engine.set_preferred_device(getattr(self.config, "llm_device", "auto"))
+                        if self.llm_engine is not None and hasattr(self.llm_engine, "set_model_tier"):
+                            self.llm_engine.set_model_tier(getattr(self.config, "llm_model_tier", "auto"))
 
                         local_user_name = self._resolve_local_user_name()
                         analysis = LocalMeetingSummarizer.analyze_full(
@@ -4797,16 +4803,21 @@ class AppController(QObject):
                             meeting_timestamp=meeting_obj.get("created_at") if meeting_obj else None,
                             timezone=(meeting_obj.get("timezone") if meeting_obj else None) or getattr(self.config, "timezone", "local"),
                             local_user_name=local_user_name,
+                            calendar_attendees=str(meeting_obj.get("calendar_attendees") or "") if meeting_obj else "",
+                            calendar_organizer=str(meeting_obj.get("calendar_organizer") or "") if meeting_obj else "",
                         )
                         summary = analysis.get("mom_markdown", analysis.get("summary", ""))
                         brief_summary = str(analysis.get("brief_summary") or "").strip()
                         detailed_summary = str(analysis.get("detailed_summary") or "").strip()
                         meeting_purpose = str(analysis.get("meeting_purpose") or "").strip()
+                        business_context = str(analysis.get("business_context") or "").strip()
                         overall_outcome = str(analysis.get("overall_outcome") or "").strip()
                         topics_json = json.dumps(analysis.get("topics_structured") or [], ensure_ascii=False)
                         key_points_json = json.dumps(analysis.get("key_discussion_points") or [], ensure_ascii=False)
                         follow_ups_json = json.dumps(analysis.get("follow_ups") or [], ensure_ascii=False)
                         open_questions_json = json.dumps(analysis.get("open_questions") or [], ensure_ascii=False)
+                        requirements_json = json.dumps(analysis.get("requirements_specs") or [], ensure_ascii=False)
+                        options_json = json.dumps(analysis.get("options_discussed") or [], ensure_ascii=False)
                         llm_model_used = str(analysis.get("llm_model") or "")
                         llm_device_used = str(analysis.get("llm_device") or "")
                         llm_fallback_reason = str(analysis.get("llm_fallback_reason") or "")
@@ -4847,6 +4858,9 @@ class AppController(QObject):
                                 context=str(act.get("context") or ""),
                                 related_topic=str(act.get("related_topic") or ""),
                                 confirmation_state=str(act.get("confirmation_state") or "confirmed"),
+                                owner_type=str(act.get("owner_type") or ""),
+                                commitment_kind=str(act.get("commitment_kind") or "deliverable"),
+                                condition_text=str(act.get("condition") or ""),
                             )
 
                         for dec in analysis.get("decisions", []):
@@ -4897,6 +4911,7 @@ class AppController(QObject):
                                             mitigation_or_resolution=mit_r,
                                             source_timestamp_sec=float(rk.get("timestamp_sec") or 0.0),
                                             evidence_quote=str(rk.get("evidence_quote") or ""),
+                                            certainty=str(rk.get("certainty") or ""),
                                         )
                             except Exception as rk_exc:
                                 logger.debug("Risk persistence warning: %s", rk_exc)
@@ -5046,11 +5061,14 @@ class AppController(QObject):
                     brief_summary=brief_summary,
                     detailed_summary=detailed_summary,
                     meeting_purpose=meeting_purpose,
+                    business_context=business_context,
                     overall_outcome=overall_outcome,
                     topics_json=topics_json,
                     key_points_json=key_points_json,
                     follow_ups_json=follow_ups_json,
                     open_questions_json=open_questions_json,
+                    requirements_json=requirements_json,
+                    options_json=options_json,
                     llm_model_used=llm_model_used,
                     llm_device_used=llm_device_used,
                     llm_fallback_reason=llm_fallback_reason,
@@ -6056,6 +6074,8 @@ class AppController(QObject):
                 local_name = self._resolve_local_user_name()
                 if self.llm_engine is not None and hasattr(self.llm_engine, "set_preferred_device"):
                     self.llm_engine.set_preferred_device(getattr(self.config, "llm_device", "auto"))
+                if self.llm_engine is not None and hasattr(self.llm_engine, "set_model_tier"):
+                    self.llm_engine.set_model_tier(getattr(self.config, "llm_model_tier", "auto"))
                 analysis = LocalMeetingSummarizer.analyze_full(
                     segs,
                     full_txt,
@@ -6066,6 +6086,8 @@ class AppController(QObject):
                     meeting_timestamp=m_obj.get("created_at"),
                     timezone=m_obj.get("timezone") or getattr(self.config, "timezone", "local"),
                     local_user_name=local_name,
+                    calendar_attendees=str(m_obj.get("calendar_attendees") or ""),
+                    calendar_organizer=str(m_obj.get("calendar_organizer") or ""),
                 )
                 self.db.clear_meeting_outcomes(mid, preserve_completed=True)
                 for act in analysis.get("action_items", []):
@@ -6082,6 +6104,9 @@ class AppController(QObject):
                         context=str(act.get("context") or ""),
                         related_topic=str(act.get("related_topic") or ""),
                         confirmation_state=str(act.get("confirmation_state") or "needs_confirmation"),
+                        owner_type=str(act.get("owner_type") or ""),
+                        commitment_kind=str(act.get("commitment_kind") or "deliverable"),
+                        condition_text=str(act.get("condition") or ""),
                     )
                 for dec in analysis.get("decisions", []):
                     self.db.add_decision(
@@ -6118,6 +6143,7 @@ class AppController(QObject):
                             mitigation_or_resolution=str(rk.get("mitigation") or "").strip(),
                             source_timestamp_sec=float(rk.get("timestamp_sec") or 0.0),
                             evidence_quote=str(rk.get("evidence_quote") or ""),
+                            certainty=str(rk.get("certainty") or ""),
                         )
                 self._safe_emit_finalization_progress("transcribing", "Stage 5/5: Preparing knowledge...")
                 if getattr(self, "knowledge_store", None) is not None:
@@ -6140,11 +6166,14 @@ class AppController(QObject):
                     brief_summary=str(analysis.get("brief_summary") or "").strip(),
                     detailed_summary=str(analysis.get("detailed_summary") or "").strip(),
                     meeting_purpose=str(analysis.get("meeting_purpose") or "").strip(),
+                    business_context=str(analysis.get("business_context") or "").strip(),
                     overall_outcome=str(analysis.get("overall_outcome") or "").strip(),
                     topics_json=json.dumps(analysis.get("topics_structured") or [], ensure_ascii=False),
                     key_points_json=json.dumps(analysis.get("key_discussion_points") or [], ensure_ascii=False),
                     follow_ups_json=json.dumps(analysis.get("follow_ups") or [], ensure_ascii=False),
                     open_questions_json=json.dumps(analysis.get("open_questions") or [], ensure_ascii=False),
+                    requirements_json=json.dumps(analysis.get("requirements_specs") or [], ensure_ascii=False),
+                    options_json=json.dumps(analysis.get("options_discussed") or [], ensure_ascii=False),
                     llm_model_used=str(analysis.get("llm_model") or ""),
                     llm_device_used=str(analysis.get("llm_device") or ""),
                     llm_fallback_reason=str(analysis.get("llm_fallback_reason") or ""),
@@ -6408,12 +6437,28 @@ class AppController(QObject):
         """Return installation & verification status for all 4 Meeting AI models."""
         return self.meeting_model_manager.get_all_statuses()
 
+    def set_llm_model_tier(self, tier: str) -> str:
+        """Persist & apply runtime Local LLM model tier (`auto` | `standard_4b` | `enterprise_9b`)."""
+        norm = str(tier or "auto").strip().lower()
+        if norm not in ("auto", "standard_4b", "enterprise_9b"):
+            norm = "auto"
+        self.config.llm_model_tier = norm
+        self.config.save()
+        note = norm
+        if self.llm_engine is not None and hasattr(self.llm_engine, "set_model_tier"):
+            note = self.llm_engine.set_model_tier(norm)
+        self._safe_emit(self.meeting_models_updated)
+        return note
+
     def download_meeting_model(
         self,
         model_key: str,
         progress_callback: Optional[Callable[[int, str], None]] = None,
     ) -> Tuple[bool, str]:
         ok, msg = self.meeting_model_manager.download_artifact(model_key, progress_callback=progress_callback)
+        if ok and model_key in ("meeting_llm", "meeting_llm_enterprise") and self.llm_engine is not None:
+            if hasattr(self.llm_engine, "set_model_tier"):
+                self.llm_engine.set_model_tier(str(getattr(self.config, "llm_model_tier", "auto") or "auto"))
         self._safe_emit(self.meeting_models_updated)
         return ok, msg
 

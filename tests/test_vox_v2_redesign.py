@@ -439,7 +439,10 @@ def test_v2_ui_widgets_smoke_raw_toggle_fallback_banner_knowledge_and_settings(t
         calendar_manager=None,
     )
     sw = SettingsWorkspaceWidget(dummy_ctrl)
-    assert set(sw._meeting_model_rows.keys()) == {"meeting_asr", "meeting_diarization", "meeting_llm", "meeting_embeddings"}
+    assert {"meeting_asr", "meeting_diarization", "meeting_llm", "meeting_llm_enterprise", "meeting_embeddings"}.issubset(
+        set(sw._meeting_model_rows.keys())
+    )
+    assert hasattr(sw, "combo_llm_tier")
     assert hasattr(sw, "btn_rebuild_knowledge")
     sw.teardown()
     ws.close()

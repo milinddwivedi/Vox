@@ -272,7 +272,7 @@ class EntitlementManager:
     ) -> None:
         self.lock = threading.RLock()
         env_key = os.environ.get("VOX_ENTITLEMENT_PUBLIC_KEY", os.environ.get("VOX_ENTITLEMENT_VERIFY_KEY"))
-        self.verify_key = env_key if env_key else verify_key
+        self.verify_key = env_key if (env_key and verify_key == DEFAULT_ENTITLEMENT_PUBLIC_KEY) else verify_key
 
         if cache_file is None:
             root = get_app_root()

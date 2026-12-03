@@ -82,6 +82,7 @@ class AppConfig:
 
     # Local LLM Engine (Offline Meeting Intelligence, Knowledge & Ask VOX)
     llm_model: str = "Qwen3.5-4B-Q4_K_M.gguf"
+    llm_model_tier: str = "auto"     # auto | standard_4b | enterprise_9b (16 GB+ enterprise laptops)
     llm_enabled: bool = True
     llm_device: str = "auto"         # auto | gpu | cpu
     llm_idle_unload_sec: int = 300

@@ -1817,7 +1817,9 @@ class VoxActionItemMatrixWidget(QFrame):
             meta_host.setLayout(meta_row)
 
             if owner:
-                lbl_owner = QLabel(owner)
+                otype = str(item.get("owner_type") or "").strip().lower()
+                own_lbl_txt = f"{owner} (Team)" if (otype == "team" and "team" not in owner.lower()) else owner
+                lbl_owner = QLabel(own_lbl_txt)
                 lbl_owner.setStyleSheet(
                     f"font-size: 11px; font-weight: 700; color: {t['status_info_text']}; "
                     f"background: {t['status_info_bg']}; border-radius: 6px; padding: 2px 8px;"
@@ -1830,6 +1832,31 @@ class VoxActionItemMatrixWidget(QFrame):
                     f"background: {t['status_neutral_bg']}; border-radius: 6px; padding: 2px 8px;"
                 )
                 meta_row.addWidget(lbl_owner)
+
+            ckind = str(item.get("commitment_kind") or "").strip().lower()
+            if ckind in ("timeline_update", "investigation", "conditional"):
+                ck_label = {
+                    "timeline_update": "Timeline Update",
+                    "investigation": "Investigation",
+                    "conditional": "Conditional",
+                }[ckind]
+                ck_bg = t["status_warning_bg"] if ckind == "conditional" else t["chip_bg"]
+                ck_fg = t["status_warning_text"] if ckind == "conditional" else t["text_secondary"]
+                lbl_ck = QLabel(ck_label)
+                lbl_ck.setStyleSheet(
+                    f"font-size: 10.5px; font-weight: 700; color: {ck_fg}; "
+                    f"background: {ck_bg}; border-radius: 6px; padding: 2px 7px;"
+                )
+                meta_row.addWidget(lbl_ck)
+
+            cond_t = str(item.get("condition") or item.get("condition_text") or "").strip()
+            if cond_t:
+                lbl_cond = QLabel(f"If: {cond_t}")
+                lbl_cond.setStyleSheet(
+                    f"font-size: 10.5px; font-weight: 600; color: {t['status_warning_text']}; "
+                    f"background: {t['status_warning_bg']}; border-radius: 6px; padding: 2px 7px;"
+                )
+                meta_row.addWidget(lbl_cond)
 
             if due:
                 lbl_due = QLabel(f"Due: {due}")
@@ -2223,7 +2250,36 @@ class VoxStructuredDecisionsWidget(QFrame):
             self.cards_layout.addWidget(empty_box)
             return
 
+        confirmed_rows = []
+        provisional_rows = []
         for idx, dec in enumerate(self._decisions):
+            st_eff = str(dec.get("decision_state") or dec.get("status") or "confirmed").strip().lower()
+            if st_eff == "confirmed":
+                confirmed_rows.append((idx, dec))
+            else:
+                provisional_rows.append((idx, dec))
+
+        flat_entries: List[Tuple[str, int, dict]] = []
+        if confirmed_rows and provisional_rows:
+            for pos, (i, d) in enumerate(confirmed_rows):
+                flat_entries.append(("Confirmed Decisions" if pos == 0 else "", i, d))
+            for pos, (i, d) in enumerate(provisional_rows):
+                flat_entries.append(("Proposals & Pending Alignment" if pos == 0 else "", i, d))
+        elif confirmed_rows:
+            for i, d in confirmed_rows:
+                flat_entries.append(("", i, d))
+        else:
+            for pos, (i, d) in enumerate(provisional_rows):
+                flat_entries.append(("Proposals & Pending Alignment" if pos == 0 else "", i, d))
+
+        for grp_title, idx, dec in flat_entries:
+            if grp_title:
+                lbl_grp = QLabel(grp_title.upper())
+                lbl_grp.setStyleSheet(
+                    f"font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; "
+                    f"color: {t['text_muted']}; margin-top: 4px; margin-bottom: 2px; border: none; background: transparent;"
+                )
+                self.cards_layout.addWidget(lbl_grp)
             dec_id = int(dec.get("id") or (idx + 1))
             stat = str(dec.get("status") or "confirmed").strip().lower()
             raw_state = str(dec.get("decision_state") or stat or "confirmed").strip().lower()

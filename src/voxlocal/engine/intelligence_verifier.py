@@ -62,9 +62,65 @@ _CONTEXT_STATEMENT_RE = re.compile(
 _PROVISIONAL_DECISION_RE = re.compile(
     r"\b(?:propose|proposed|tentative|for\s+the\s+pilot|validate\s+(?:that\s+)?with|"
     r"subject\s+to|pending\s+validation|pending\s+confirmation|pending\s+approval|"
-    r"until\s+.+\s+is\s+confirmed|before\s+changing\s+anything|draft)\b",
+    r"until\s+.+\s+is\s+confirmed|before\s+changing\s+anything|draft|"
+    r"thinking\s+(?:of|about)|considering|explore|exploring|option(?:s)?\s+(?:is|are|would|to)|"
+    r"could\s+we|maybe\s+we|might\s+(?:be|want|need|switch|use|try)|"
+    r"check\s+with|discuss\s+(?:this\s+)?with|get\s+back\s+(?:to\s+you|on\s+that)|"
+    r"depends\s+on|if\s+we\s+decide|whether\s+to|look\s+into|looking\s+into|"
+    r"evaluate|evaluating|see\s+if\s+(?:we\s+can|it\s+is|that\s+works)|"
+    r"check\s+if\s+(?:we\s+can|it\s+is|that)|not\s+(?:yet\s+)?final(?:ized)?|"
+    r"still\s+open|to\s+be\s+decided|yet\s+to\s+decide|we\s+could\s+(?:try|switch|use|explore))\b",
     re.IGNORECASE,
 )
+
+_TIMELINE_UPDATE_RE = re.compile(
+    r"\b(?:timeline|eta|estimate|estimated\s+date|delivery\s+date\s+update|"
+    r"share\s+(?:the\s+|a\s+)?timeline|confirm\s+(?:the\s+|a\s+)?timeline|"
+    r"provide\s+(?:the\s+|a\s+)?timeline|give\s+(?:you\s+)?(?:a\s+|the\s+)?timeline|"
+    r"get\s+back\s+(?:to\s+you\s+)?(?:with\s+(?:a\s+|the\s+)?(?:timeline|date|update|estimate))|"
+    r"let\s+you\s+know\s+(?:when|how\s+long|the\s+timeline))\b",
+    re.IGNORECASE,
+)
+
+_INVESTIGATION_ACTION_RE = re.compile(
+    r"\b(?:investigate|check\s+(?:if|whether|with)|explore|verify\s+(?:if|whether)|"
+    r"confirm\s+(?:if|whether)|look\s+into|find\s+out|test\s+(?:if|whether)|"
+    r"see\s+if|evaluate|assess\s+(?:if|whether|feasibility)|review\s+feasibility)\b",
+    re.IGNORECASE,
+)
+
+_CONDITIONAL_ACTION_RE = re.compile(
+    r"\b(?:if\s+(?:we|they|you|the\s+customer)\s+(?:decide|confirm|approve|go\s+with|want)|"
+    r"once\s+(?:approved|confirmed|finalized|decided)|"
+    r"after\s+(?:confirming|approval|finalizing|deciding)|"
+    r"pending\s+(?:approval|confirmation|decision|sign[- ]?off)|"
+    r"depending\s+on|subject\s+to)\b",
+    re.IGNORECASE,
+)
+
+_UNDER_INVESTIGATION_RISK_RE = re.compile(
+    r"\b(?:investigate|check\s+(?:if|whether)|see\s+if|explore\s+(?:if|whether)|"
+    r"verify\s+(?:if|whether)|confirm\s+(?:if|whether)|not\s+sure\s+(?:if|whether)|"
+    r"need(?:s)?\s+to\s+(?:check|verify|investigate|confirm)|under\s+investigation|"
+    r"needs?\s+investigation|to\s+be\s+checked|unclear\s+(?:if|whether))\b",
+    re.IGNORECASE,
+)
+
+_SYSTEM_CONSTRAINT_RE = re.compile(
+    r"\b(?:cannot|can'?t|does\s+not\s+support|doesn'?t\s+support|not\s+supported|"
+    r"character\s+limit|max(?:imum)?\s+(?:length|characters)|fixed\s+format|"
+    r"auto[- ]?generated|not\s+editable|read[- ]?only|hardcoded|"
+    r"system\s+limitation|platform\s+limitation|technical\s+limitation|"
+    r"limitation\s+in|constraint|cannot\s+be\s+(?:changed|edited|modified|duplicated))\b",
+    re.IGNORECASE,
+)
+
+_GENERIC_SPEAKER_RE = re.compile(r"^(?:speaker\s*\d+|participant\s*\d+|unknown\s*speaker)$", re.IGNORECASE)
+
+_PUBLIC_EMAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+    "yahoo.com", "icloud.com", "me.com", "proton.me", "protonmail.com", "aol.com",
+}
 
 _LEAKED_RISK_TAG_RE = re.compile(
     r"(?:RISK\s*Impact\s*:\s*\w+|BLOCKER\s*Impact\s*:\s*\w+|\bRISK\s*:\s*|\bBLOCKER\s*:\s*|Impact\s*:\s*(?:HIGH|MEDIUM|LOW|CRITICAL)\s*)",
@@ -82,16 +138,262 @@ _COLLECTIVE_OR_PASSIVE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TEAM_MENTION_PATTERNS = [
+    (re.compile(r"\b(?:wfx|world\s+fashion\s+exchange)\s*(?:team|side|dev|engineering|support|implementation)?\b", re.IGNORECASE), "WFX Team"),
+    (re.compile(r"\b(?:merchandis(?:ing|er)\s+team|merchandisers)\b", re.IGNORECASE), "Merchandising Team"),
+    (re.compile(r"\b(?:implementation\s+team)\b", re.IGNORECASE), "Implementation Team"),
+    (re.compile(r"\b(?:technical\s+team|tech\s+team|dev(?:elopment)?\s+team|engineering\s+team)\b", re.IGNORECASE), "Technical Team"),
+    (re.compile(r"\b(?:product\s+team)\b", re.IGNORECASE), "Product Team"),
+    (re.compile(r"\b(?:finance\s+team)\b", re.IGNORECASE), "Finance Team"),
+    (re.compile(r"\b(?:wholesale\s+team)\b", re.IGNORECASE), "Wholesale Team"),
+    (re.compile(r"\b(?:design\s+team)\b", re.IGNORECASE), "Design Team"),
+    (re.compile(r"\b(?:customer\s+team|client\s+team|their\s+team|your\s+team)\b", re.IGNORECASE), "Customer Team"),
+    (re.compile(r"\b(?:internal\s+team|our\s+team|our\s+side)\b", re.IGNORECASE), "Internal Team"),
+]
+
+
+def extract_team_hints(
+    segments: Optional[List[Dict[str, Any]]] = None,
+    calendar_attendees: str = "",
+    calendar_organizer: str = "",
+    local_user_name: str = "",
+    title: str = "",
+) -> Dict[str, Any]:
+    """
+    Derive grounded team/organization hints from calendar attendee email domains,
+    meeting title (e.g. 'Strata x WFX'), and transcript mentions.
+    Never invents names — returns only observed organizations/teams.
+    """
+    domains: List[str] = []
+    emails = re.findall(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})", f"{calendar_organizer} {calendar_attendees}")
+    for dom in emails:
+        dlow = dom.lower().strip()
+        if dlow in _PUBLIC_EMAIL_DOMAINS:
+            continue
+        org = dlow.split(".")[0].strip()
+        if org and len(org) >= 2:
+            pretty = org.upper() if len(org) <= 4 else org.capitalize()
+            if pretty not in domains:
+                domains.append(pretty)
+
+    title_orgs: List[str] = []
+    m_pair = re.search(r"\b([A-Za-z][A-Za-z0-9&]{1,18})\s*(?:x|<>|/|vs\.?|&)\s*([A-Za-z][A-Za-z0-9&]{1,18})\b", str(title or ""), re.IGNORECASE)
+    if m_pair:
+        for grp in (m_pair.group(1), m_pair.group(2)):
+            g_clean = grp.strip()
+            if g_clean.lower() not in {"zoom", "teams", "meet", "call", "sync", "meeting", "implementation", "planning", "review"}:
+                pretty = g_clean.upper() if len(g_clean) <= 4 else g_clean.capitalize()
+                if pretty not in title_orgs:
+                    title_orgs.append(pretty)
+
+    transcript_teams: List[str] = []
+    full_blob = " ".join(str(s.get("text") or "") for s in (segments or []))
+    for pat, label in _TEAM_MENTION_PATTERNS:
+        if pat.search(full_blob) and label not in transcript_teams:
+            transcript_teams.append(label)
+
+    known_orgs: List[str] = []
+    for org in domains + title_orgs:
+        if org not in known_orgs:
+            known_orgs.append(org)
+
+    # Identify local org vs external org if organizer domain matches
+    local_org = ""
+    org_emails = re.findall(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})", str(calendar_organizer or ""))
+    if org_emails:
+        od = org_emails[0].lower()
+        if od not in _PUBLIC_EMAIL_DOMAINS:
+            o0 = od.split(".")[0]
+            local_org = o0.upper() if len(o0) <= 4 else o0.capitalize()
+    if not local_org and "WFX Team" in transcript_teams:
+        local_org = "WFX"
+
+    external_orgs = [o for o in known_orgs if o.lower() != local_org.lower()]
+    return {
+        "local_org": local_org,
+        "external_orgs": external_orgs,
+        "known_orgs": known_orgs,
+        "transcript_teams": transcript_teams,
+    }
+
 
 # ---------------------------------------------------------------------------
-# Strict JSON Schemas for llama.cpp grammar-constrained decoding
+# Strict JSON Schemas for llama.cpp grammar-constrained decoding (v2.6.0)
 # ---------------------------------------------------------------------------
+
+MAP_CHUNK_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "topic_heading": {"type": "string"},
+        "business_context": {"type": "string"},
+        "key_facts": {"type": "array", "items": {"type": "string"}},
+        "requirements_specs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "area": {"type": "string"},
+                    "field_label": {"type": "string"},
+                    "current_behavior": {"type": "string"},
+                    "requested_change": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["confirmed", "requested", "proposed", "under_review"],
+                    },
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "evidence_quote": {"type": "string"},
+                },
+                "required": [
+                    "area",
+                    "field_label",
+                    "current_behavior",
+                    "requested_change",
+                    "status",
+                    "timestamp_str",
+                    "evidence_quote",
+                ],
+                "additionalProperties": False,
+            },
+        },
+        "options_discussed": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "option": {"type": "string"},
+                    "description": {"type": "string"},
+                    "considerations": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["proposed", "exploring", "selected", "rejected"],
+                    },
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "evidence_quote": {"type": "string"},
+                },
+                "required": [
+                    "option",
+                    "description",
+                    "considerations",
+                    "status",
+                    "timestamp_str",
+                    "evidence_quote",
+                ],
+                "additionalProperties": False,
+            },
+        },
+        "decisions_or_proposals": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "evidence_quote": {"type": "string"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "speaker": {"type": "string"},
+                    "speaker_modality": {
+                        "type": "string",
+                        "enum": [
+                            "explicitly_agreed",
+                            "customer_request",
+                            "proposed_option",
+                            "exploring",
+                            "conditional",
+                            "rejected",
+                        ],
+                    },
+                    "statement": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["confirmed", "proposed", "under_discussion", "pending_confirmation", "rejected"],
+                    },
+                },
+                "required": ["evidence_quote", "timestamp_str", "speaker", "speaker_modality", "statement", "status"],
+                "additionalProperties": False,
+            },
+        },
+        "commitments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "evidence_quote": {"type": "string"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "commitment_kind": {
+                        "type": "string",
+                        "enum": ["deliverable", "timeline_update", "investigation", "conditional"],
+                    },
+                    "condition": {"type": ["string", "null"]},
+                    "description": {"type": "string"},
+                    "owner": {"type": ["string", "null"]},
+                    "owner_type": {"type": "string", "enum": ["person", "team", "unassigned"]},
+                    "due_date_text": {"type": ["string", "null"]},
+                },
+                "required": [
+                    "evidence_quote",
+                    "timestamp_str",
+                    "commitment_kind",
+                    "condition",
+                    "description",
+                    "owner",
+                    "owner_type",
+                    "due_date_text",
+                ],
+                "additionalProperties": False,
+            },
+        },
+        "risks_and_constraints": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string"},
+                    "certainty": {
+                        "type": "string",
+                        "enum": ["confirmed_blocker", "system_constraint", "potential_risk", "under_investigation"],
+                    },
+                    "impact": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "mitigation": {"type": "string"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "evidence_quote": {"type": "string"},
+                },
+                "required": ["description", "certainty", "impact", "mitigation", "timestamp_str", "evidence_quote"],
+                "additionalProperties": False,
+            },
+        },
+        "open_questions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "asked_by": {"type": "string"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "evidence_quote": {"type": "string"},
+                },
+                "required": ["question", "asked_by", "timestamp_str", "evidence_quote"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": [
+        "topic_heading",
+        "business_context",
+        "key_facts",
+        "requirements_specs",
+        "options_discussed",
+        "decisions_or_proposals",
+        "commitments",
+        "risks_and_constraints",
+        "open_questions",
+    ],
+    "additionalProperties": False,
+}
 
 CALL1A_SUMMARY_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "suggested_title": {"type": "string"},
         "meeting_purpose": {"type": "string"},
+        "business_context": {"type": "string"},
         "overall_outcome": {"type": "string"},
         "brief_summary": {"type": "string"},
         "detailed_summary": {"type": "string"},
@@ -128,6 +430,7 @@ CALL1A_SUMMARY_SCHEMA: Dict[str, Any] = {
     "required": [
         "suggested_title",
         "meeting_purpose",
+        "business_context",
         "overall_outcome",
         "brief_summary",
         "detailed_summary",
@@ -140,27 +443,86 @@ CALL1A_SUMMARY_SCHEMA: Dict[str, Any] = {
 CALL1B_RISKS_QUESTIONS_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "requirements_specs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "area": {"type": "string"},
+                    "field_label": {"type": "string"},
+                    "current_behavior": {"type": "string"},
+                    "requested_change": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["confirmed", "requested", "proposed", "under_review"],
+                    },
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "evidence_quote": {"type": "string"},
+                },
+                "required": [
+                    "area",
+                    "field_label",
+                    "current_behavior",
+                    "requested_change",
+                    "status",
+                    "timestamp_str",
+                    "evidence_quote",
+                ],
+                "additionalProperties": False,
+            },
+        },
+        "options_discussed": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "option": {"type": "string"},
+                    "description": {"type": "string"},
+                    "considerations": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["proposed", "exploring", "selected", "rejected"],
+                    },
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "evidence_quote": {"type": "string"},
+                },
+                "required": [
+                    "option",
+                    "description",
+                    "considerations",
+                    "status",
+                    "timestamp_str",
+                    "evidence_quote",
+                ],
+                "additionalProperties": False,
+            },
+        },
         "risks": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
+                    "evidence_quote": {"type": "string"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "certainty": {
+                        "type": "string",
+                        "enum": ["confirmed_blocker", "system_constraint", "potential_risk", "under_investigation"],
+                    },
                     "type": {"type": "string", "enum": ["risk", "blocker"]},
                     "description": {"type": "string"},
                     "impact": {"type": "string", "enum": ["high", "medium", "low"]},
                     "mitigation": {"type": "string"},
                     "status": {"type": "string", "enum": ["open", "mitigated", "monitoring"]},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
-                    "evidence_quote": {"type": "string"},
                 },
                 "required": [
+                    "evidence_quote",
+                    "timestamp_str",
+                    "certainty",
                     "type",
                     "description",
                     "impact",
                     "mitigation",
                     "status",
-                    "timestamp_str",
-                    "evidence_quote",
                 ],
                 "additionalProperties": False,
             },
@@ -209,7 +571,7 @@ CALL1B_RISKS_QUESTIONS_SCHEMA: Dict[str, Any] = {
             },
         },
     },
-    "required": ["risks", "open_questions", "follow_ups"],
+    "required": ["requirements_specs", "options_discussed", "risks", "open_questions", "follow_ups"],
     "additionalProperties": False,
 }
 
@@ -221,6 +583,21 @@ CALL2_DECISIONS_ACTIONS_SCHEMA: Dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "evidence_quote": {"type": "string"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "speaker": {"type": "string"},
+                    "speaker_modality": {
+                        "type": "string",
+                        "enum": [
+                            "explicitly_agreed",
+                            "customer_request",
+                            "proposed_option",
+                            "exploring",
+                            "conditional",
+                            "rejected",
+                        ],
+                    },
+                    "rationale": {"type": "string"},
                     "decision": {"type": "string"},
                     "status": {
                         "type": "string",
@@ -240,24 +617,21 @@ CALL2_DECISIONS_ACTIONS_SCHEMA: Dict[str, Any] = {
                         "type": "string",
                         "enum": ["new", "repeated", "superseded", "reversed"],
                     },
-                    "speaker": {"type": "string"},
                     "participants": {"type": "array", "items": {"type": "string"}},
                     "context": {"type": "string"},
-                    "rationale": {"type": "string"},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
-                    "evidence_quote": {"type": "string"},
                 },
                 "required": [
+                    "evidence_quote",
+                    "timestamp_str",
+                    "speaker",
+                    "speaker_modality",
+                    "rationale",
                     "decision",
                     "status",
                     "category",
                     "evolution_relationship",
-                    "speaker",
                     "participants",
                     "context",
-                    "rationale",
-                    "timestamp_str",
-                    "evidence_quote",
                 ],
                 "additionalProperties": False,
             },
@@ -267,8 +641,19 @@ CALL2_DECISIONS_ACTIONS_SCHEMA: Dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "evidence_quote": {"type": "string"},
+                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
+                    "commitment_kind": {
+                        "type": "string",
+                        "enum": ["deliverable", "timeline_update", "investigation", "conditional"],
+                    },
+                    "condition": {"type": ["string", "null"]},
                     "description": {"type": "string"},
                     "owner": {"type": ["string", "null"]},
+                    "owner_type": {
+                        "type": "string",
+                        "enum": ["person", "team", "unassigned"],
+                    },
                     "due_date_text": {"type": ["string", "null"]},
                     "priority": {"type": ["string", "null"], "enum": ["High", "Medium", "Low", None]},
                     "confirmation_state": {
@@ -277,19 +662,20 @@ CALL2_DECISIONS_ACTIONS_SCHEMA: Dict[str, Any] = {
                     },
                     "related_topic": {"type": "string"},
                     "context": {"type": "string"},
-                    "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
-                    "evidence_quote": {"type": "string"},
                 },
                 "required": [
+                    "evidence_quote",
+                    "timestamp_str",
+                    "commitment_kind",
+                    "condition",
                     "description",
                     "owner",
+                    "owner_type",
                     "due_date_text",
                     "priority",
                     "confirmation_state",
                     "related_topic",
                     "context",
-                    "timestamp_str",
-                    "evidence_quote",
                 ],
                 "additionalProperties": False,
             },
@@ -694,6 +1080,88 @@ def classify_open_question(item: Any) -> str:
     return "unanswered_question"
 
 
+def _token_jaccard(a: str, b: str) -> float:
+    ta = set(_content_tokens(a))
+    tb = set(_content_tokens(b))
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / float(len(ta | tb))
+
+
+def _resolve_grounded_team_owner(
+    *,
+    owner_s: str,
+    owner_type_hint: str,
+    desc: str,
+    seg_spk: str,
+    seg_txt: str,
+    window_blob: str,
+    team_hints: Dict[str, Any],
+    has_local_mic_turns: bool,
+) -> Tuple[str, str]:
+    """
+    Resolve grounded team-level ownership without inventing ungrounded assignees.
+    Returns (owner_label, owner_type) where owner_type in ('person', 'team', 'unassigned').
+    """
+    local_org = str(team_hints.get("local_org") or "").strip()
+    ext_orgs = list(team_hints.get("external_orgs") or [])
+    ext_org = str(ext_orgs[0]).strip() if ext_orgs else ""
+    transcript_teams = list(team_hints.get("transcript_teams") or [])
+    is_mic = has_local_mic_turns and ("you (mic)" in seg_spk.lower())
+
+    # Never assign generic Speaker N as an action owner — check if team-level grounding exists instead
+    if owner_s and _GENERIC_SPEAKER_RE.match(owner_s):
+        owner_s = ""
+
+    # If LLM explicitly emitted a grounded team name, normalize and keep it
+    if owner_s:
+        low_own = owner_s.lower()
+        is_team_label = (
+            owner_type_hint == "team"
+            or any(k in low_own for k in ("team", "department", "group", "engineering", "support", "merchandising", "customer", "client", "vendor", "wfx"))
+        )
+        if is_team_label:
+            return owner_s, "team"
+        return owner_s, "person"
+
+    # Passive / unattributed phrasing must remain unassigned (preserves strict truthfulness)
+    if _COLLECTIVE_OR_PASSIVE_RE.search(seg_txt) and not any(
+        re.search(pat_s, f"{desc} {window_blob}", re.IGNORECASE)
+        for pat_s in (r"\bwfx\b", r"\bmerchandis", r"\bcustomer\s+team\b", r"\bimplementation\s+team\b", r"\btech(?:nical)?\s+team\b", r"\bdev(?:elopment)?\s+team\b")
+    ):
+        return "", "unassigned"
+
+    # Check explicit functional/org team cues in the local evidence window + description
+    probe_text = f"{desc}\n{window_blob}"
+    for pat, label in _TEAM_MENTION_PATTERNS:
+        if pat.search(probe_text):
+            if label == "Internal Team" and local_org:
+                return f"{local_org} Team", "team"
+            if label == "Customer Team" and ext_org:
+                return f"{ext_org} Team", "team"
+            if label == "Internal Team" and not local_org:
+                continue
+            return label, "team"
+
+    # Check explicit org names mentioned in the evidence window (only when calendar/title grounded)
+    for org in [o for o in ([local_org] + ext_orgs) if o]:
+        if re.search(rf"\b{re.escape(org)}\b", probe_text, re.IGNORECASE):
+            return f"{org} Team", "team"
+
+    # Collective 'we' commitment with known calendar/org side distinction (never on single-person 'I will' by remote speaker)
+    if re.search(r"\b(?:we'?ll|we\s+will|we\s+can|we\s+need\s+to\s+(?:check|investigate|discuss|confirm|share|update|provide))\b", seg_txt, re.IGNORECASE):
+        if is_mic and local_org:
+            return f"{local_org} Team", "team"
+        if (not is_mic) and ext_org and re.search(r"\b(?:internally|our\s+side|with\s+our|merchandising|management|design)\b", seg_txt, re.IGNORECASE):
+            return f"{ext_org} Team", "team"
+        if (not is_mic) and local_org and "wfx" in seg_txt.lower():
+            return f"{local_org} Team", "team"
+        if "WFX Team" in transcript_teams and is_mic:
+            return "WFX Team", "team"
+
+    return "", "unassigned"
+
+
 def verify_and_normalize_intelligence(
     data: Dict[str, Any],
     segments: List[Dict[str, Any]],
@@ -701,6 +1169,9 @@ def verify_and_normalize_intelligence(
     meeting_timestamp: Optional[str] = None,
     timezone: Optional[str] = None,
     local_user_name: str = "",
+    calendar_attendees: str = "",
+    calendar_organizer: str = "",
+    title: str = "",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Validate & verify extracted intelligence against real transcript evidence.
@@ -713,7 +1184,11 @@ def verify_and_normalize_intelligence(
         "dropped_open_questions": 0,
         "owner_downgrades": 0,
         "owner_self_resolved": 0,
+        "owner_team_resolved": 0,
         "decision_downgrades": 0,
+        "deadline_guards": 0,
+        "risk_certainty_adjustments": 0,
+        "followups_deduped": 0,
         "timestamp_snaps": 0,
         "risks_cleaned": 0,
     }
@@ -721,6 +1196,14 @@ def verify_and_normalize_intelligence(
     self_owner_label = str(local_user_name or "").strip()
     if not self_owner_label or self_owner_label.lower() in ("guest", "guest user", "user"):
         self_owner_label = "You (Mic)"
+
+    team_hints = extract_team_hints(
+        segments=segs,
+        calendar_attendees=calendar_attendees,
+        calendar_organizer=calendar_organizer,
+        local_user_name=local_user_name,
+        title=title or str(out.get("suggested_title") or ""),
+    )
 
     # 1. Verify Open Questions
     raw_oqs = list(out.get("open_questions") or [])
@@ -763,10 +1246,11 @@ def verify_and_normalize_intelligence(
         report["verified_claims"] += 1
     out["open_questions"] = clean_oqs
 
-    # 2. Verify & Clean Risks / Blockers (atomic records, zero fused RISKImpact labels)
+    # 2. Verify & Clean Risks / Blockers (atomic records + certainty classification)
     raw_risks = list(out.get("risks") or [])
     clean_risks: List[Dict[str, Any]] = []
     seen_risk: set[str] = set()
+    valid_certainties = ("confirmed_blocker", "system_constraint", "potential_risk", "under_investigation")
     for r in raw_risks:
         if not isinstance(r, dict):
             continue
@@ -789,6 +1273,29 @@ def verify_and_normalize_intelligence(
         rtype = str(r.get("type") or r.get("item_type") or "risk").strip().lower()
         if rtype not in ("risk", "blocker"):
             rtype = "blocker" if "block" in cleaned_desc.lower() else "risk"
+
+        # Risk certainty verification (prevent unverified investigations from being labeled confirmed blockers)
+        raw_cert = str(r.get("certainty") or "").strip().lower()
+        risk_probe = f"{cleaned_desc} {ev_r} {seg_txt}"
+        if _UNDER_INVESTIGATION_RISK_RE.search(risk_probe):
+            certainty = "under_investigation"
+            if rtype == "blocker":
+                rtype = "risk"
+                report["risk_certainty_adjustments"] += 1
+            elif raw_cert != "under_investigation":
+                report["risk_certainty_adjustments"] += 1
+        elif raw_cert in valid_certainties:
+            certainty = raw_cert
+            if certainty == "under_investigation" and rtype == "blocker":
+                rtype = "risk"
+                report["risk_certainty_adjustments"] += 1
+        elif rtype == "blocker":
+            certainty = "confirmed_blocker"
+        elif _SYSTEM_CONSTRAINT_RE.search(risk_probe):
+            certainty = "system_constraint"
+        else:
+            certainty = "potential_risk"
+
         impact = str(r.get("impact") or r.get("severity") or "medium").strip().lower()
         if impact not in ("high", "medium", "low", "critical"):
             impact = "medium"
@@ -801,6 +1308,7 @@ def verify_and_normalize_intelligence(
         clean_risks.append({
             "type": rtype,
             "item_type": rtype,
+            "certainty": certainty,
             "risk": cleaned_desc,
             "description": cleaned_desc,
             "impact": impact,
@@ -815,10 +1323,87 @@ def verify_and_normalize_intelligence(
         report["verified_claims"] += 1
     out["risks"] = clean_risks
 
-    # 3. Verify Action Items (strict owner attribution & deadline resolution)
+    # 2B. Verify Requirements / Spec Changes (preserves Field Label vs Displayed Value distinction)
+    raw_reqs = list(out.get("requirements_specs") or [])
+    clean_reqs: List[Dict[str, Any]] = []
+    seen_req: set[str] = set()
+    valid_req_statuses = ("confirmed", "requested", "proposed", "under_review")
+    for rq in raw_reqs:
+        if not isinstance(rq, dict):
+            continue
+        area = clean_user_facing_text(str(rq.get("area") or "").strip())
+        field_lbl = clean_user_facing_text(str(rq.get("field_label") or "").strip())
+        cur_beh = clean_user_facing_text(str(rq.get("current_behavior") or "").strip())
+        req_chg = clean_user_facing_text(str(rq.get("requested_change") or "").strip())
+        if not req_chg or is_greeting_or_chatter(req_chg):
+            continue
+        norm_rq = " ".join(f"{area} {field_lbl} {req_chg}".lower().split())
+        if norm_rq in seen_req:
+            continue
+        seen_req.add(norm_rq)
+        ev_rq = str(rq.get("evidence_quote") or req_chg).strip()
+        _, seg_sec, seg_spk, seg_txt = _match_segment(segs, ev_rq, str(rq.get("timestamp_str") or ""))
+        ts_clean = _fmt_mmss(seg_sec) if segs else str(rq.get("timestamp_str") or "00:00")
+        rq_stat = str(rq.get("status") or "requested").strip().lower()
+        if rq_stat not in valid_req_statuses:
+            rq_stat = "requested"
+        if rq_stat == "confirmed" and _PROVISIONAL_DECISION_RE.search(f"{req_chg} {ev_rq} {seg_txt}"):
+            rq_stat = "proposed"
+        clean_reqs.append({
+            "area": area or "General",
+            "field_label": field_lbl or "—",
+            "current_behavior": cur_beh,
+            "requested_change": req_chg,
+            "status": rq_stat,
+            "timestamp_str": ts_clean,
+            "timestamp_sec": seg_sec,
+            "evidence_quote": str(rq.get("evidence_quote") or seg_txt or "").strip()[:220],
+        })
+        report["verified_claims"] += 1
+    out["requirements_specs"] = clean_reqs
+
+    # 2C. Verify Options & Trade-offs
+    raw_opts = list(out.get("options_discussed") or [])
+    clean_opts: List[Dict[str, Any]] = []
+    seen_opt: set[str] = set()
+    valid_opt_statuses = ("proposed", "exploring", "selected", "rejected")
+    for op in raw_opts:
+        if not isinstance(op, dict):
+            continue
+        opt_name = clean_user_facing_text(str(op.get("option") or "").strip())
+        opt_desc = clean_user_facing_text(str(op.get("description") or "").strip())
+        opt_cons = clean_user_facing_text(str(op.get("considerations") or "").strip())
+        if not (opt_name or opt_desc) or is_greeting_or_chatter(opt_name or opt_desc):
+            continue
+        norm_op = " ".join(f"{opt_name} {opt_desc}".lower().split())
+        if norm_op in seen_opt:
+            continue
+        seen_opt.add(norm_op)
+        ev_op = str(op.get("evidence_quote") or opt_desc or opt_name).strip()
+        _, seg_sec, _, seg_txt = _match_segment(segs, ev_op, str(op.get("timestamp_str") or ""))
+        ts_clean = _fmt_mmss(seg_sec) if segs else str(op.get("timestamp_str") or "00:00")
+        op_stat = str(op.get("status") or "exploring").strip().lower()
+        if op_stat not in valid_opt_statuses:
+            op_stat = "exploring"
+        if op_stat == "selected" and _PROVISIONAL_DECISION_RE.search(f"{opt_desc} {ev_op} {seg_txt}"):
+            op_stat = "exploring"
+        clean_opts.append({
+            "option": opt_name or "Option",
+            "description": opt_desc,
+            "considerations": opt_cons,
+            "status": op_stat,
+            "timestamp_str": ts_clean,
+            "timestamp_sec": seg_sec,
+            "evidence_quote": str(op.get("evidence_quote") or seg_txt or "").strip()[:220],
+        })
+        report["verified_claims"] += 1
+    out["options_discussed"] = clean_opts
+
+    # 3. Verify Action Items (strict owner attribution, team grounding, commitment kind & deadline guard)
     raw_actions = list(out.get("action_items") or [])
     clean_actions: List[Dict[str, Any]] = []
     seen_act: set[str] = set()
+    valid_ckinds = ("deliverable", "timeline_update", "investigation", "conditional")
     for a in raw_actions:
         if not isinstance(a, dict):
             continue
@@ -858,8 +1443,16 @@ def verify_and_normalize_intelligence(
         )
 
         # Owner verification guard against evidence
-        if owner_s:
-            # Passive/collective language without a clear first-person commitment should NOT keep a guessed owner
+        owner_type_hint = str(a.get("owner_type") or "").strip().lower()
+        explicit_team_owner = bool(
+            owner_s
+            and (
+                owner_type_hint == "team"
+                or any(k in owner_s.lower() for k in ("team", "department", "merchandising", "wfx", "customer", "client"))
+            )
+        )
+        if owner_s and not explicit_team_owner:
+            # Passive/collective language without a clear first-person commitment should NOT keep a guessed person owner
             if _COLLECTIVE_OR_PASSIVE_RE.search(seg_txt) and not _EXPLICIT_SELF_COMMIT_RE.search(window_blob):
                 owner_s = ""
                 report["owner_downgrades"] += 1
@@ -882,14 +1475,79 @@ def verify_and_normalize_intelligence(
                     report["owner_downgrades"] += 1
                 else:
                     report["owner_self_resolved"] += 1
-        elif has_local_mic_turns and _EXPLICIT_SELF_COMMIT_RE.search(seg_txt) and "you (mic)" in seg_spk.lower() and "we'll" not in seg_txt.lower():
+        elif (not owner_s) and has_local_mic_turns and _EXPLICIT_SELF_COMMIT_RE.search(seg_txt) and "you (mic)" in seg_spk.lower() and "we'll" not in seg_txt.lower():
             owner_s = self_owner_label
             report["owner_self_resolved"] += 1
+
+        # Grounded team-level fallback (replaces generic Speaker N or team-attributed 'we' without violating muted-user/passive guards)
+        prev_owner = owner_s
+        owner_s, owner_type = _resolve_grounded_team_owner(
+            owner_s=owner_s,
+            owner_type_hint=owner_type_hint,
+            desc=desc,
+            seg_spk=seg_spk,
+            seg_txt=seg_txt,
+            window_blob=window_blob,
+            team_hints=team_hints,
+            has_local_mic_turns=has_local_mic_turns,
+        )
+        if owner_type == "team" and not prev_owner:
+            report["owner_team_resolved"] += 1
+
+        # Commitment kind & condition classification
+        raw_ckind = str(a.get("commitment_kind") or "").strip().lower()
+        cond_val = str(a.get("condition") or "").strip()
+        if cond_val.lower() in _NULL_TOKENS:
+            cond_val = ""
+
+        ev_plus_seg = f"{ev_a} {seg_txt}"
+        if raw_ckind in valid_ckinds:
+            commitment_kind = raw_ckind
+        elif _TIMELINE_UPDATE_RE.search(desc):
+            commitment_kind = "timeline_update"
+        elif _CONDITIONAL_ACTION_RE.search(f"{desc} {ev_plus_seg}"):
+            commitment_kind = "conditional"
+        elif _INVESTIGATION_ACTION_RE.search(desc):
+            commitment_kind = "investigation"
+        else:
+            commitment_kind = "deliverable"
+
+        if commitment_kind == "deliverable" and _TIMELINE_UPDATE_RE.search(desc):
+            commitment_kind = "timeline_update"
+        elif commitment_kind == "deliverable" and _CONDITIONAL_ACTION_RE.search(desc):
+            commitment_kind = "conditional"
+        elif commitment_kind == "deliverable" and _INVESTIGATION_ACTION_RE.search(desc):
+            commitment_kind = "investigation"
+
+        if commitment_kind == "conditional" and not cond_val:
+            m_cond = _CONDITIONAL_ACTION_RE.search(f"{desc} {ev_plus_seg}")
+            if m_cond:
+                cond_val = m_cond.group(0).strip()
 
         raw_due = a.get("due_date_text") or a.get("due_date")
         due_s = str(raw_due).strip() if raw_due is not None else ""
         if due_s.lower() in _NULL_TOKENS:
             due_s = ""
+
+        # Timeline-vs-Delivery Deadline Guard:
+        # If the task is a build/change deliverable (not a timeline update), but the evidence quote
+        # ONLY talks about providing a timeline/estimate by that date, do NOT attach the timeline-update
+        # date as the delivery deadline of the engineering/build task!
+        ctx_str = str(a.get("context") or "").strip()
+        if (
+            due_s
+            and commitment_kind == "deliverable"
+            and not _TIMELINE_UPDATE_RE.search(desc)
+            and _TIMELINE_UPDATE_RE.search(ev_plus_seg)
+            and not re.search(r"\b(?:deliver|complete|deploy|finish|release|ship|go\s+live|launch)\s+by\b", ev_plus_seg, re.IGNORECASE)
+        ):
+            due_res_note = resolve_deadline_expression(due_s, meeting_timestamp=meeting_timestamp, timezone=timezone)
+            ref_dt = due_res_note.get("resolved_date") or due_s
+            note_add = f"Timeline update targeted for {ref_dt}; final delivery date TBD."
+            ctx_str = f"{ctx_str} ({note_add})".strip() if ctx_str else note_add
+            due_s = ""
+            report["deadline_guards"] += 1
+
         due_res = resolve_deadline_expression(due_s, meeting_timestamp=meeting_timestamp, timezone=timezone) if due_s else {}
         resolved_due = due_res.get("resolved_date") or (due_s if due_s else None)
 
@@ -900,12 +1558,17 @@ def verify_and_normalize_intelligence(
         ctype = str(a.get("confirmation_state") or a.get("commitment_type") or "").strip().lower()
         if not owner_s:
             ctype = "needs_confirmation"
+        elif commitment_kind == "conditional":
+            ctype = "needs_confirmation"
         elif ctype not in ("confirmed_commitment", "suggested_action", "needs_confirmation"):
             ctype = "confirmed_commitment"
 
         clean_actions.append({
             "description": desc,
             "owner": owner_s if owner_s else None,
+            "owner_type": owner_type,
+            "commitment_kind": commitment_kind,
+            "condition": cond_val or None,
             "due_date": resolved_due,
             "due_date_text": due_s or None,
             "due_date_resolution": due_res if due_res else "",
@@ -913,7 +1576,7 @@ def verify_and_normalize_intelligence(
             "commitment_type": ctype,
             "confirmation_state": ctype,
             "related_topic": str(a.get("related_topic") or "").strip(),
-            "context": str(a.get("context") or "").strip(),
+            "context": ctx_str,
             "timestamp_str": ts_clean,
             "timestamp_sec": seg_sec,
             "evidence_quote": str(a.get("evidence_quote") or seg_txt or "").strip()[:220],
@@ -922,7 +1585,7 @@ def verify_and_normalize_intelligence(
         report["verified_claims"] += 1
     out["action_items"] = clean_actions
 
-    # 4. Verify Decisions (status truthfulness vs provisional proposals)
+    # 4. Verify Decisions (Chain-of-Fields speaker_modality + expanded provisional hedging guard)
     raw_decs = list(out.get("decisions") or [])
     clean_decs: List[Dict[str, Any]] = []
     seen_dec: set[str] = set()
@@ -945,17 +1608,37 @@ def verify_and_normalize_intelligence(
         if ts_clean != str(d.get("timestamp_str") or ""):
             report["timestamp_snaps"] += 1
 
-        window_blob = " ".join(
-            str(segs[j].get("text") or "")
-            for j in range(max(0, seg_idx - 1), min(len(segs), seg_idx + 2))
-        ) if seg_idx >= 0 else f"{dec_txt} {ev_d}"
+        # Scope hedging check to the matched segment (+ immediate reply within 12s, never unrelated segments minutes away)
+        dec_window_parts = [dec_txt, ev_d]
+        if seg_idx >= 0:
+            dec_window_parts.append(seg_txt)
+            cur_end = float(segs[seg_idx].get("end_time") or seg_sec)
+            if (seg_idx + 1) < len(segs):
+                nxt_start = float(segs[seg_idx + 1].get("start_time") or seg_sec)
+                if abs(nxt_start - cur_end) <= 12.0:
+                    dec_window_parts.append(str(segs[seg_idx + 1].get("text") or ""))
+        full_dec_probe = " ".join(p for p in dec_window_parts if p)
 
         stat = str(d.get("status") or "confirmed").strip().lower()
         if stat not in valid_states:
             stat = "confirmed"
-        if stat == "confirmed" and _PROVISIONAL_DECISION_RE.search(window_blob):
-            if "until" in window_blob.lower() or "confirm" in window_blob.lower() or "validate" in window_blob.lower():
+        modality = str(d.get("speaker_modality") or "").strip().lower()
+
+        # Chain-of-Fields modality enforcement: non-agreed modalities cannot remain 'confirmed'
+        if stat == "confirmed" and modality in ("proposed_option", "exploring", "customer_request", "conditional"):
+            if modality == "conditional":
                 stat = "pending_confirmation"
+            elif modality == "exploring":
+                stat = "under_discussion"
+            else:
+                stat = "proposed"
+            report["decision_downgrades"] += 1
+        elif stat == "confirmed" and _PROVISIONAL_DECISION_RE.search(full_dec_probe):
+            low_p = full_dec_probe.lower()
+            if any(k in low_p for k in ("until", "confirm", "validate", "approval", "depends on", "if we decide", "check with")):
+                stat = "pending_confirmation"
+            elif any(k in low_p for k in ("explore", "exploring", "thinking of", "considering", "look into", "evaluate")):
+                stat = "under_discussion"
             else:
                 stat = "proposed"
             report["decision_downgrades"] += 1
@@ -974,6 +1657,7 @@ def verify_and_normalize_intelligence(
             "decision": dec_txt,
             "status": stat,
             "decision_state": stat,
+            "speaker_modality": modality or ("explicitly_agreed" if stat == "confirmed" else "proposed_option"),
             "category": cat,
             "evolution_relationship": evo,
             "speaker": spk or seg_spk,
@@ -987,20 +1671,34 @@ def verify_and_normalize_intelligence(
         report["verified_claims"] += 1
     out["decisions"] = clean_decs
 
-    # 5. Snap timestamps for follow_ups / key_discussion_points / topics
+    # 5. Snap timestamps for follow_ups & deduplicate against action_items
     clean_fus: List[Dict[str, Any]] = []
+    seen_fu: set[str] = set()
+    act_descs = [a["description"] for a in clean_actions]
     for f in list(out.get("follow_ups") or []):
         if not isinstance(f, dict) or not str(f.get("item") or "").strip():
             continue
+        item_txt = str(f.get("item")).strip()
+        norm_fu = " ".join(item_txt.lower().split())
+        if norm_fu in seen_fu:
+            continue
+        # Suppress duplicate follow-ups that already appear verbatim or near-identically in action_items
+        if any(
+            norm_fu == " ".join(ad.lower().split()) or _token_jaccard(item_txt, ad) >= 0.62
+            for ad in act_descs
+        ):
+            report["followups_deduped"] += 1
+            continue
+        seen_fu.add(norm_fu)
         raw_own = f.get("owner")
         own_s = str(raw_own).strip() if raw_own is not None else ""
-        if own_s.lower() in _NULL_TOKENS:
+        if own_s.lower() in _NULL_TOKENS or _GENERIC_SPEAKER_RE.match(own_s):
             own_s = ""
         elif own_s.lower() in ("you", "you (mic)"):
             own_s = self_owner_label
-        _, seg_sec, _, seg_txt = _match_segment(segs, str(f.get("evidence_quote") or f.get("item") or ""), str(f.get("timestamp_str") or ""))
+        _, seg_sec, _, seg_txt = _match_segment(segs, str(f.get("evidence_quote") or item_txt), str(f.get("timestamp_str") or ""))
         clean_fus.append({
-            "item": str(f.get("item")).strip(),
+            "item": item_txt,
             "category": str(f.get("category") or "pending_confirmation").strip(),
             "owner": own_s if own_s else None,
             "timestamp_str": _fmt_mmss(seg_sec) if segs else str(f.get("timestamp_str") or "00:00"),
@@ -1010,7 +1708,7 @@ def verify_and_normalize_intelligence(
     out["follow_ups"] = clean_fus
 
     # 6. Sanitize Key Discussion Points, Topics & Executive/Detailed Summaries (zero greetings/timestamps in prose)
-    for sum_k in ("suggested_title", "brief_summary", "detailed_summary", "executive_summary", "meeting_purpose", "overall_outcome"):
+    for sum_k in ("suggested_title", "brief_summary", "detailed_summary", "executive_summary", "meeting_purpose", "business_context", "overall_outcome"):
         if sum_k in out and isinstance(out[sum_k], str) and out[sum_k].strip():
             out[sum_k] = clean_user_facing_text(out[sum_k])
 
@@ -1043,5 +1741,6 @@ def verify_and_normalize_intelligence(
     if "topics" in out:
         out["topics"] = clean_topics
 
+    out["team_hints"] = team_hints
     out["verification_report"] = report
     return out, report
