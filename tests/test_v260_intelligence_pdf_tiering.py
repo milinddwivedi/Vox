@@ -595,3 +595,77 @@ def test_09_map_digest_formats_all_structured_sections() -> None:
     assert "WINDOW 1 (00:00–12:00)" in digest
     assert "Cut Ticket Layout" in digest
     assert "Supplier ref number" in digest
+
+
+def test_10_summary_browsers_zero_blank_scroll_gap_on_hidden_load_and_mode_switch(qtbot) -> None:
+    """Loading rich meeting data before show() and switching Brief <-> Detailed must never produce blank scroll gaps."""
+    from PyQt6.QtWidgets import QApplication
+    from voxlocal.ui.meeting_studio import VoxSummaryDeliverablesTab
+
+    m = _rich_v260_meeting()
+    # Add rich multi-bullet takeaways, topics, and questions to stress wrapping
+    m["key_points_json"] = json.dumps([
+        {"topic": f"Takeaway Topic {i}", "summary": f"Detailed business requirement explanation number {i} covering external merchandising workflows and factory cut ticket readability."}
+        for i in range(1, 7)
+    ])
+    m["topics_json"] = json.dumps([
+        {
+            "title": f"Discussion Topic {i}",
+            "summary": f"Synthesis for topic {i} explaining system limitations and customer needs.",
+            "details": [f"Bullet detail {j} for topic {i} with concrete field specifications." for j in range(1, 5)],
+            "timestamp_str": f"0{i}:15",
+        }
+        for i in range(1, 5)
+    ])
+    m["open_questions_json"] = json.dumps([
+        {"question": f"Open unresolved confirmation question {i} regarding article coding and export workflow?"}
+        for i in range(1, 5)
+    ])
+
+    tab = VoxSummaryDeliverablesTab(theme="light")
+    qtbot.addWidget(tab)
+    # Critical order: load data BEFORE resize/show (reproduces real NotetakerPage startup!)
+    tab.load_meeting_data(m)
+    tab.resize(780, 720)
+    tab.show()
+    for _ in range(5):
+        QApplication.processEvents()
+
+    def _assert_no_blank_gaps() -> None:
+        for br in (
+            tab.summary_browser,
+            tab.takeaways_browser,
+            tab.topics_browser,
+            tab.requirements_browser,
+            tab.options_browser,
+            tab.followups_browser,
+            tab.risks_browser,
+            tab.questions_browser,
+        ):
+            if not br.isVisible():
+                continue
+            vp_w = br.viewport().width()
+            assert vp_w >= 200
+            probe_doc = br.document().clone()
+            probe_doc.setTextWidth(float(vp_w))
+            true_h = int(probe_doc.size().height()) + 12
+            # Must stay tightly fitted to true wrapped height (never 1000s of px blank space!)
+            assert br.height() <= max(true_h + 28, 72), (
+                f"Blank vertical gap detected: br.height()={br.height()} vs true_h={true_h} at vp_w={vp_w}"
+            )
+            assert br.height() >= min(true_h - 4, 38)
+
+    _assert_no_blank_gaps()
+    tab._on_detail_mode_changed("detailed")
+    for _ in range(5):
+        QApplication.processEvents()
+    _assert_no_blank_gaps()
+    tab.resize(1120, 760)
+    for _ in range(5):
+        QApplication.processEvents()
+    _assert_no_blank_gaps()
+    tab._on_detail_mode_changed("brief")
+    for _ in range(5):
+        QApplication.processEvents()
+    _assert_no_blank_gaps()
+

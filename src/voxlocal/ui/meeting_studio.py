@@ -2043,17 +2043,80 @@ def _parse_timestamp_to_seconds(ts_str: str) -> float:
     return parse_timestamp_seconds(ts_str)
 
 
-def _fit_browser_height(browser: QTextBrowser, min_h: int = 44) -> None:
-    """Resize a QTextBrowser cleanly to its content height so outer scrolling never traps."""
+def _resolve_browser_fit_width(browser: QTextBrowser, width_hint: int = 0) -> int:
+    """Resolve a realistic wrap width (>= 180 px) so hidden/unlaid-out QTextBrowsers never wrap at 0 px."""
+    if width_hint >= 180:
+        return int(width_hint)
+    vp = browser.viewport()
+    if vp is not None and browser.isVisible() and vp.width() >= 180:
+        return int(vp.width())
+    # Walk up ancestors to borrow the live QScrollArea viewport width (minus unified card padding)
+    anc = browser.parentWidget()
+    while anc is not None:
+        if isinstance(anc, QScrollArea) and anc.viewport() is not None and anc.viewport().width() >= 240:
+            return max(180, int(anc.viewport().width()) - 56)
+        if anc.isVisible() and anc.width() >= 260:
+            w_cand = int(anc.width()) - 56
+            if w_cand >= 180:
+                return w_cand
+        anc = anc.parentWidget()
+    if vp is not None and vp.width() >= 180:
+        return int(vp.width())
+    return 580
+
+
+def _fit_browser_height(browser: QTextBrowser, min_h: int = 44, width_hint: int = 0) -> None:
+    """Resize a QTextBrowser cleanly to its content height so outer scrolling never traps or leaves blank gaps."""
     doc = browser.document()
     if doc is None:
         return
-    w = browser.viewport().width() if browser.viewport() else 0
-    if w > 80:
-        doc.setTextWidth(float(w))
-    h = int(doc.size().height()) + 14
-    browser.setMinimumHeight(max(min_h, h))
-    browser.setMaximumHeight(max(min_h, h + 6))
+    eff_w = _resolve_browser_fit_width(browser, width_hint=width_hint)
+    doc.setTextWidth(float(eff_w))
+    raw_h = doc.size().height()
+    h = max(int(min_h), int(raw_h + 0.999) + 12)
+    if hasattr(browser, "_min_fit_height"):
+        browser._min_fit_height = int(min_h)
+    if hasattr(browser, "_last_fit_width"):
+        browser._last_fit_width = int(eff_w)
+    if browser.minimumHeight() != h or browser.maximumHeight() != (h + 4):
+        browser.setMinimumHeight(h)
+        browser.setMaximumHeight(h + 4)
+        browser.updateGeometry()
+
+
+class _AutoFitTextBrowser(QTextBrowser):
+    """QTextBrowser that automatically refits height on show/resize so zero blank scroll gaps occur."""
+
+    def __init__(self, parent: Optional[QWidget] = None, min_fit_height: int = 44) -> None:
+        super().__init__(parent)
+        self._min_fit_height: int = int(min_fit_height)
+        self._last_fit_width: int = -1
+
+    def refit_height(self, min_h: Optional[int] = None, width_hint: int = 0) -> None:
+        mh = self._min_fit_height if min_h is None else int(min_h)
+        _fit_browser_height(self, min_h=mh, width_hint=width_hint)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._deferred_refit)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        vp = self.viewport()
+        w = vp.width() if vp is not None else 0
+        if w >= 180 and abs(w - self._last_fit_width) >= 2:
+            _fit_browser_height(self, min_h=self._min_fit_height, width_hint=w)
+
+    def _deferred_refit(self) -> None:
+        try:
+            if not self.isVisible():
+                return
+            vp = self.viewport()
+            w = vp.width() if vp is not None else 0
+            if w >= 180:
+                _fit_browser_height(self, min_h=self._min_fit_height, width_hint=w)
+        except RuntimeError:
+            pass
 
 
 def _format_ask_answer_html(
@@ -2190,7 +2253,7 @@ class VoxSummaryDeliverablesTab(QWidget):
         self.load_meeting_data(m, engine=self.engine)
 
     def _make_html_browser(self, placeholder: str = "", min_h: int = 44) -> QTextBrowser:
-        b = QTextBrowser()
+        b = _AutoFitTextBrowser(min_fit_height=min_h)
         b.setFrameShape(QFrame.Shape.NoFrame)
         b.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         b.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -2616,11 +2679,57 @@ class VoxSummaryDeliverablesTab(QWidget):
         elif raw.startswith(("http://", "https://")):
             QDesktopServices.openUrl(url)
 
+    def _refit_all_browsers(self) -> None:
+        """Re-fit every embedded summary QTextBrowser to the live scroll viewport width (eliminates blank scroll gaps)."""
+        try:
+            scroll_w = 0
+            if hasattr(self, "summary_scroll") and self.summary_scroll.viewport() is not None:
+                vp_w = self.summary_scroll.viewport().width()
+                if vp_w >= 240:
+                    scroll_w = max(180, vp_w - 56)
+            browsers: List[Tuple[str, int]] = [
+                ("overview_browser", 56),
+                ("summary_browser", 60),
+                ("takeaways_browser", 38),
+                ("topics_browser", 38),
+                ("requirements_browser", 38),
+                ("options_browser", 38),
+                ("followups_browser", 38),
+                ("risks_browser", 38),
+                ("questions_browser", 38),
+            ]
+            for attr, mh in browsers:
+                br = getattr(self, attr, None)
+                if br is not None:
+                    w_hint = br.viewport().width() if (br.isVisible() and br.viewport() is not None and br.viewport().width() >= 180) else scroll_w
+                    _fit_browser_height(br, min_h=mh, width_hint=w_hint)
+            for _owner, _plain, pcard in getattr(self, "_participant_cards", []):
+                if pcard is not None:
+                    for child_br in pcard.findChildren(QTextBrowser):
+                        w_hint = child_br.viewport().width() if (child_br.isVisible() and child_br.viewport() is not None and child_br.viewport().width() >= 180) else scroll_w
+                        _fit_browser_height(child_br, min_h=36, width_hint=w_hint)
+            if hasattr(self, "unified_doc_card"):
+                self.unified_doc_card.updateGeometry()
+            if hasattr(self, "summary_container"):
+                self.summary_container.updateGeometry()
+        except RuntimeError:
+            pass
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._refit_all_browsers)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._refit_all_browsers()
+
     def _on_detail_mode_changed(self, mode: str) -> None:
         self._detail_mode = "detailed" if str(mode).lower() == "detailed" else "brief"
         self._refresh_summary_browser()
         self._update_copy_overall_labels()
         self._apply_detail_mode_visibility()
+        self._refit_all_browsers()
+        QTimer.singleShot(0, self._refit_all_browsers)
 
     def _on_summary_search_changed(self, text: str) -> None:
         self._summary_search_query = str(text or "").strip().lower()
@@ -2693,6 +2802,8 @@ class VoxSummaryDeliverablesTab(QWidget):
         if hasattr(self, "card_checklists"):
             show_chk = searching and "checklist" in self._summary_search_query and counts.get("actions", 0) > 0
             self.card_checklists.setVisible(show_chk)
+        self._refit_all_browsers()
+        QTimer.singleShot(0, self._refit_all_browsers)
 
     def _set_all_sections_collapsed(self, collapsed: bool) -> None:
         for card in self._section_cards.values():
