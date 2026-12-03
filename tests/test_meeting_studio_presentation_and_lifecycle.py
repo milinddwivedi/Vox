@@ -9,10 +9,8 @@ if str(SRC_DIR) not in sys.path:
 import unittest
 from unittest.mock import MagicMock, patch, call
 import time
-import os
 import shutil
 import tempfile
-from pathlib import Path
 import numpy as np
 import av
 
@@ -113,7 +111,7 @@ class TestMeetingStudioPresentationAndLifecycle(unittest.TestCase):
             self.assertLess(len(frames), 50)
 
     def test_03_application_presentation_capture_when_teams_minimized(self):
-        """Image/Evidence 3: When Teams minimizes during screen/app sharing, capture the presentation window."""
+        """Privacy Guard: Minimized Teams WITHOUT verified sharing bar pauses visuals (never leaks private foreground apps); WITH verified sharing bar it captures presentation."""
         provider = TeamsDesktopCaptureProvider()
         desc = MeetingSourceDescriptor(
             provider_id="teams_desktop",
@@ -127,27 +125,38 @@ class TestMeetingStudioPresentationAndLifecycle(unittest.TestCase):
             is_call_stage=True,
         )
 
-        mock_app_presentation = {
-            "hwnd": 0x9876,
-            "title": "Q3 Architecture Slides - PowerPoint",
-            "process_name": "powerpnt.exe",
-            "bounds": (100, 100, 1920, 1080),
-        }
-
-        # Teams window is iconic (minimized), but user is presenting PowerPoint
+        # Case A: Teams window is iconic (minimized) WITHOUT verified sharing bar -> MUST pause for privacy
         with patch("voxlocal.video.meeting_capture.user32.IsWindow", return_value=True):
             with patch("voxlocal.video.meeting_capture.user32.IsIconic", return_value=True):
                 with patch("voxlocal.video.meeting_capture.get_window_title", return_value="Daily Scrum | Microsoft Teams"):
                     with patch("voxlocal.video.meeting_capture.get_window_pid_and_process_name", return_value=(9999, "ms-teams.exe")):
                         with patch("voxlocal.video.meeting_capture.find_teams_sharing_session", return_value=None):
-                            with patch("voxlocal.video.meeting_capture.find_active_presentation_window", return_value=mock_app_presentation):
-                                res = provider.validate_source(desc, candidate_windows=[desc])
+                            res = provider.validate_source(desc, candidate_windows=[desc])
 
-        self.assertTrue(res.is_valid)
-        self.assertEqual(res.reason, "teams_presentation_active")
+        self.assertFalse(res.is_valid)
+        self.assertEqual(res.reason, "window_minimized")
+        self.assertFalse(desc.is_presenting)
+
+        # Case B: Teams IS genuinely screen-sharing (verified presenter bar) -> captures presentation
+        verified_share = {
+            "hwnd": 5555,
+            "title": "Microsoft Teams Presenter Bar",
+            "bounds": (0, 0, 1920, 1080),
+            "bar_rect": (400, 0, 500, 52),
+            "pid": 9999,
+            "capture_kind": "monitor_share",
+        }
+        with patch("voxlocal.video.meeting_capture.user32.IsWindow", return_value=True):
+            with patch("voxlocal.video.meeting_capture.user32.IsIconic", return_value=True):
+                with patch("voxlocal.video.meeting_capture.get_window_title", return_value="Daily Scrum | Microsoft Teams"):
+                    with patch("voxlocal.video.meeting_capture.get_window_pid_and_process_name", return_value=(9999, "ms-teams.exe")):
+                        with patch("voxlocal.video.meeting_capture.find_teams_sharing_session", return_value=verified_share):
+                            res2 = provider.validate_source(desc, candidate_windows=[desc])
+
+        self.assertTrue(res2.is_valid)
+        self.assertEqual(res2.reason, "teams_presentation_active")
         self.assertTrue(desc.is_presenting)
-        self.assertEqual(desc.presentation_hwnd, 0x9876)
-        self.assertIn("PowerPoint", desc.presentation_title)
+        self.assertEqual(desc.presentation_bounds, (0, 0, 1920, 1080))
 
     def test_04_titleless_teams_webview_presenter_bar_detected(self):
         """Image/Evidence 4: Verify find_teams_sharing_session detects topmost WebView2 toolbar without title."""

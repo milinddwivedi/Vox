@@ -342,10 +342,10 @@
         <div>
           <div style="font-weight:700; font-size:20px; margin-bottom:4px; display:flex; align-items:center; gap:10px;">
             <span>VoxLocal-Setup.exe</span>
-            <span class="version-badge" id="relVersionBadge">Latest v2.6.1</span>
+            <span class="version-badge" id="relVersionBadge">Latest v2.6.2</span>
           </div>
           <div id="relMetaLine" style="font-size:13px; color:var(--text-muted);">
-            Windows 10 / 11 (64-bit x64) · 218.3 MB · Released 2026-12-04
+            Windows 10 / 11 (64-bit x64) · 218.4 MB · Released 2026-12-04
           </div>
         </div>
         <div id="platformWarnBadge" style="display:none; font-size:12px; color:#FBBF24; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.3); border-radius:999px; padding:4px 12px;">
@@ -412,7 +412,7 @@
       </div>
 
       <div class="checksum-bar">
-        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">181982ed972522665f9a448af139465318d6953bfce7f9f62fbbb3617cbe26f9</span>
+        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">e3f2ee51f0dd29ac0837de216c0eb45ecc22a4e1b656bfbcef5aa8547f55fa5d</span>
       </div>
 
       <div class="meta-grid">
@@ -431,8 +431,9 @@
       </div>
 
       <div class="notes-box">
-        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.6.1</span></b>
+        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.6.2</span></b>
         <ul id="relNotesList">
+          <li>Call-Only Video Privacy Guard, WASAPI Call Detection &amp; Real-Time Meeting Mute Guard (v2.6.2): Eliminated Teams Meeting compact view PiP hijacking, false full-desktop capture when minimizing Teams, and GetDC(0) occlusion leaks across VOX Notetaker/Excel/browsers/desktop; enabled Per-Monitor V2 DPI awareness, DWM shadow cropping, DPI partial-render margin trimming, clean 16:9 HD canvas normalization, multi-monitor negative coordinate clamping, and Teams/Zoom Web browser tab-switch privacy blocking; added pure-ctypes Windows 11 WASAPI live call detection (fixing missed popups when ConsentStore freezes or mic is muted), live Open Notes meeting title resolution, and real-time meeting-mute mic suppression across Teams, Zoom, Google Meet, Webex, and Windows hardware mute.</li>
           <li>Meeting Studio Scroll Layout Hotfix (v2.6.1): Eliminated large blank vertical scroll gaps in both Brief and Detailed Summary tabs caused by hidden or unlaid-out HTML sections wrapping at 0 px width before display; added auto-fitting text browsers with ancestor viewport width resolution and automatic refit on show, resize, and Brief/Detailed tab switches.</li>
           <li>Executive Meeting Intelligence, ReportLab PDF Engine &amp; 16 GB Enterprise Model Tiering (v2.6.0): Added lossless Map-Reduce windowing for long calls, Chain-of-Fields decision grounding (strictly separating Confirmed Decisions from Proposals &amp; Explorations), field-level Requested Changes &amp; Specifications preserving heading-vs-value distinctions, Options &amp; Trade-Offs tables, Timeline-Update vs. Deliverable deadline guards, certainty-tagged Risks (Confirmed Blocker vs. System Constraint vs. Under Investigation), grounded Team Ownership (WFX Team, Merchandising Team, etc.), a publication-grade ReportLab PDF engine with a new Internal Meeting Notes (.pdf) memo mode, and optional 1-click Qwen3.5-9B Enterprise model tiering in Settings for 16 GB+ enterprise laptops (auto-falling back safely to universal Qwen3.5-4B on 8 GB systems).</li>
           <li>70-Bug Reliability, AI Intelligence &amp; Material 3 UX Audit (v2.5.0): Fixed 70 end-to-end issues across Call Detection &amp; explicit-consent Floating Pill prompts (never falsely showing Auto-joining), Meetings Panel folder/delete guards, Scratchpad &amp; Command Palette, Meeting Studio &amp; Ask VOX Material 3 contrast/streaming UX, Qwen3.5-4B/Cohere/diarization/RAG pipeline fidelity, SQLite concurrency/FTS cleanup &amp; rich TXT/MD/HTML/PDF exports, Call-Only privacy &amp; MP4 audio-video muxing, Google/Zoom calendar occurrence sync, Settings key alignment, System Tray status, Updater HTTP 416 resume, Entitlement offline-grace checks, and Onboarding live dictation.</li>
@@ -467,7 +468,7 @@
 
   <script>
     let _currentUserSession = null;
-    let _latestManifest = { version: '2.6.1', artifact: 'releases/2.6.1/VoxLocal-Setup.exe' };
+    let _latestManifest = { version: '2.6.2', artifact: 'releases/2.6.2/VoxLocal-Setup.exe' };
 
     function handleGoogleSignIn() {
       const btn = document.getElementById('btnGoogleAuth');
@@ -516,7 +517,7 @@
       _setDownloadStatus('ok', 'Verifying Google account authorization...');
 
       try {
-        const artifact = 'releases/' + (_latestManifest.version || '2.6.1') + '/VoxLocal-Setup.exe';
+        const artifact = 'releases/' + (_latestManifest.version || '2.6.2') + '/VoxLocal-Setup.exe';
         const res = await fetch('/api/download/authorize', {
           method: 'POST',
           headers: {
@@ -537,7 +538,7 @@
           return;
         }
         if (btnText) btnText.textContent = 'Downloading VoxLocal-Setup.exe...';
-        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.6.1') + '). Starting browser download...');
+        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.6.2') + '). Starting browser download...');
         window.location.href = data.download_url;
       } catch (err) {
         _setDownloadStatus('err', 'Network error authorizing download. Please check your connection and retry.');

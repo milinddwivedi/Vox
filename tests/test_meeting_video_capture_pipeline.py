@@ -210,13 +210,14 @@ class TestMeetingVideoCapturePipeline(unittest.TestCase):
                         with patch("voxlocal.video.meeting_capture.user32.IsIconic", return_value=False):
                             with patch("voxlocal.video.meeting_capture.get_window_rect", return_value=(100, 100, 1280, 720)):
                                 with patch("voxlocal.video.meeting_capture.get_dwm_visible_crop_offsets", return_value=(0, 0, 1280, 720)):
-                                    captured = rec._capture_isolated_window_bgr(197940)
-                                    self.assertIsNotNone(captured)
-                                    # Switched to fallback mode
-                                    self.assertEqual(rec._capture_mode_preference, "window_bounded")
-                                    self.assertTrue(rec._has_switched_to_fallback)
-                                    self.assertEqual(int(captured[150, 150, 0]), 255)
-                                    mock_bounded.assert_called_once()
+                                    with patch("voxlocal.video.meeting_capture.is_window_occluded_by_foreign_app", return_value=False):
+                                        captured = rec._capture_isolated_window_bgr(197940)
+                                        self.assertIsNotNone(captured)
+                                        # Switched to fallback mode
+                                        self.assertEqual(rec._capture_mode_preference, "window_bounded")
+                                        self.assertTrue(rec._has_switched_to_fallback)
+                                        self.assertEqual(int(captured[150, 150, 0]), 255)
+                                        mock_bounded.assert_called_once()
 
     def test_05_video_health_monitor_bounded_recovery(self):
         """Verifies VideoHealthMonitor tracks streaks and triggers bounded recovery (max 3)."""

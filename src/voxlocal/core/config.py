@@ -108,6 +108,7 @@ class AppConfig:
     meeting_mic_device_index: int | None = None
     meeting_mic_device_name: str = ""
     meeting_mic_gain: float = 1.0    # Meeting capture gain (1.0 = pristine unity gain; studio DSP AGC normalizes speech to broadcast target)
+    respect_meeting_app_mute: bool = True  # Automatically silence VOX mic capture while muted in Teams/Zoom/Meet/Webex
     loopback_device_index: int | None = None  # None = all outputs
     live_meeting_transcript: bool = False
     timezone: str = "local"

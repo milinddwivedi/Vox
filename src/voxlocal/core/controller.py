@@ -323,6 +323,7 @@ class AppController(QObject):
         self.dictation_recorder = DictationRecorder()
         self.streaming_typer = StreamingVoiceTyper()
         self.meeting_recorder = MeetingRecorder()
+        self._meeting_mute_guard = None
         self.screen_recorder = ScreenRecorder(fps=getattr(self.config, "screen_fps", 15))
         self.call_detector = CallDetector()
         self._dismissed_call_keys = set()
@@ -841,7 +842,13 @@ class AppController(QObject):
             rec_mode = self._active_recording_mode
         if reason == "window_minimized":
             self.meeting_state_changed.emit("recording", f"Recording (Video Paused - Window Minimized): {title}")
-        elif reason == "healthy":
+        elif reason == "browser_tab_switched_away":
+            self.meeting_state_changed.emit("recording", f"Recording (Video Paused - Other Browser Tab): {title}")
+        elif reason in ("window_occluded", "window_frame_unavailable"):
+            self.meeting_state_changed.emit("recording", f"Recording (Audio Active - Privacy Pause): {title}")
+        elif reason in ("teams_presentation_active", "zoom_presentation_active"):
+            self.meeting_state_changed.emit("recording", f"Recording (Shared Screen + Audio): {title}")
+        elif reason in ("healthy", "ok", "tab_extension_stream_active") or reason.startswith("rebound_"):
             badge = "Audio + Video" if rec_mode == "audio_video" else "Audio Only"
             self.meeting_state_changed.emit("recording", f"Recording ({badge}): {title}")
         elif reason == "non_meeting_view_active":
@@ -851,6 +858,46 @@ class AppController(QObject):
     def _on_audio_device_warning(self, warning_msg: str) -> None:
         logger.warning("Meeting audio device warning: %s", warning_msg)
         self.notification_requested.emit("Audio Device Advisory", warning_msg)
+
+    def _on_meeting_app_mute_changed(self, is_muted: bool, reason: str) -> None:
+        """Synchronize VOX microphone capture with the user's Mute button in Teams/Zoom/Meet/Webex."""
+        try:
+            rec = getattr(self, "meeting_recorder", None)
+            if rec is not None and hasattr(rec, "set_meeting_mic_muted"):
+                rec.set_meeting_mic_muted(bool(is_muted), reason=reason)
+            logger.info(
+                "Meeting mic privacy guard: %s (%s)",
+                "MUTED — suppressing local mic audio from meeting/video" if is_muted else "UNMUTED — resuming local mic audio",
+                reason,
+            )
+        except Exception as exc:
+            logger.debug("Mute guard update note: %s", exc)
+
+    def _start_meeting_mute_guard(self, hwnd: Optional[int], platform: str, pid: Optional[int]) -> None:
+        self._stop_meeting_mute_guard()
+        if not bool(getattr(self.config, "respect_meeting_app_mute", True)):
+            return
+        try:
+            from voxlocal.audio.meeting_mute_guard import MeetingMuteGuard
+            guard = MeetingMuteGuard(poll_interval_sec=0.45)
+            guard.start(
+                hwnd=hwnd,
+                platform=platform,
+                pid=pid,
+                on_mute_changed=self._on_meeting_app_mute_changed,
+            )
+            self._meeting_mute_guard = guard
+        except Exception as exc:
+            logger.debug("MeetingMuteGuard start skipped: %s", exc)
+
+    def _stop_meeting_mute_guard(self) -> None:
+        guard = getattr(self, "_meeting_mute_guard", None)
+        self._meeting_mute_guard = None
+        if guard is not None:
+            try:
+                guard.stop()
+            except Exception:
+                pass
 
     @property
     def active_meeting_id(self) -> Optional[int]:
@@ -3350,13 +3397,25 @@ class AppController(QObject):
                     all_stages = list_all_meeting_windows(include_non_call_hubs=False)
                     if all_stages:
                         w_hwnd, w_plat, w_title, w_bounds = all_stages[0]
-                        from voxlocal.video.meeting_capture import MeetingSourceDescriptor, get_window_pid_and_process_name
-                        w_pid, _ = get_window_pid_and_process_name(w_hwnd)
+                        from voxlocal.video.meeting_capture import (
+                            MeetingSourceDescriptor,
+                            get_window_class_name,
+                            get_window_pid_and_process_name,
+                        )
+                        w_pid, w_proc = get_window_pid_and_process_name(w_hwnd)
+                        w_cls = get_window_class_name(w_hwnd)
+                        prov_id = (
+                            "teams_desktop"
+                            if "teams" in w_plat.lower()
+                            else ("zoom_desktop" if "zoom" in w_plat.lower() else "generic_call")
+                        )
                         source_desc = MeetingSourceDescriptor(
-                            source_type="window",
+                            provider_id=prov_id,
+                            platform_name=w_plat,
                             hwnd=w_hwnd,
                             pid=w_pid,
-                            platform_name=w_plat,
+                            process_name=w_proc,
+                            class_name=w_cls,
                             window_title=w_title,
                             bounds=w_bounds,
                             is_call_stage=True,
@@ -3387,6 +3446,19 @@ class AppController(QObject):
             mode = capture_mode or self.config.meeting_capture_mode
             timestamp_slug = f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:18]}_{self._active_meeting_corr_id[-4:]}"
             clean_title = (title or "").strip()
+            is_generic_placeholder = (
+                not clean_title
+                or bool(re.match(r"^meeting(?:\s*[\u2014\u2013\-]\s*|\s+\d{4}-\d{2}-\d{2}\b)", clean_title, re.IGNORECASE))
+                or clean_title.lower() in ("meeting", "active call", "untitled", "untitled meeting", "new meeting")
+            )
+            if is_generic_placeholder and source_desc is not None and source_desc.is_call_stage and source_desc.window_title:
+                try:
+                    from voxlocal.audio.call_detector import clean_meeting_title
+                    resolved_title = clean_meeting_title(source_desc.window_title, source_desc.platform_name)
+                    if resolved_title and resolved_title.lower() not in ("meeting", "microsoft teams meeting", "zoom meeting"):
+                        clean_title = resolved_title
+                except Exception:
+                    pass
             meeting_title = clean_title or f"Meeting {datetime.now().strftime('%Y-%m-%d %H:%M')}"
             meeting_folder = self.config.recordings_dir / f"meeting_{timestamp_slug}"
 
@@ -3441,6 +3513,13 @@ class AppController(QObject):
                             self._active_meeting_pid = bound_sess.pid
                 except Exception as exc:
                     logger.debug("CallDetector bind error: %s", exc)
+
+            # Start real-time meeting app & hardware mic mute privacy guard
+            self._start_meeting_mute_guard(
+                hwnd=self._active_meeting_target_hwnd,
+                platform=self._active_meeting_platform or "",
+                pid=self._active_meeting_pid,
+            )
 
             self._meeting_video_recorder = None
             if should_rec_screen:
@@ -3666,6 +3745,8 @@ class AppController(QObject):
             self._pending_video_bind = False
             self._pending_video_folder = None
             preserve_tracks = self.config.preserve_separate_tracks
+            mute_guard = getattr(self, "_meeting_mute_guard", None)
+            self._meeting_mute_guard = None
 
             # Synchronously reset capture state to idle in <1ms so UI never lags
             self._capture_state = "idle"
@@ -3683,6 +3764,12 @@ class AppController(QObject):
             self._active_meeting_calendar_provider = ""
             self._active_meeting_calendar_account_id = ""
             self._prepared_calendar_meeting = None
+
+        if mute_guard is not None:
+            try:
+                mute_guard.stop()
+            except Exception:
+                pass
 
         # Mark meeting row as finalizing synchronously so idle state never leaves orphaned 'recording' status
         if meeting_id is not None and getattr(self, "db", None) is not None:
@@ -5752,6 +5839,10 @@ class AppController(QObject):
                                 self._active_meeting_target_hwnd = src.hwnd
                                 self._active_meeting_pid = src.pid
                                 self._active_meeting_platform = src.platform_name
+                                if getattr(self, "_meeting_mute_guard", None) is not None:
+                                    self._meeting_mute_guard.update_target(
+                                        hwnd=src.hwnd, platform=src.platform_name, pid=src.pid
+                                    )
                                 logger.info(
                                     "Dynamic video binding attached to %s (HWND=%s, title='%s'): %s",
                                     src.platform_name,
@@ -5780,6 +5871,10 @@ class AppController(QObject):
                         self._active_meeting_target_hwnd = src.hwnd
                         self._active_meeting_pid = src.pid
                         self._active_meeting_platform = src.platform_name
+                        if getattr(self, "_meeting_mute_guard", None) is not None:
+                            self._meeting_mute_guard.update_target(
+                                hwnd=src.hwnd, platform=src.platform_name, pid=src.pid
+                            )
                         logger.info("Bound active meeting target HWND=%s (%s) for pre-started session", src.hwnd, src.platform_name)
                 except Exception as exc:
                     logger.debug("Deferred target hwnd binding attempt: %s", exc)
@@ -6793,6 +6888,7 @@ class AppController(QObject):
             runner = getattr(self, "_active_postcall_runner", None)
 
         logger.info("Shutting down AppController...")
+        self._stop_meeting_mute_guard()
         self.stop_ask_vox_stream()
         self._cancel_finalization_event.set()
         self._fin_queue_stop.set()

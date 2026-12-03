@@ -1,9 +1,15 @@
 const { supabase, authenticateUser } = require('../_lib/supabase');
 const { signDownloadTicket } = require('../_lib/token');
 
-const LATEST_ARTIFACT = 'releases/2.6.1/VoxLocal-Setup.exe';
+const LATEST_ARTIFACT = 'releases/2.6.2/VoxLocal-Setup.exe';
 
 const RELEASE_CATALOG = {
+  'releases/2.6.2/VoxLocal-Setup.exe': {
+    version: '2.6.2',
+    filename: 'VoxLocal-Setup.exe',
+    sha256: 'e3f2ee51f0dd29ac0837de216c0eb45ecc22a4e1b656bfbcef5aa8547f55fa5d',
+    size_bytes: 228997370,
+  },
   'releases/2.6.1/VoxLocal-Setup.exe': {
     version: '2.6.1',
     filename: 'VoxLocal-Setup.exe',
@@ -71,10 +77,10 @@ const RELEASE_CATALOG = {
     size_bytes: 56393405,
   },
   'VoxLocal-Setup.exe': {
-    version: '2.6.1',
+    version: '2.6.2',
     filename: 'VoxLocal-Setup.exe',
-    sha256: '181982ed972522665f9a448af139465318d6953bfce7f9f62fbbb3617cbe26f9',
-    size_bytes: 228937688,
+    sha256: 'e3f2ee51f0dd29ac0837de216c0eb45ecc22a4e1b656bfbcef5aa8547f55fa5d',
+    size_bytes: 228997370,
   },
 };
 
@@ -144,6 +150,7 @@ module.exports = async function handler(req, res) {
     const expiresInSec = 120;
     const skipSupabaseStorage =
       Boolean((process.env.VOX_RELEASE_DOWNLOAD_URL || '').trim()) ||
+      metadata.version === '2.6.2' ||
       metadata.version === '2.6.1' ||
       metadata.version === '2.6.0' ||
       metadata.version === '2.5.0' ||

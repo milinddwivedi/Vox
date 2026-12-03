@@ -44,6 +44,26 @@ def acquire_single_instance_mutex():
     return handle, (last_err == ERROR_ALREADY_EXISTS)
 
 
+def set_windows_dpi_awareness() -> None:
+    """Enable Per-Monitor V2 DPI awareness before Qt initializes so Win32 window capture coordinates stay exact."""
+    try:
+        user32 = ctypes.windll.user32
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+    except Exception:
+        pass
+    try:
+        shcore = getattr(ctypes.windll, "shcore", None)
+        if shcore is not None and hasattr(shcore, "SetProcessDpiAwareness"):
+            shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:
+        pass
+
+
 def set_windows_app_id() -> None:
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
@@ -309,6 +329,7 @@ def main() -> int:
     setup_logging()
     logger = get_logger("main")
     install_crash_diagnostics()
+    set_windows_dpi_awareness()
     set_windows_app_id()
 
     def _qt_message_handler(mode: QtMsgType, context, message: str):

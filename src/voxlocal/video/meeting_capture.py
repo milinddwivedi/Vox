@@ -345,61 +345,144 @@ def is_window_minimized(hwnd: int) -> bool:
     return False
 
 
+def get_virtual_screen_rect() -> Tuple[int, int, int, int]:
+    """Return `(x, y, width, height)` of the full multi-monitor virtual desktop."""
+    try:
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return (vx, vy, vw, vh)
+    except Exception:
+        pass
+    return (0, 0, int(user32.GetSystemMetrics(0) or 1920), int(user32.GetSystemMetrics(1) or 1080))
+
+
+def get_monitor_rect_for_hwnd(hwnd: int) -> Tuple[int, int, int, int]:
+    """Return `(left, top, width, height)` of the monitor hosting `hwnd` (handles multi-monitor & negative coords)."""
+    try:
+        if hwnd and hwnd > 0 and user32.IsWindow(ctypes.wintypes.HWND(hwnd)):
+            hmon = user32.MonitorFromWindow(ctypes.wintypes.HWND(hwnd), MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    mw = int(mi.rcMonitor.right - mi.rcMonitor.left)
+                    mh = int(mi.rcMonitor.bottom - mi.rcMonitor.top)
+                    if mw >= 320 and mh >= 240:
+                        return (int(mi.rcMonitor.left), int(mi.rcMonitor.top), mw, mh)
+    except Exception:
+        pass
+    return (0, 0, int(user32.GetSystemMetrics(0) or 1920), int(user32.GetSystemMetrics(1) or 1080))
+
+
+def clamp_rect_to_virtual_screen(
+    x: int, y: int, w: int, h: int
+) -> Tuple[int, int, int, int]:
+    """Clamp a screen-coordinate rectangle to the live multi-monitor virtual desktop."""
+    vx, vy, vw, vh = get_virtual_screen_rect()
+    x0 = max(vx, int(x))
+    y0 = max(vy, int(y))
+    x1 = min(vx + vw, int(x) + int(w))
+    y1 = min(vy + vh, int(y) + int(h))
+    return (x0, y0, max(0, x1 - x0), max(0, y1 - y0))
+
+
+def is_compact_or_pip_overlay(
+    title: str,
+    bounds: Tuple[int, int, int, int] = (0, 0, 0, 0),
+    ex_style: int = 0,
+    platform_hint: str = "",
+) -> bool:
+    """Return True for Teams/Zoom floating compact-view / PiP overlays that must never hijack full call capture."""
+    t_low = (title or "").strip().lower()
+    if any(
+        kw in t_low
+        for kw in (
+            "meeting compact view",
+            "compact view |",
+            "call monitor",
+            "picture-in-picture",
+            "floating meeting",
+            "mini window",
+        )
+    ):
+        return True
+    try:
+        from voxlocal.audio.call_detector import is_compact_or_pip_window
+        if is_compact_or_pip_window(platform_hint, title, bounds, ex_style):
+            return True
+    except Exception:
+        pass
+    w, h = int(bounds[2] or 0), int(bounds[3] or 0)
+    is_topmost = bool(ex_style & 0x00000008)
+    if is_topmost and w > 0 and h > 0 and (w < 540 or h < 360):
+        return True
+    return False
+
+
 def is_window_occluded_by_foreign_app(
     target_hwnd: int, bounds: Tuple[int, int, int, int], target_pid: int = 0
 ) -> bool:
-    """Check if foreign non-meeting windows are positioned above target_hwnd in Z-order."""
+    """Strictly check if ANY foreign window (including VOX, desktop, or overlapping apps) covers `target_hwnd`."""
     if not target_hwnd or target_hwnd <= 0:
-        return False
+        return True
     x, y, w, h = bounds
     if w <= 32 or h <= 32:
         return True
     try:
-        # Check foreground window first
+        # 1. Foreground window overlap check — zero exemptions (even VOX Notetaker or Explorer must not leak into GetDC(0))
         fg_hwnd = user32.GetForegroundWindow()
         if fg_hwnd and fg_hwnd != target_hwnd:
             fg_root = user32.GetAncestor(fg_hwnd, 2) or fg_hwnd  # GA_ROOT = 2
             if fg_root != target_hwnd:
-                fg_pid, fg_proc = get_window_pid_and_process_name(fg_root)
-                fg_proc_low = fg_proc.lower()
-                if (
-                    (not target_pid or fg_pid != target_pid)
-                    and fg_proc_low not in ("voxlocal.exe", "python.exe", "pythonw.exe", "")
-                ):
+                fg_pid, _fg_proc = get_window_pid_and_process_name(fg_root)
+                same_call_proc = bool(target_pid and fg_pid and fg_pid == target_pid)
+                if not same_call_proc:
                     fg_rect = get_window_rect(fg_root)
                     if (
-                        fg_rect[0] < x + w
+                        fg_rect[2] > 0
+                        and fg_rect[3] > 0
+                        and fg_rect[0] < x + w
                         and fg_rect[0] + fg_rect[2] > x
                         and fg_rect[1] < y + h
                         and fg_rect[1] + fg_rect[3] > y
                     ):
                         return True
 
-        # Check 5 probe points: center and 4 inset corners
+        # 2. 9-point Z-order hit test across the visible intersection of target bounds on virtual desktop
+        cx, cy, cw, ch = clamp_rect_to_virtual_screen(x, y, w, h)
+        if cw <= 32 or ch <= 32:
+            return True
+        inset_x = min(32, max(8, cw // 8))
+        inset_y = min(32, max(8, ch // 8))
         probe_points = [
-            (x + w // 2, y + h // 2),
-            (x + 24, y + 24),
-            (x + w - 24, y + 24),
-            (x + 24, y + h - 24),
-            (x + w - 24, y + h - 24),
+            (cx + cw // 2, cy + ch // 2),
+            (cx + inset_x, cy + inset_y),
+            (cx + cw - inset_x, cy + inset_y),
+            (cx + inset_x, cy + ch - inset_y),
+            (cx + cw - inset_x, cy + ch - inset_y),
+            (cx + cw // 2, cy + inset_y),
+            (cx + cw // 2, cy + ch - inset_y),
+            (cx + inset_x, cy + ch // 2),
+            (cx + cw - inset_x, cy + ch // 2),
         ]
-        foreign_hits = 0
         for px, py in probe_points:
             pt = ctypes.wintypes.POINT(px, py)
             hit_hwnd = user32.WindowFromPoint(pt)
-            if hit_hwnd and hit_hwnd != target_hwnd:
+            if not hit_hwnd:
+                return True
+            if hit_hwnd != target_hwnd:
                 root_hit = user32.GetAncestor(hit_hwnd, 2) or hit_hwnd
-                if root_hit and root_hit != target_hwnd:
-                    hit_pid, hit_proc = get_window_pid_and_process_name(root_hit)
-                    hit_proc_low = hit_proc.lower()
-                    if (
-                        (not target_pid or hit_pid != target_pid)
-                        and hit_proc_low not in ("voxlocal.exe", "python.exe", "pythonw.exe", "")
-                    ):
-                        foreign_hits += 1
-        return foreign_hits >= 2
-    except Exception:
+                if root_hit != target_hwnd:
+                    hit_pid, _hit_proc = get_window_pid_and_process_name(root_hit)
+                    if not (target_pid and hit_pid and hit_pid == target_pid):
+                        # Fail closed on EVEN A SINGLE occluded point — zero foreign pixel leaks!
+                        return True
         return False
+    except Exception:
+        return True
 
 
 class AspectRatioLetterboxer:
@@ -837,9 +920,25 @@ def extract_google_meet_slug(text: str) -> str:
 
 
 def enum_desktop_windows(callback: Callable[[int, int], bool]) -> None:
-    """Enumerate visible desktop windows robustly across desktop stations on Windows 11."""
+    """Enumerate visible desktop windows robustly with HWND deduplication on Windows 11."""
+    seen: set[int] = set()
+    visited_any = False
+    stopped = False
+
+    def _dedup_cb(hwnd: int, lparam: int) -> bool:
+        nonlocal visited_any, stopped
+        h_int = int(hwnd)
+        if h_int in seen:
+            return True
+        seen.add(h_int)
+        visited_any = True
+        keep_going = bool(callback(hwnd, lparam))
+        if not keep_going:
+            stopped = True
+        return keep_going
+
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
-    cb = WNDENUMPROC(callback)
+    cb = WNDENUMPROC(_dedup_cb)
     hdesk = None
     try:
         hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
@@ -853,10 +952,11 @@ def enum_desktop_windows(callback: Callable[[int, int], bool]) -> None:
                 user32.CloseDesktop(hdesk)
             except Exception:
                 pass
-    try:
-        user32.EnumWindows(cb, 0)
-    except Exception:
-        pass
+    if not stopped:
+        try:
+            user32.EnumWindows(cb, 0)
+        except Exception:
+            pass
 
 
 def find_teams_popout_presentation(pid: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -893,7 +993,7 @@ def find_teams_popout_presentation(pid: Optional[int] = None) -> Optional[Dict[s
             )
             if is_popout:
                 rect = get_window_rect(hwnd)
-                if rect[2] >= 320 and rect[3] >= 240:
+                if rect[2] >= 480 and rect[3] >= 320:
                     popout_info = {
                         "hwnd": hwnd,
                         "title": title or "Microsoft Teams Pop-out Presentation",
@@ -901,6 +1001,7 @@ def find_teams_popout_presentation(pid: Optional[int] = None) -> Optional[Dict[s
                         "bar_rect": None,
                         "pid": win_pid,
                         "is_popout": True,
+                        "capture_kind": "popout_window",
                     }
                     return False
         except Exception:
@@ -947,11 +1048,28 @@ def find_teams_sharing_session(pid: Optional[int] = None) -> Optional[Dict[str, 
             ex_style = user32.GetWindowLongW(hwnd, -20)
             is_topmost = bool(ex_style & 0x00000008)
 
+            # Never confuse Teams compact view PiP, notifications, or hub views with a screen-sharing presenter bar
+            if is_compact_or_pip_overlay(title, rect, 0, "Microsoft Teams") or any(
+                skip in t_low
+                for skip in (
+                    "notification",
+                    "toast",
+                    "chat |",
+                    "calendar |",
+                    "activity |",
+                    "calls |",
+                    "files |",
+                )
+            ):
+                return True
+
             is_sharing_title = (
                 "sharing control bar" in t_low
                 or "teams sharing" in t_low
                 or "screen sharing" in t_low
                 or "presenter bar" in t_low
+                or "you are sharing" in t_low
+                or "stop sharing" in t_low
             )
 
             # Locate monitor of window
@@ -961,13 +1079,17 @@ def find_teams_sharing_session(pid: Optional[int] = None) -> Optional[Dict[str, 
             has_mi = bool(user32.GetMonitorInfoW(hmon, ctypes.byref(mi)))
             mon_top = int(mi.rcMonitor.top) if has_mi else 0
 
-            # Match title OR topmost presenter bar at the top edge of screen
-            # Note: rect[1] is top coordinate, rect[3] is height
-            is_at_top = abs(rect[1] - mon_top) <= 45
-            is_bar_dims = (80 <= w) and (16 <= h <= 240)
+            # Strict presenter bar signature: explicit sharing title OR narrow horizontal topmost bar docked
+            # flush at the top edge of the monitor (height 24..88px, width >= 280px, aspect ratio >= 3.0).
+            # Compact view / mini video PiP windows are taller (>100px) and ~16:9 (~1.77), so they are rejected.
+            is_at_top = abs(rect[1] - mon_top) <= 24
+            is_bar_dims = (w >= 280) and (24 <= h <= 88) and (w >= h * 3.0)
             is_presenter_bar = is_sharing_title or (
-                is_topmost and is_at_top and is_bar_dims and
-                ("webview" in cls_name or "chrome_widgetwin" in cls_name or not t_low)
+                is_topmost
+                and is_at_top
+                and is_bar_dims
+                and ("webview" in cls_name or "chrome_widgetwin" in cls_name)
+                and not t_low
             )
 
             if is_presenter_bar:
@@ -984,6 +1106,7 @@ def find_teams_sharing_session(pid: Optional[int] = None) -> Optional[Dict[str, 
                     "bounds": (mx, my, mw, mh),
                     "bar_rect": rect,
                     "pid": win_pid,
+                    "capture_kind": "monitor_share",
                 }
                 return False
         except Exception:
@@ -1135,6 +1258,7 @@ def find_zoom_sharing_session(pid: Optional[int] = None) -> Optional[Dict[str, A
                         "bounds": (mx, my, mw, mh),
                         "bar_rect": rect,
                         "pid": win_pid,
+                        "capture_kind": "monitor_share",
                     }
                     return False
         except Exception:
@@ -1193,12 +1317,17 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
         self._last_presenting_bounds: Tuple[int, int, int, int] = (0, 0, 0, 0)
         self._last_presenting_hwnd: int = 0
         self._last_presenting_title: str = ""
+        self._last_sharing_kind: str = ""
+        self._sharing_probe_ts: float = 0.0
+        self._sharing_probe_val: Optional[Dict[str, Any]] = None
 
     @classmethod
     def is_non_call_hub_title(cls, title: str) -> bool:
         t = title.strip().lower()
         if not t:
             return False
+        if is_compact_or_pip_overlay(title, platform_hint="Microsoft Teams"):
+            return True
         from voxlocal.audio.call_detector import is_non_call_hub
         if is_non_call_hub("Microsoft Teams", title):
             return True
@@ -1220,7 +1349,17 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
 
         is_iconic = bool(user32.IsIconic(hwnd))
         w, h = bounds[2], bounds[3]
-        if not is_iconic and (w < 120 or h < 80):
+        ex_style = 0
+        try:
+            if hwnd > 0 and user32.IsWindow(hwnd):
+                ex_style = user32.GetWindowLongW(hwnd, -20)
+        except Exception:
+            ex_style = 0
+
+        # Strictly reject Teams compact view / PiP mini-windows and undersized overlays
+        if is_compact_or_pip_overlay(title, bounds, ex_style, "Microsoft Teams"):
+            return None
+        if not is_iconic and (w < 480 or h < 340):
             return None
 
         t_lower = title.strip().lower()
@@ -1265,6 +1404,7 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
             from voxlocal.audio.call_detector import is_leaving_title
             if is_leaving_title(cur_title):
                 self._last_presenting_ts = 0.0
+                self._last_sharing_kind = ""
                 return SourceValidationResult(
                     is_valid=False,
                     active_hwnd=hwnd,
@@ -1272,24 +1412,42 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
                     user_message="Microsoft Teams call has ended",
                 )
 
-        # 1. Check if Microsoft Teams is in an active Presentation / Screen-Sharing session
-        sharing_session = find_teams_sharing_session(descriptor.pid)
+        # 1. Check ONLY for a verified Microsoft Teams screen-sharing session (presenter bar or detached pop-out).
+        # Never infer screen sharing merely from Teams being minimized (that leaked private apps/desktop!).
+        is_currently_iconic = bool(hwnd and user32.IsWindow(hwnd) and user32.IsIconic(hwnd))
+        if (
+            candidate_windows is not None
+            or is_currently_iconic
+            or self._sharing_probe_val is not None
+            or (now_ts - self._sharing_probe_ts) >= 0.35
+        ):
+            self._sharing_probe_val = find_teams_sharing_session(descriptor.pid)
+            self._sharing_probe_ts = now_ts
+        sharing_session = self._sharing_probe_val
+
         if sharing_session is not None:
             sbounds = sharing_session.get("bounds", (0, 0, 0, 0))
-            is_full_screen = (
-                sharing_session.get("bar_rect") is not None
-                or sbounds[2] >= 1024
-                or (sbounds[0] == 0 and sbounds[1] == 0 and sbounds[2] >= 800 and sbounds[3] >= 600)
+            capture_kind = str(
+                sharing_session.get("capture_kind")
+                or ("popout_window" if sharing_session.get("is_popout") else "monitor_share")
             )
-            pres_hwnd = 0 if is_full_screen else sharing_session.get("hwnd", 0)
+            if capture_kind == "popout_window":
+                # Detached remote presentation window -> capture ONLY via isolated PrintWindow (never desktop GetDC(0)!)
+                pres_hwnd = int(sharing_session.get("hwnd", 0) or 0)
+                pres_bounds = (0, 0, 0, 0)
+            else:
+                # Verified local screen sharing via Teams presenter bar -> capture shared monitor
+                pres_hwnd = 0
+                pres_bounds = sbounds
             self._last_presenting_ts = now_ts
-            self._last_presenting_bounds = sbounds
+            self._last_presenting_bounds = pres_bounds
             self._last_presenting_hwnd = pres_hwnd
-            self._last_presenting_title = sharing_session["title"]
+            self._last_presenting_title = sharing_session.get("title", "Microsoft Teams Screen Presentation")
+            self._last_sharing_kind = capture_kind
             descriptor.is_presenting = True
-            descriptor.presentation_bounds = sbounds
+            descriptor.presentation_bounds = pres_bounds
             descriptor.presentation_hwnd = pres_hwnd
-            descriptor.presentation_title = sharing_session["title"]
+            descriptor.presentation_title = self._last_presenting_title
             return SourceValidationResult(
                 is_valid=True,
                 active_hwnd=descriptor.hwnd,
@@ -1297,58 +1455,47 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
                 user_message="Microsoft Teams screen presentation active",
             )
 
-        # 1b. Check sticky presentation latch or minimized application presentation
-        is_stage_minimized = bool(hwnd and user32.IsWindow(hwnd) and user32.IsIconic(hwnd))
-        call_monitor = find_teams_call_monitor_window(descriptor.pid)
-        is_presenting_context = is_stage_minimized or (call_monitor is not None)
+        # Brief 1.5s latch ONLY while Teams call stage is still minimized and a verified sharing bar was active moments ago
+        if (
+            is_currently_iconic
+            and self._last_presenting_ts > 0.0
+            and (now_ts - self._last_presenting_ts) < 1.5
+            and (self._last_presenting_bounds[2] > 0 or self._last_presenting_hwnd > 0)
+        ):
+            descriptor.is_presenting = True
+            descriptor.presentation_bounds = self._last_presenting_bounds
+            descriptor.presentation_hwnd = self._last_presenting_hwnd
+            descriptor.presentation_title = self._last_presenting_title
+            return SourceValidationResult(
+                is_valid=True,
+                active_hwnd=descriptor.hwnd,
+                reason="teams_presentation_active",
+                user_message="Microsoft Teams screen presentation active",
+            )
 
-        if is_presenting_context:
-            app_pres = find_active_presentation_window(descriptor.pid)
-            if app_pres is not None:
-                descriptor.is_presenting = True
-                descriptor.presentation_bounds = app_pres["bounds"]
-                descriptor.presentation_hwnd = app_pres["hwnd"]
-                descriptor.presentation_title = app_pres.get("title", "Application Presentation")
-                self._last_presenting_ts = now_ts
-                self._last_presenting_bounds = app_pres["bounds"]
-                self._last_presenting_hwnd = app_pres["hwnd"]
-                self._last_presenting_title = app_pres.get("title", "Application Presentation")
-                return SourceValidationResult(
-                    is_valid=True,
-                    active_hwnd=descriptor.hwnd,
-                    reason="teams_presentation_active",
-                    user_message="Microsoft Teams screen presentation active",
-                )
-
-            is_latch_active = (now_ts - self._last_presenting_ts) < 3.0 and self._last_presenting_bounds[2] > 0
-            if is_latch_active:
-                descriptor.is_presenting = True
-                descriptor.presentation_bounds = self._last_presenting_bounds
-                descriptor.presentation_hwnd = self._last_presenting_hwnd
-                descriptor.presentation_title = self._last_presenting_title
-                return SourceValidationResult(
-                    is_valid=True,
-                    active_hwnd=descriptor.hwnd,
-                    reason="teams_presentation_active",
-                    user_message="Microsoft Teams screen presentation active",
-                )
-
-        # Presentation is definitely not active (no presenter bar, latch expired)
+        # Presentation is not active
         self._last_presenting_ts = 0.0
+        self._last_sharing_kind = ""
         descriptor.is_presenting = False
         descriptor.presentation_bounds = (0, 0, 0, 0)
         descriptor.presentation_hwnd = 0
 
-        # Always check if a better/active Call Stage window exists for the same Teams process
-        all_candidates = candidate_windows if candidate_windows is not None else discover_meeting_sources(include_non_call_hubs=False)
-        same_proc_call_windows = [
-            c for c in all_candidates
-            if c.provider_id == self.provider_id
-            and c.is_call_stage
-            and (c.pid == descriptor.pid or (descriptor.pid <= 0 and c.process_name == descriptor.process_name))
-        ]
+        def _get_same_proc_primary_call_stages() -> List[MeetingSourceDescriptor]:
+            all_cands = (
+                candidate_windows
+                if candidate_windows is not None
+                else discover_meeting_sources(include_non_call_hubs=False)
+            )
+            return [
+                c
+                for c in all_cands
+                if c.provider_id == self.provider_id
+                and c.is_call_stage
+                and not is_compact_or_pip_overlay(c.window_title, c.bounds, 0, "Microsoft Teams")
+                and (c.pid == descriptor.pid or (descriptor.pid <= 0 and c.process_name == descriptor.process_name))
+            ]
 
-        # If the currently bound HWND is a non-call hub or closed, rebind to the active call stage
+        # Fast-path: validate the currently bound Teams call stage HWND before enumerating all OS windows
         if hwnd and user32.IsWindow(hwnd):
             cur_title = get_window_title(hwnd)
             cur_pid, cur_proc = get_window_pid_and_process_name(hwnd)
@@ -1361,7 +1508,7 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
                 )
 
             if self.is_non_call_hub_title(cur_title):
-                for call_win in same_proc_call_windows:
+                for call_win in _get_same_proc_primary_call_stages():
                     if call_win.hwnd != hwnd and not user32.IsIconic(call_win.hwnd):
                         descriptor.hwnd = call_win.hwnd
                         descriptor.window_title = call_win.window_title
@@ -1380,8 +1527,14 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
                 )
 
             if user32.IsIconic(hwnd):
-                for call_win in same_proc_call_windows:
-                    if call_win.hwnd != hwnd and not user32.IsIconic(call_win.hwnd):
+                # Rebind ONLY to another full-size non-compact, non-minimized primary call stage (NEVER compact view PiP!)
+                for call_win in _get_same_proc_primary_call_stages():
+                    if (
+                        call_win.hwnd != hwnd
+                        and not user32.IsIconic(call_win.hwnd)
+                        and call_win.bounds[2] >= 480
+                        and call_win.bounds[3] >= 340
+                    ):
                         descriptor.hwnd = call_win.hwnd
                         descriptor.window_title = call_win.window_title
                         return SourceValidationResult(
@@ -1390,14 +1543,7 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
                             reason="rebound_to_visible_call_stage",
                             rebound=True,
                         )
-                call_monitor = find_teams_call_monitor_window(descriptor.pid)
-                if call_monitor is not None and user32.IsWindow(call_monitor["hwnd"]):
-                    return SourceValidationResult(
-                        is_valid=True,
-                        active_hwnd=call_monitor["hwnd"],
-                        reason="teams_pip_active",
-                        user_message="Microsoft Teams call stage minimized (capturing floating call monitor)",
-                    )
+                # Keep descriptor.hwnd anchored on the minimized main call stage and pause visuals cleanly for privacy
                 return SourceValidationResult(
                     is_valid=False,
                     active_hwnd=hwnd,
@@ -1408,9 +1554,9 @@ class TeamsDesktopCaptureProvider(MeetingCaptureProvider):
             descriptor.window_title = cur_title
             return SourceValidationResult(is_valid=True, active_hwnd=hwnd, reason="ok")
 
-        # Bound HWND was closed or recreated by Teams
-        for call_win in same_proc_call_windows:
-            if not user32.IsIconic(call_win.hwnd):
+        # Bound HWND was closed or recreated by Teams -> look for replacement primary call stage (never compact view PiP)
+        for call_win in _get_same_proc_primary_call_stages():
+            if not user32.IsIconic(call_win.hwnd) and call_win.bounds[2] >= 480 and call_win.bounds[3] >= 340:
                 descriptor.hwnd = call_win.hwnd
                 descriptor.window_title = call_win.window_title
                 descriptor.is_call_stage = True
@@ -1476,7 +1622,10 @@ class ZoomDesktopCaptureProvider(MeetingCaptureProvider):
             return None
 
         _, _, w, h = bounds
-        if w < 320 or h < 240:
+        is_iconic = bool(hwnd > 0 and user32.IsIconic(hwnd))
+        if is_compact_or_pip_overlay(title, bounds, 0, "Zoom"):
+            return None
+        if not is_iconic and (w < 480 or h < 320):
             return None
 
         is_call_class = cls_low in self.CALL_STAGE_CLASSES
@@ -1555,17 +1704,13 @@ class ZoomDesktopCaptureProvider(MeetingCaptureProvider):
             descriptor.presentation_bounds = (0, 0, 0, 0)
             descriptor.presentation_hwnd = 0
 
-        all_candidates = candidate_windows if candidate_windows is not None else discover_meeting_sources(include_non_call_hubs=False)
-        zoom_call_windows = [
-            c for c in all_candidates
-            if c.provider_id == self.provider_id and c.is_call_stage
-        ]
-
         if hwnd and user32.IsWindow(hwnd):
             cur_title = get_window_title(hwnd)
             t_low = cur_title.lower()
             cur_cls = get_window_class_name(hwnd).lower()
             if t_low in self.EXCLUDED_TITLES and cur_cls not in self.CALL_STAGE_CLASSES:
+                all_candidates = candidate_windows if candidate_windows is not None else discover_meeting_sources(include_non_call_hubs=False)
+                zoom_call_windows = [c for c in all_candidates if c.provider_id == self.provider_id and c.is_call_stage]
                 for call_win in zoom_call_windows:
                     if call_win.hwnd != hwnd and not user32.IsIconic(call_win.hwnd):
                         descriptor.hwnd = call_win.hwnd
@@ -1583,8 +1728,10 @@ class ZoomDesktopCaptureProvider(MeetingCaptureProvider):
                     user_message="Zoom window is on the Workplace home hub rather than an active call",
                 )
             if user32.IsIconic(hwnd):
+                all_candidates = candidate_windows if candidate_windows is not None else discover_meeting_sources(include_non_call_hubs=False)
+                zoom_call_windows = [c for c in all_candidates if c.provider_id == self.provider_id and c.is_call_stage]
                 for call_win in zoom_call_windows:
-                    if call_win.hwnd != hwnd and not user32.IsIconic(call_win.hwnd):
+                    if call_win.hwnd != hwnd and not user32.IsIconic(call_win.hwnd) and call_win.bounds[2] >= 480 and call_win.bounds[3] >= 320:
                         descriptor.hwnd = call_win.hwnd
                         descriptor.window_title = call_win.window_title
                         return SourceValidationResult(
@@ -1602,8 +1749,10 @@ class ZoomDesktopCaptureProvider(MeetingCaptureProvider):
             descriptor.window_title = cur_title
             return SourceValidationResult(is_valid=True, active_hwnd=hwnd, reason="ok")
 
+        all_candidates = candidate_windows if candidate_windows is not None else discover_meeting_sources(include_non_call_hubs=False)
+        zoom_call_windows = [c for c in all_candidates if c.provider_id == self.provider_id and c.is_call_stage]
         for call_win in zoom_call_windows:
-            if not user32.IsIconic(call_win.hwnd):
+            if not user32.IsIconic(call_win.hwnd) and call_win.bounds[2] >= 480 and call_win.bounds[3] >= 320:
                 descriptor.hwnd = call_win.hwnd
                 descriptor.window_title = call_win.window_title
                 return SourceValidationResult(
@@ -1898,7 +2047,33 @@ class GenericCallWindowCaptureProvider(MeetingCaptureProvider):
                 reason="window_minimized",
                 user_message=f"{descriptor.platform_name} window is minimized",
             )
-        descriptor.window_title = get_window_title(hwnd)
+        cur_title = get_window_title(hwnd)
+        # Strict Call-Only Browser Tab Isolation for Teams Web & Zoom Web (block unrelated browser tabs!)
+        proc_low = (descriptor.process_name or "").strip().lower()
+        plat_low = (descriptor.platform_name or "").strip().lower()
+        is_browser_host = proc_low in GoogleMeetTabCaptureProvider.BROWSER_EXES or "(browser)" in plat_low
+        if is_browser_host:
+            try:
+                from voxlocal.audio.call_detector import (
+                    is_live_google_meet_title,
+                    is_live_teams_browser_title,
+                    is_live_zoom_browser_title,
+                )
+                tab_ok = (
+                    is_live_teams_browser_title(cur_title)
+                    or is_live_zoom_browser_title(cur_title)
+                    or is_live_google_meet_title(cur_title)
+                )
+                if not tab_ok:
+                    return SourceValidationResult(
+                        is_valid=False,
+                        active_hwnd=hwnd,
+                        reason="browser_tab_switched_away",
+                        user_message=f"Browser switched away from {descriptor.platform_name} — unrelated tab blocked",
+                    )
+            except Exception:
+                pass
+        descriptor.window_title = cur_title
         return SourceValidationResult(is_valid=True, active_hwnd=hwnd, reason="ok")
 
 
@@ -1943,7 +2118,14 @@ def discover_meeting_sources(include_non_call_hubs: bool = False) -> List[Meetin
                 return True
             bounds = get_window_rect(hwnd)
             is_iconic = bool(user32.IsIconic(hwnd))
-            if not is_iconic and (bounds[2] < 160 or bounds[3] < 120):
+            ex_style = 0
+            try:
+                ex_style = user32.GetWindowLongW(hwnd, -20)
+            except Exception:
+                ex_style = 0
+            if is_compact_or_pip_overlay(title, bounds, ex_style):
+                return True
+            if not is_iconic and (bounds[2] < 300 or bounds[3] < 200):
                 return True
             pid, proc_name = get_window_pid_and_process_name(hwnd)
             cls_name = get_window_class_name(hwnd)
@@ -2362,6 +2544,9 @@ class MeetingVideoRecorder:
         self._consecutive_blank_frames: int = 0
         self._capture_mode_preference: str = "auto"
         self._has_switched_to_fallback: bool = False
+        self._last_captured_hwnd: int = 0
+        self._bounded_frames_since_pw_probe: int = 0
+        self._last_capture_block_reason: str = ""
         self._has_ever_captured_live_window: bool = bool(source_descriptor and source_descriptor.hwnd and user32.IsWindow(source_descriptor.hwnd))
         self.health_monitor = VideoHealthMonitor(fps=self.fps)
 
@@ -2421,22 +2606,32 @@ class MeetingVideoRecorder:
 
         os.makedirs(os.path.dirname(os.path.abspath(self.output_path)), exist_ok=True)
 
-        if self.source_descriptor and self.source_descriptor.bounds and self.source_descriptor.bounds[2] > 0 and self.source_descriptor.bounds[3] > 0:
-            target_w = self.source_descriptor.bounds[2]
-            target_h = self.source_descriptor.bounds[3]
+        mon_x, mon_y, mon_w, mon_h = get_monitor_rect_for_hwnd(self.target_hwnd)
+        std_w = 1920 if mon_w >= 1920 else max(1280, mon_w)
+        std_h = 1080 if mon_h >= 1080 else max(720, mon_h)
+        if mon_w > 0 and mon_h > 0:
+            std_w, std_h = mon_w, mon_h
+
+        desc_bounds = self.source_descriptor.bounds if (self.source_descriptor and self.source_descriptor.bounds) else (0, 0, 0, 0)
+        bw, bh = int(desc_bounds[2] or 0), int(desc_bounds[3] or 0)
+        is_desc_iconic = bool(self.target_hwnd and user32.IsWindow(self.target_hwnd) and user32.IsIconic(self.target_hwnd))
+
+        if is_desc_iconic or bw < 960 or bh < 540:
+            # Never lock the H.264 stream to a minimized (160x28) or small restored window — use native monitor HD canvas
+            target_w, target_h = std_w, std_h
+        elif abs(bw - mon_w) <= 48 and abs(bh - mon_h) <= 48:
+            # Snap awkward near-fullscreen DWM-shadow or taskbar-trimmed dimensions (e.g. 1906x1080 / 1936x1096) to exact monitor HD
+            target_w, target_h = mon_w, mon_h
         else:
-            primary_w = int(user32.GetSystemMetrics(0) or 1920)
-            primary_h = int(user32.GetSystemMetrics(1) or 1080)
-            target_w = 1920 if primary_w >= 1920 else primary_w
-            target_h = 1080 if primary_h >= 1080 else primary_h
+            target_w, target_h = bw, bh
 
         if self.max_height > 0 and target_h > self.max_height:
             scale = self.max_height / float(target_h)
-            self._width = max(2, (int(target_w * scale) // 2) * 2)
-            self._height = max(2, (int(self.max_height) // 2) * 2)
+            self._width = max(320, (int(round(target_w * scale)) // 2) * 2)
+            self._height = max(240, (int(self.max_height) // 2) * 2)
         else:
-            self._width = max(2, (int(target_w) // 2) * 2)
-            self._height = max(2, (int(target_h) // 2) * 2)
+            self._width = max(320, (int(target_w) // 2) * 2)
+            self._height = max(240, (int(target_h) // 2) * 2)
 
         self._recording = True
         self._paused = False
@@ -2532,8 +2727,36 @@ class MeetingVideoRecorder:
                 return None
 
             arr = np.frombuffer(raw_buf, dtype=np.uint8).reshape((win_h, win_w, 4))
-            # Preserve complete window from all corners with zero margin loss
-            return np.ascontiguousarray(arr[:, :, :3])
+            # Strip invisible Win11 DWM drop-shadow borders when valid extended frame bounds were resolved
+            if (
+                crop_x >= 0
+                and crop_y >= 0
+                and vis_w >= 160
+                and vis_h >= 120
+                and (crop_x + vis_w) <= win_w
+                and (crop_y + vis_h) <= win_h
+            ):
+                bgr = np.ascontiguousarray(arr[crop_y : crop_y + vis_h, crop_x : crop_x + vis_w, :3])
+            else:
+                bgr = np.ascontiguousarray(arr[:, :, :3])
+
+            # DPI partial-render safeguard: if PrintWindow rendered scaled UI into the top-left corner leaving
+            # large solid-zero right & bottom margins (>15% width AND >15% height completely zero), trim cleanly.
+            bh, bw = bgr.shape[:2]
+            if bw >= 320 and bh >= 240:
+                row_nonzero = np.any(bgr[::4, ::4] != 0, axis=(1, 2))
+                col_nonzero = np.any(bgr[::4, ::4] != 0, axis=(0, 2))
+                if np.any(row_nonzero) and np.any(col_nonzero):
+                    last_r = int(np.where(row_nonzero)[0][-1]) * 4 + 4
+                    last_c = int(np.where(col_nonzero)[0][-1]) * 4 + 4
+                    if (
+                        last_r >= 240
+                        and last_c >= 320
+                        and last_r < int(bh * 0.85)
+                        and last_c < int(bw * 0.85)
+                    ):
+                        bgr = np.ascontiguousarray(bgr[: min(bh, last_r), : min(bw, last_c), :])
+            return bgr
         finally:
             gdi32.SelectObject(hdc_mem, old_obj)
             gdi32.DeleteObject(hbmp)
@@ -2541,14 +2764,15 @@ class MeetingVideoRecorder:
             user32.ReleaseDC(hwnd, hdc_win_ref)
 
     def _capture_window_bounded_screen(
-        self, screen_x: int, screen_y: int, vis_w: int, vis_h: int
+        self, screen_x: int, screen_y: int, vis_w: int, vis_h: int, draw_cursor: bool = False
     ) -> Optional[np.ndarray]:
-        """Capture hardware-accelerated DirectX pixels strictly within the meeting window bounds.
+        """Capture hardware-accelerated DirectX pixels strictly within verified bounds clamped to the virtual desktop.
 
         PRIVACY BOUNDARY:
-        Captures exclusively the rectangle `(screen_x, screen_y, vis_w, vis_h)` belonging
-        to the verified meeting window. Never captures anything outside these boundaries.
+        Used ONLY for verified local monitor screen-sharing OR unoccluded DirectX call stage fallback
+        when PrintWindow returns black. Clamps cleanly across multi-monitor & negative coordinates.
         """
+        screen_x, screen_y, vis_w, vis_h = clamp_rect_to_virtual_screen(screen_x, screen_y, vis_w, vis_h)
         if vis_w <= 16 or vis_h <= 16:
             return None
 
@@ -2580,17 +2804,18 @@ class MeetingVideoRecorder:
             if not ok:
                 return None
 
-            # Render mouse cursor if inside bounds
-            try:
-                ci = CURSORINFO()
-                ci.cbSize = ctypes.sizeof(CURSORINFO)
-                if user32.GetCursorInfo(ctypes.byref(ci)) and (ci.flags & 1):
-                    c_x = int(ci.ptScreenPos.x - screen_x)
-                    c_y = int(ci.ptScreenPos.y - screen_y)
-                    if 0 <= c_x < vis_w and 0 <= c_y < vis_h:
-                        user32.DrawIconEx(hdc_mem, c_x, c_y, ci.hCursor, 0, 0, 0, 0, 3)
-            except Exception:
-                pass
+            # Render mouse cursor only during active local monitor screen sharing
+            if draw_cursor:
+                try:
+                    ci = CURSORINFO()
+                    ci.cbSize = ctypes.sizeof(CURSORINFO)
+                    if user32.GetCursorInfo(ctypes.byref(ci)) and (ci.flags & 1):
+                        c_x = int(ci.ptScreenPos.x - screen_x)
+                        c_y = int(ci.ptScreenPos.y - screen_y)
+                        if 0 <= c_x < vis_w and 0 <= c_y < vis_h:
+                            user32.DrawIconEx(hdc_mem, c_x, c_y, ci.hCursor, 0, 0, 0, 0, 3)
+                except Exception:
+                    pass
 
             bmi = BITMAPINFO()
             bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -2620,49 +2845,72 @@ class MeetingVideoRecorder:
         """Capture `hwnd` via PrintWindow(PW_RENDERFULLCONTENT) with strict call-only isolation.
 
         Maintains Call-Only Privacy Guarantee:
-        - When the window is visible, captures full hardware-accelerated DirectX presentation and video.
-        - Never falls back to GetDC(0) desktop screen capture if an unrelated desktop application
-          (Chrome, Edge, Excel, Outlook, IDE, Explorer) is active in the foreground.
-        - If another app/tab is active or the meeting stage is in the background, NEVER blits desktop.
+        - Captures via PrintWindow(PW_RENDERFULLCONTENT) even when the meeting window is behind
+          another app (so switching to Excel/Chrome/Notes keeps recording the meeting cleanly!).
+        - Resets capture mode preference on every HWND change so a transient bad window never
+          latches GetDC(0) mode onto the main call stage.
+        - Never falls back to GetDC(0) window-bounded capture if ANY foreign window (including
+          VOX Notetaker, Explorer, Excel, or browser) overlaps even a single probe point.
+        - Never returns an all-black PrintWindow frame as valid; fails closed to None so the
+          neutral pause card renders instead of black frames or leaked pixels.
         """
+        self._last_capture_block_reason = ""
         if not hwnd or hwnd <= 0 or not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
             return None
 
-        _, _, win_w, win_h = get_window_rect(hwnd)
+        if hwnd != self._last_captured_hwnd:
+            self._last_captured_hwnd = hwnd
+            self._capture_mode_preference = "auto"
+            self._consecutive_blank_frames = 0
+            self._bounded_frames_since_pw_probe = 0
+
+        rect = get_window_rect(hwnd)
+        win_w, win_h = rect[2], rect[3]
         if win_w <= 16 or win_h <= 16:
             return None
 
         crop_x, crop_y, vis_w, vis_h = get_dwm_visible_crop_offsets(hwnd, win_w, win_h)
-        rect = get_window_rect(hwnd)
         screen_x = rect[0] + crop_x
         screen_y = rect[1] + crop_y
 
-        # Foreground / Z-order occlusion check: never capture desktop pixels when another app covers stage
+        # Strict 9-point + foreground Z-order occlusion check (zero exemptions)
         target_pid = getattr(self.source_descriptor, "pid", 0) or 0
         is_foreign_app_foreground = is_window_occluded_by_foreign_app(
             hwnd, (screen_x, screen_y, vis_w, vis_h), target_pid=target_pid
         )
 
-        # Fast path if already in window_bounded mode AND no foreign app is in foreground
+        # If currently in window_bounded mode, periodically re-probe isolated PrintWindow (~every 2s)
         if self._capture_mode_preference == "window_bounded" and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+            self._bounded_frames_since_pw_probe += 1
+            if self._bounded_frames_since_pw_probe >= max(15, self.fps * 2):
+                self._bounded_frames_since_pw_probe = 0
+                probe_pw = self._capture_print_window(hwnd, win_w, win_h, crop_x, crop_y, vis_w, vis_h)
+                if probe_pw is not None and not self._is_black_or_blank_frame(probe_pw):
+                    self._capture_mode_preference = "auto"
+                    self._consecutive_blank_frames = 0
+                    return probe_pw
+
             if not is_foreign_app_foreground:
                 frame = self._capture_window_bounded_screen(screen_x, screen_y, vis_w, vis_h)
                 if frame is not None and not self._is_black_or_blank_frame(frame):
                     return frame
-            # Foreign app is active: try isolated PrintWindow to keep meeting stage in background
+
+            # Foreign app is covering the window: try 100% isolated PrintWindow so call keeps recording behind it
             frame_pw = self._capture_print_window(hwnd, win_w, win_h, crop_x, crop_y, vis_w, vis_h)
             if frame_pw is not None and not self._is_black_or_blank_frame(frame_pw):
+                self._capture_mode_preference = "auto"
+                self._consecutive_blank_frames = 0
                 return frame_pw
-            # Fails closed: do not leak foreign app
+            self._last_capture_block_reason = "window_occluded" if is_foreign_app_foreground else "window_frame_unavailable"
             return None
 
-        # Primary capture: PrintWindow(PW_RENDERFULLCONTENT) - completely isolated from other windows
+        # Primary capture: PrintWindow(PW_RENDERFULLCONTENT) — completely isolated from overlapping windows
         frame_pw = self._capture_print_window(hwnd, win_w, win_h, crop_x, crop_y, vis_w, vis_h)
         if frame_pw is not None and not self._is_black_or_blank_frame(frame_pw):
             self._consecutive_blank_frames = 0
             return frame_pw
 
-        # Fallback to window-bounded DWM ONLY IF no foreign application is occluding the stage
+        # Fallback to window-bounded DWM ONLY IF window is visible, non-iconic, AND 100% unoccluded
         self._consecutive_blank_frames += 1
         if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd) and not is_foreign_app_foreground:
             frame_bounded = self._capture_window_bounded_screen(screen_x, screen_y, vis_w, vis_h)
@@ -2674,16 +2922,15 @@ class MeetingVideoRecorder:
                         hwnd,
                     )
                 self._capture_mode_preference = "window_bounded"
+                self._bounded_frames_since_pw_probe = 0
                 self._consecutive_blank_frames = 0
                 return frame_bounded
 
-        if frame_pw is not None:
-            return frame_pw
-
+        self._last_capture_block_reason = "window_occluded" if is_foreign_app_foreground else "window_frame_unavailable"
         return None
 
     def _fit_frame_to_canvas(self, bgr: np.ndarray) -> np.ndarray:
-        """Fit a captured BGR frame into `(self._height, self._width, 3)` preserving aspect ratio."""
+        """Fit a captured BGR frame into `(self._height, self._width, 3)` preserving aspect ratio with crisp text scaling."""
         src_h, src_w = bgr.shape[:2]
         if src_w == self._width and src_h == self._height:
             return np.ascontiguousarray(bgr)
@@ -2695,7 +2942,8 @@ class MeetingVideoRecorder:
         try:
             from PIL import Image
             img = Image.fromarray(bgr)
-            resized_img = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+            resample = Image.Resampling.BICUBIC if (new_w < src_w or new_h < src_h) else Image.Resampling.BILINEAR
+            resized_img = img.resize((new_w, new_h), resample)
             resized = np.asarray(resized_img, dtype=np.uint8)
         except Exception:
             y_idx = np.linspace(0, src_h - 1, new_h).astype(np.int32)
@@ -2705,7 +2953,7 @@ class MeetingVideoRecorder:
         if new_w == self._width and new_h == self._height:
             return np.ascontiguousarray(resized)
 
-        canvas = np.zeros((self._height, self._width, 3), dtype=np.uint8)
+        canvas = np.full((self._height, self._width, 3), (18, 19, 23), dtype=np.uint8)
         off_y = (self._height - new_h) // 2
         off_x = (self._width - new_w) // 2
         canvas[off_y : off_y + new_h, off_x : off_x + new_w] = resized
@@ -2743,8 +2991,19 @@ class MeetingVideoRecorder:
             draw.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=(28, 30, 36), outline=(75, 85, 99), width=1)
 
             title_text = "Meeting Visuals Paused · Call Stage Minimized"
+            sub_text = "Audio recording continues in full fidelity."
             if reason == "non_meeting_view_active":
                 title_text = "Meeting Visuals Paused · Viewing Hub/Chat"
+            elif reason == "browser_tab_switched_away":
+                title_text = "Meeting Visuals Paused · Viewing Another Tab"
+                sub_text = "Unrelated browser tabs are blocked for privacy. Audio continues."
+            elif reason == "window_occluded":
+                title_text = "Meeting Visuals Paused · Call Window Covered"
+                sub_text = "Other apps on your screen are hidden for privacy. Audio continues."
+            elif reason == "window_frame_unavailable":
+                title_text = "Meeting Visuals Paused · Waiting for Call Frame"
+            elif reason == "pending_call_connect":
+                title_text = "Waiting for Meeting Window to Connect..."
             elif "presentation" in reason:
                 title_text = "Presentation Initializing..."
 
@@ -2753,7 +3012,7 @@ class MeetingVideoRecorder:
             time_str = f"{m:02d}:{s:02d}"
 
             draw.text((x0 + 24, y0 + 30), title_text, fill=(241, 245, 249))
-            draw.text((x0 + 24, y0 + 70), "Audio recording continues in full fidelity.", fill=(148, 163, 184))
+            draw.text((x0 + 24, y0 + 70), sub_text, fill=(148, 163, 184))
             draw.text((x0 + 24, y0 + 105), f"Meeting Time: {time_str} · Automatic capture recovery active", fill=(100, 116, 139))
 
             rgb = np.asarray(img, dtype=np.uint8)
@@ -2845,17 +3104,23 @@ class MeetingVideoRecorder:
                 if validation.reason in ("window_closed", "meeting_ended"):
                     if window_closed_since == 0.0:
                         window_closed_since = time.perf_counter()
-                    grace_limit = getattr(self, "grace_period_sec", 1.5)
+                    grace_limit = getattr(self, "grace_period_sec", 2.0)
                     if time.perf_counter() - window_closed_since < grace_limit:
                         try:
                             plat_hint = self.source_descriptor.platform_name if self.source_descriptor else ""
                             re_desc = resolve_meeting_source(platform_hint=plat_hint)
-                            if re_desc is not None and re_desc.hwnd and user32.IsWindow(re_desc.hwnd):
+                            if (
+                                re_desc is not None
+                                and re_desc.is_call_stage
+                                and re_desc.hwnd
+                                and user32.IsWindow(re_desc.hwnd)
+                                and not is_compact_or_pip_overlay(re_desc.window_title, re_desc.bounds, 0, plat_hint)
+                            ):
                                 logger.info(
                                     "MeetingVideoRecorder: Re-bound to new call window HWND=%s ('%s') during grace period",
                                     re_desc.hwnd,
                                     re_desc.window_title,
-                                    )
+                                )
                                 self.source_descriptor = re_desc
                                 self.target_hwnd = re_desc.hwnd
                                 self.validator.descriptor = re_desc
@@ -2901,32 +3166,31 @@ class MeetingVideoRecorder:
                             frame_bgr = self._fit_frame_to_canvas(ext_bgr)
                             frame_source_type = "browser_tab"
 
-                    # 2. Check active screen-sharing or application presentation (Teams/Zoom)
+                    # 2. Check active screen-sharing or detached pop-out presentation (Teams/Zoom)
                     if frame_bgr is None and getattr(self.source_descriptor, "is_presenting", False):
                         p_hwnd = getattr(self.source_descriptor, "presentation_hwnd", 0)
                         p_bounds = getattr(self.source_descriptor, "presentation_bounds", None)
 
-                        # 2a. Display / screen presentation: prioritize the full monitor being shared
-                        if p_bounds and p_bounds[2] >= 480 and p_bounds[3] >= 360:
-                            raw_bgr = self._capture_window_bounded_screen(
-                                p_bounds[0], p_bounds[1], p_bounds[2], p_bounds[3]
-                            )
-                            if raw_bgr is not None and not self._is_black_or_blank_frame(raw_bgr):
-                                frame_bgr = self._fit_frame_to_canvas(raw_bgr)
-                                frame_source_type = "presentation_screen"
-
-                        # 2b. Specific application window presentation (PowerPoint, browser, etc.)
-                        if frame_bgr is None and p_hwnd and user32.IsWindow(p_hwnd) and not user32.IsIconic(p_hwnd):
+                        # 2a. Detached pop-out remote presentation window -> strictly isolated PrintWindow (never desktop)
+                        if p_hwnd and user32.IsWindow(p_hwnd) and not user32.IsIconic(p_hwnd):
                             _, _, pw_w, pw_h = get_window_rect(p_hwnd)
-                            # Ensure it is an actual application window (>= 480x360), not a mini PIP or toolbar
-                            if pw_w >= 480 and pw_h >= 360:
+                            if pw_w >= 480 and pw_h >= 320:
                                 try:
                                     raw_bgr = self._capture_isolated_window_bgr(p_hwnd)
                                     if raw_bgr is not None and not self._is_black_or_blank_frame(raw_bgr):
                                         frame_bgr = self._fit_frame_to_canvas(raw_bgr)
-                                        frame_source_type = "presentation_window"
+                                        frame_source_type = "presentation"
                                 except Exception:
                                     raw_bgr = None
+
+                        # 2b. Verified local monitor presentation (presenter control bar active on shared monitor)
+                        if frame_bgr is None and not p_hwnd and p_bounds and p_bounds[2] >= 480 and p_bounds[3] >= 360:
+                            raw_bgr = self._capture_window_bounded_screen(
+                                p_bounds[0], p_bounds[1], p_bounds[2], p_bounds[3], draw_cursor=True
+                            )
+                            if raw_bgr is not None and not self._is_black_or_blank_frame(raw_bgr):
+                                frame_bgr = self._fit_frame_to_canvas(raw_bgr)
+                                frame_source_type = "presentation"
 
                     # 3. Capture locked window via PrintWindow or Window-Bounded DWM fallback
                     if frame_bgr is None and validation.active_hwnd > 0:
@@ -2949,24 +3213,30 @@ class MeetingVideoRecorder:
 
                 if should_recover:
                     logger.warning(
-                        "VideoHealthMonitor triggered recovery: consecutive blank frames on HWND=%s (%s). Attempting rebind/fallback...",
+                        "VideoHealthMonitor triggered recovery: consecutive blank frames on HWND=%s (%s). Attempting rebind...",
                         validation.active_hwnd,
                         validation.reason,
                     )
-                    self._capture_mode_preference = "window_bounded"
                     re_desc = resolve_meeting_source(
                         platform_hint=self.source_descriptor.platform_name if self.source_descriptor else ""
                     )
-                    if re_desc and re_desc.hwnd and re_desc.hwnd != validation.active_hwnd:
+                    if (
+                        re_desc
+                        and re_desc.is_call_stage
+                        and re_desc.hwnd
+                        and re_desc.hwnd != validation.active_hwnd
+                        and not is_compact_or_pip_overlay(re_desc.window_title, re_desc.bounds, 0, re_desc.platform_name)
+                    ):
                         with self._descriptor_lock:
                             if self.source_descriptor:
                                 self.source_descriptor.hwnd = re_desc.hwnd
                                 self.source_descriptor.window_title = re_desc.window_title
                                 self.target_hwnd = re_desc.hwnd
+                        self._capture_mode_preference = "auto"
                         validation.active_hwnd = re_desc.hwnd
                         self.health_monitor.record_recovery(success=True, reason="rebound_to_new_stage")
                     else:
-                        self.health_monitor.record_recovery(success=True, reason="switched_to_window_bounded")
+                        self.health_monitor.record_recovery(success=False, reason="no_alternate_primary_stage")
 
                 active_elapsed = max(0.0, time.perf_counter() - recording_start_clock - paused_time_accum)
 
@@ -2981,8 +3251,13 @@ class MeetingVideoRecorder:
                     if gap_dur < 1.5 and self._last_valid_frame is not None:
                         frame_bgr = self._draw_subtle_pause_indicator(self._last_valid_frame)
                     else:
+                        gap_reason = (
+                            validation.reason
+                            if not validation.is_valid
+                            else (self._last_capture_block_reason or "window_frame_unavailable")
+                        )
                         frame_bgr = self._build_neutral_video_gap_frame(
-                            validation.reason if not validation.is_valid else "window_frame_unavailable",
+                            gap_reason,
                             validation.user_message,
                             elapsed_seconds=active_elapsed,
                         )

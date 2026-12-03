@@ -172,6 +172,7 @@ class AudioInputMonitor:
         mic_active: bool,
         sys_active: bool,
         is_paused: bool = False,
+        mic_suppressed: bool = False,
         now_mono: Optional[float] = None,
     ) -> List[str]:
         """
@@ -218,8 +219,13 @@ class AudioInputMonitor:
                         self._append_warning_locked("zero_byte_stream", trk, msg, elapsed_sec)
                         emitted.append(msg)
 
-                # 3. Persistent silence stall alert
-                if trk == "mic" and bool(st["silence_stall_active"]) and float(st["continuous_silence_sec"]) >= 12.0:
+                # 3. Persistent silence stall alert (suppressed when user intentionally muted in Teams/Zoom/Meet)
+                if (
+                    trk == "mic"
+                    and not mic_suppressed
+                    and bool(st["silence_stall_active"])
+                    and float(st["continuous_silence_sec"]) >= 12.0
+                ):
                     if (ts - float(st["_last_silence_warn_ts"])) >= 45.0:
                         st["_last_silence_warn_ts"] = ts
                         msg = (
@@ -443,9 +449,24 @@ class MeetingRecorder:
         self._mic_zi: Optional[np.ndarray] = None
         self._mic_noise_floor: float = 0.001
         self._input_monitor = AudioInputMonitor()
+        self._meeting_mic_muted: bool = False
+        self._meeting_mic_mute_reason: str = ""
+        self._meeting_mic_muted_sec: float = 0.0
 
         self.on_status_tick: Optional[Callable[[float, float, float, bool, bool], None]] = None
         self.on_device_warning: Optional[Callable[[str], None]] = None
+
+    @property
+    def is_meeting_mic_muted(self) -> bool:
+        return bool(self._meeting_mic_muted)
+
+    def set_meeting_mic_muted(self, muted: bool, reason: str = "") -> None:
+        """Silence VOX microphone capture while muted in Teams/Zoom/Meet/Webex (keeps timeline sync intact)."""
+        with self._lock:
+            self._meeting_mic_muted = bool(muted)
+            self._meeting_mic_mute_reason = str(reason or "")
+            if muted and self._mic is not None:
+                self._mic.level = 0.0
 
     def get_audio_diagnostics(self) -> Dict[str, object]:
         """Return non-destructive per-track signal diagnostics (RMS dBFS, peak dBFS, noise floor, clipping)."""
@@ -529,6 +550,9 @@ class MeetingRecorder:
                 self._mic_sos = None
                 self._mic_zi = None
             self._mic_noise_floor = 0.001
+            self._meeting_mic_muted = False
+            self._meeting_mic_mute_reason = ""
+            self._meeting_mic_muted_sec = 0.0
             self._input_monitor.reset()
             open_err = None
             try:
@@ -702,6 +726,7 @@ class MeetingRecorder:
         health_snap = self._input_monitor.snapshot()
         health_snap["elapsed_sec"] = round(float(duration), 3)
         health_snap["capture_mode"] = self._mode
+        health_snap["meeting_mic_muted_sec"] = round(float(self._meeting_mic_muted_sec), 2)
         health_snap["wav_sizes_bytes"] = {
             "mic": mic_path.stat().st_size if (mic_path and mic_path.exists()) else 0,
             "system": sys_path.stat().st_size if (sys_path and sys_path.exists()) else 0,
@@ -758,32 +783,38 @@ class MeetingRecorder:
             if final:
                 chunk = np.concatenate([chunk, self._mic_rs.flush()])
             if chunk.size > 0:
-                # 1. Real-time 85Hz High-pass Filter (cuts mechanical desk rumble & low-end AC hum)
-                if self._mic_sos is not None and self._mic_zi is not None:
-                    try:
-                        chunk, self._mic_zi = signal.sosfilt(self._mic_sos, chunk, zi=self._mic_zi)
-                        chunk = chunk.astype(np.float32)
-                    except Exception:
-                        pass
+                if self._meeting_mic_muted:
+                    # Privacy mute guard: replace mic audio with exact-length silence while muted in Teams/Zoom/Meet
+                    self._meeting_mic_muted_sec += float(chunk.size) / float(TARGET_SAMPLE_RATE)
+                    chunk = np.zeros(chunk.size, dtype=np.float32)
+                else:
+                    # 1. Real-time 85Hz High-pass Filter (cuts mechanical desk rumble & low-end AC hum)
+                    if self._mic_sos is not None and self._mic_zi is not None:
+                        try:
+                            chunk, self._mic_zi = signal.sosfilt(self._mic_sos, chunk, zi=self._mic_zi)
+                            chunk = chunk.astype(np.float32)
+                        except Exception:
+                            pass
 
-                # 2. Controlled gain & soft-knee peak limiting to max 0.65 (preserve raw quiet endings without downward gating)
-                if self.mic_gain != 1.0:
-                    scale = max(0.5, min(2.0, float(self.mic_gain)))
-                    chunk = chunk * scale
+                    # 2. Controlled gain & soft-knee peak limiting to max 0.65 (preserve raw quiet endings without downward gating)
+                    if self.mic_gain != 1.0:
+                        scale = max(0.5, min(2.0, float(self.mic_gain)))
+                        chunk = chunk * scale
 
-                abs_c = np.abs(chunk)
-                knee = 0.55
-                over = abs_c > knee
-                if np.any(over):
-                    chunk = np.where(
-                        abs_c <= knee,
-                        chunk,
-                        np.sign(chunk) * (knee + 0.15 * np.tanh((abs_c - knee) / 0.15)),
-                    )
-                chunk = np.clip(chunk, -0.68, 0.68)
+                    abs_c = np.abs(chunk)
+                    knee = 0.55
+                    over = abs_c > knee
+                    if np.any(over):
+                        chunk = np.where(
+                            abs_c <= knee,
+                            chunk,
+                            np.sign(chunk) * (knee + 0.15 * np.tanh((abs_c - knee) / 0.15)),
+                        )
+                    chunk = np.clip(chunk, -0.68, 0.68)
             self._mic.append(chunk)
-            self._input_monitor.observe("mic", chunk)
-            self._mic.level = compute_rms_level(chunk[-1600:]) if chunk.size else self._mic.level * 0.5
+            if not self._meeting_mic_muted:
+                self._input_monitor.observe("mic", chunk)
+            self._mic.level = 0.0 if self._meeting_mic_muted else (compute_rms_level(chunk[-1600:]) if chunk.size else self._mic.level * 0.5)
 
         if self._sys:
             parts = []
@@ -841,6 +872,7 @@ class MeetingRecorder:
                     mic_active=mic_ok,
                     sys_active=sys_ok,
                     is_paused=is_paused,
+                    mic_suppressed=self._meeting_mic_muted,
                 )
                 low_mic_msg = self._input_monitor.evaluate_low_mic_warning(elapsed)
                 if low_mic_msg:

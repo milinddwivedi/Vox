@@ -94,10 +94,14 @@ CONSENT_KEY = (
 # (substring in registry key, lowercase) -> (friendly name, is_browser)
 CALL_APPS: List[Tuple[str, str, bool]] = [
     ("zoom.exe", "Zoom", False),
+    ("cpthost.exe", "Zoom", False),
     ("msteams_", "Microsoft Teams", False),
     ("ms-teams.exe", "Microsoft Teams", False),
+    ("msteams.exe", "Microsoft Teams", False),
     ("#teams.exe", "Microsoft Teams", False),
+    ("teams.exe", "Microsoft Teams", False),
     ("webex", "Webex", False),
+    ("atmgr.exe", "Webex", False),
     ("ciscocollabhost", "Webex", False),
     ("skype", "Skype", False),
     ("discord.exe", "Discord", False),
@@ -312,6 +316,32 @@ _ZOOM_NATIVE_CALL_CLASSES: Set[str] = {
 }
 
 
+_COMPACT_OR_PIP_TITLE_RE = re.compile(
+    r"(?:\bmeeting\s+compact\s+view\b|\bcompact\s+view\s*\||\bcall\s+monitor\b|"
+    r"\bpicture[\s-]+in[\s-]+picture\b|\bfloating\s+meeting\b|\bmini\s+window\b)",
+    re.IGNORECASE,
+)
+
+
+def is_compact_or_pip_window(
+    plat: str,
+    title: str,
+    bounds: Tuple[int, int, int, int] = (0, 0, 0, 0),
+    ex_style: int = 0,
+) -> bool:
+    """Return True for Teams/Zoom floating PiP / compact-view companion overlays (never primary call stages)."""
+    t = (title or "").strip()
+    if t and _COMPACT_OR_PIP_TITLE_RE.search(t):
+        return True
+    w, h = int(bounds[2] or 0), int(bounds[3] or 0)
+    is_topmost = bool(ex_style & 0x00000008)
+    plat_low = (plat or "").strip().lower()
+    if is_topmost and w > 0 and h > 0 and (w < 540 or h < 360):
+        if any(p in plat_low for p in ("teams", "zoom", "meet", "webex")):
+            return True
+    return False
+
+
 def is_pre_join_or_non_live_title(title: str) -> bool:
     """Return True when a title indicates pre-join, lobby, launcher, auth, or scheduler UI."""
     t = (title or "").strip()
@@ -455,8 +485,12 @@ def list_all_meeting_windows(
             # Reject windows smaller than minimum call stage canvas (toasts, mini-prompts)
             if w < 480 or h < 340:
                 return True
-        # Reject notification toasts, pre-join/lobby prompts, portals, and scheduler pages
-        if is_pre_join_or_non_live_title(title) or is_non_meeting_web_portal(title) or any(skip in title_lower for skip in (
+        # Reject notification toasts, pre-join/lobby prompts, portals, scheduler pages, and compact/PiP overlays
+        if (
+            is_compact_or_pip_window("", title, (rect_left, rect_top, w, h))
+            or is_pre_join_or_non_live_title(title)
+            or is_non_meeting_web_portal(title)
+            or any(skip in title_lower for skip in (
             "waiting in the lobby",
             "in the lobby",
             "waiting for host",
@@ -472,8 +506,10 @@ def list_all_meeting_windows(
             "notification",
             "prompt",
             "alert",
-        )):
+        ))
+        ):
             return True
+        ex_style = 0
         try:
             style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
             ex_style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
@@ -542,6 +578,8 @@ def list_all_meeting_windows(
         ):
             platform = "Webex"
         if platform:
+            if is_compact_or_pip_window(platform, title, (rect_left, rect_top, w, h), ex_style):
+                return True
             if is_iconic and (is_non_call_hub(platform, title) or is_leaving_title(title)):
                 return True
             candidates.append((hwnd, platform, title, (rect_left, rect_top, w, h)))
@@ -570,9 +608,14 @@ def list_all_meeting_windows(
     return candidates
 
 def is_non_call_hub(plat: str, t_title: str) -> bool:
-    """True if window is a main hub/launcher/chat/waiting-room, web portal, or document/PDF rather than a live active call stage."""
+    """True if window is a main hub/launcher/chat/waiting-room, compact PiP overlay, web portal, or document/PDF rather than a live active call stage."""
     tl = (t_title or "").strip().lower()
-    if _is_non_meeting_document_window(tl, "") or is_non_meeting_web_portal(t_title) or is_pre_join_or_non_live_title(t_title):
+    if (
+        is_compact_or_pip_window(plat, t_title)
+        or _is_non_meeting_document_window(tl, "")
+        or is_non_meeting_web_portal(t_title)
+        or is_pre_join_or_non_live_title(t_title)
+    ):
         return True
     plat_norm = (plat or "").strip().lower()
     if any(skip in tl for skip in (
@@ -719,9 +762,239 @@ def find_meeting_window(app_name: str = "") -> Optional[Tuple[int, str, Tuple[in
     h, _plat, title, bounds = all_wins[0]
     return (h, title, bounds)
 
+_WASAPI_NATIVE_RENDER_EXES: Tuple[str, ...] = (
+    "ms-teams.exe",
+    "teams.exe",
+    "msteams.exe",
+    "zoom.exe",
+    "cpthost.exe",
+    "ciscocollabhost.exe",
+    "atmgr.exe",
+    "webex",
+    "skype",
+    "discord.exe",
+    "whatsapp",
+    "telegram",
+)
+
+
+class _ComGuid(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    @classmethod
+    def from_str(cls, s: str) -> "_ComGuid":
+        parts = s.strip("{}").split("-")
+        d4 = bytes.fromhex(parts[3] + parts[4])
+        return cls(
+            int(parts[0], 16),
+            int(parts[1], 16),
+            int(parts[2], 16),
+            (ctypes.c_ubyte * 8)(*d4),
+        )
+
+
+_CLSID_MMDEVICE_ENUMERATOR = _ComGuid.from_str("BCDE0395-E52F-467C-8E3D-C4579291692E")
+_IID_IMMDEVICE_ENUMERATOR = _ComGuid.from_str("A95664D2-9614-4F35-A746-DE8DB63617E6")
+_IID_IAUDIOSESSION_MANAGER2 = _ComGuid.from_str("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F")
+_IID_IAUDIOSESSION_CONTROL2 = _ComGuid.from_str("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D")
+_WASAPI_CACHE_LOCK = threading.Lock()
+_WASAPI_CACHE_TS = 0.0
+_WASAPI_CACHE_VAL: Tuple[Set[str], Set[str]] = (set(), set())
+
+
+def _com_vtable_fn(obj: ctypes.c_void_p, idx: int, restype, *argtypes):
+    vt = ctypes.cast(ctypes.cast(obj, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vt[idx])
+
+
+def _pid_to_exe_basename(pid: int) -> str:
+    if not pid or pid <= 0:
+        return ""
+    h_proc = kernel32.OpenProcess(0x1000, False, int(pid))
+    if not h_proc:
+        return ""
+    try:
+        import os as _os
+        buf_len = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(1024)
+        if kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(buf_len)):
+            return _os.path.basename(buf.value).lower()
+    except Exception:
+        return ""
+    finally:
+        kernel32.CloseHandle(h_proc)
+    return ""
+
+
+def _wasapi_active_audio_exes(cache_ttl_sec: float = 0.45) -> Tuple[Set[str], Set[str]]:
+    """Query Windows Core Audio (WASAPI IAudioSessionManager2) for processes with ACTIVE audio sessions.
+
+    Returns `(active_capture_exes, active_render_exes)` using pure ctypes (zero external deps).
+    Crucially works on Windows 11 builds where `ConsentStore\\microphone` registry stops updating,
+    and detects muted native Teams/Zoom calls via active `eRender` call-audio sessions.
+    """
+    global _WASAPI_CACHE_TS, _WASAPI_CACHE_VAL
+    now = time.monotonic()
+    with _WASAPI_CACHE_LOCK:
+        if (now - _WASAPI_CACHE_TS) < cache_ttl_sec:
+            return set(_WASAPI_CACHE_VAL[0]), set(_WASAPI_CACHE_VAL[1])
+
+    capture_exes: Set[str] = set()
+    render_exes: Set[str] = set()
+    ole32 = getattr(ctypes.windll, "ole32", None)
+    if ole32 is None:
+        return capture_exes, render_exes
+
+    co_init_hr = -1
+    need_uninit = False
+    try:
+        co_init_hr = int(ole32.CoInitializeEx(None, 0))  # COINIT_MULTITHREADED
+        # S_OK (0) or S_FALSE (1) -> balanced CoUninitialize required.
+        # RPC_E_CHANGED_MODE (0x80010106) -> COM already initialized as STA on this thread; do NOT uninit.
+        if co_init_hr in (0, 1):
+            need_uninit = True
+        elif (co_init_hr & 0xFFFFFFFF) != 0x80010106:
+            return capture_exes, render_exes
+
+        enum_ptr = ctypes.c_void_p()
+        hr = int(
+            ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_MMDEVICE_ENUMERATOR),
+                None,
+                23,  # CLSCTX_ALL
+                ctypes.byref(_IID_IMMDEVICE_ENUMERATOR),
+                ctypes.byref(enum_ptr),
+            )
+        )
+        if hr != 0 or not enum_ptr.value:
+            return capture_exes, render_exes
+
+        try:
+            for flow, target_set in ((0, render_exes), (1, capture_exes)):  # eRender=0, eCapture=1
+                coll_ptr = ctypes.c_void_p()
+                hr_e = _com_vtable_fn(
+                    enum_ptr, 3, ctypes.c_long, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)
+                )(enum_ptr, flow, 1, ctypes.byref(coll_ptr))  # DEVICE_STATE_ACTIVE=1
+                if hr_e != 0 or not coll_ptr.value:
+                    continue
+                try:
+                    dev_cnt = ctypes.c_uint32(0)
+                    _com_vtable_fn(coll_ptr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_uint32))(
+                        coll_ptr, ctypes.byref(dev_cnt)
+                    )
+                    for di in range(min(int(dev_cnt.value), 32)):
+                        dev_ptr = ctypes.c_void_p()
+                        if (
+                            _com_vtable_fn(
+                                coll_ptr, 4, ctypes.c_long, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)
+                            )(coll_ptr, di, ctypes.byref(dev_ptr))
+                            != 0
+                            or not dev_ptr.value
+                        ):
+                            continue
+                        try:
+                            mgr_ptr = ctypes.c_void_p()
+                            hr_a = _com_vtable_fn(
+                                dev_ptr,
+                                3,
+                                ctypes.c_long,
+                                ctypes.POINTER(_ComGuid),
+                                wintypes.DWORD,
+                                ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_void_p),
+                            )(dev_ptr, ctypes.byref(_IID_IAUDIOSESSION_MANAGER2), 23, None, ctypes.byref(mgr_ptr))
+                            if hr_a != 0 or not mgr_ptr.value:
+                                continue
+                            try:
+                                se_ptr = ctypes.c_void_p()
+                                if (
+                                    _com_vtable_fn(mgr_ptr, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                                        mgr_ptr, ctypes.byref(se_ptr)
+                                    )
+                                    != 0
+                                    or not se_ptr.value
+                                ):
+                                    continue
+                                try:
+                                    scnt = ctypes.c_int(0)
+                                    _com_vtable_fn(se_ptr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                                        se_ptr, ctypes.byref(scnt)
+                                    )
+                                    for si in range(min(int(scnt.value), 64)):
+                                        ctl_ptr = ctypes.c_void_p()
+                                        if (
+                                            _com_vtable_fn(
+                                                se_ptr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+                                            )(se_ptr, si, ctypes.byref(ctl_ptr))
+                                            != 0
+                                            or not ctl_ptr.value
+                                        ):
+                                            continue
+                                        try:
+                                            state = ctypes.c_int(-1)
+                                            _com_vtable_fn(ctl_ptr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                                                ctl_ptr, ctypes.byref(state)
+                                            )
+                                            if state.value != 1:  # AudioSessionStateActive == 1
+                                                continue
+                                            ctl2_ptr = ctypes.c_void_p()
+                                            if (
+                                                _com_vtable_fn(
+                                                    ctl_ptr,
+                                                    0,
+                                                    ctypes.c_long,
+                                                    ctypes.POINTER(_ComGuid),
+                                                    ctypes.POINTER(ctypes.c_void_p),
+                                                )(ctl_ptr, ctypes.byref(_IID_IAUDIOSESSION_CONTROL2), ctypes.byref(ctl2_ptr))
+                                                == 0
+                                                and ctl2_ptr.value
+                                            ):
+                                                try:
+                                                    spid = wintypes.DWORD(0)
+                                                    _com_vtable_fn(
+                                                        ctl2_ptr, 14, ctypes.c_long, ctypes.POINTER(wintypes.DWORD)
+                                                    )(ctl2_ptr, ctypes.byref(spid))
+                                                    exe = _pid_to_exe_basename(int(spid.value))
+                                                    if exe:
+                                                        target_set.add(exe)
+                                                finally:
+                                                    _com_vtable_fn(ctl2_ptr, 2, ctypes.c_uint32)(ctl2_ptr)
+                                        finally:
+                                            _com_vtable_fn(ctl_ptr, 2, ctypes.c_uint32)(ctl_ptr)
+                                finally:
+                                    _com_vtable_fn(se_ptr, 2, ctypes.c_uint32)(se_ptr)
+                            finally:
+                                _com_vtable_fn(mgr_ptr, 2, ctypes.c_uint32)(mgr_ptr)
+                        finally:
+                            _com_vtable_fn(dev_ptr, 2, ctypes.c_uint32)(dev_ptr)
+                finally:
+                    _com_vtable_fn(coll_ptr, 2, ctypes.c_uint32)(coll_ptr)
+        finally:
+            _com_vtable_fn(enum_ptr, 2, ctypes.c_uint32)(enum_ptr)
+    except Exception as exc:
+        logger.debug("WASAPI audio session probe skipped: %s", exc)
+    finally:
+        if need_uninit:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+    with _WASAPI_CACHE_LOCK:
+        _WASAPI_CACHE_TS = time.monotonic()
+        _WASAPI_CACHE_VAL = (set(capture_exes), set(render_exes))
+    return capture_exes, render_exes
+
+
 def _mic_users_now() -> List[str]:
-    """Registry keys (lowercased) of apps currently holding or recently using the microphone."""
+    """Active call-app audio keys (lowercased) from Windows ConsentStore AND live WASAPI audio sessions."""
     users: List[str] = []
+    seen: Set[str] = set()
     for sub in ("", "\\NonPackaged"):
         try:
             root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, CONSENT_KEY + sub)
@@ -742,9 +1015,30 @@ def _mic_users_now() -> List[str]:
                         start = winreg.QueryValueEx(k, "LastUsedTimeStart")[0]
                         stop = winreg.QueryValueEx(k, "LastUsedTimeStop")[0]
                     if start and (stop == 0 or (start > stop)):
-                        users.append(name.lower())
+                        low = name.lower()
+                        if low not in seen:
+                            seen.add(low)
+                            users.append(low)
                 except OSError:
                     continue
+
+    # Layer 2 (Authoritative on Windows 11 where ConsentStore may lag/freeze):
+    # - Any active eCapture (microphone) session (browsers + native apps)
+    # - Any active eRender (call playback) session ONLY for dedicated native call apps
+    #   (never browsers on eRender alone, so YouTube/media tabs never trigger false calls).
+    try:
+        cap_exes, ren_exes = _wasapi_active_audio_exes()
+        for exe in cap_exes:
+            if exe not in seen:
+                seen.add(exe)
+                users.append(exe)
+        for exe in ren_exes:
+            if any(tok in exe for tok in _WASAPI_NATIVE_RENDER_EXES):
+                if exe not in seen:
+                    seen.add(exe)
+                    users.append(exe)
+    except Exception:
+        pass
     return users
 
 def classify(key: str) -> Optional[Tuple[str, bool]]:
@@ -781,10 +1075,23 @@ def _is_browser_meeting_window(platform: str, title: str, proc_name: str) -> boo
 
 def _is_live_native_teams_window(title: str, pid: Optional[int], candidates: Dict[str, Tuple[str, bool]]) -> bool:
     """Verify a real ms-teams.exe/teams.exe window is actually in a live call (not a popped-out chat window)."""
+    if is_compact_or_pip_window("Microsoft Teams", title) or is_non_call_hub("Microsoft Teams", title):
+        return False
     if any("teams" in str(nm or "").lower() for nm, _ in candidates.values()):
         return True
     tl = (title or "").strip().lower()
-    if any(tok in tl for tok in ("(meeting)", "(call)", "(in call)", "meeting in progress", "screen sharing", "presentation")):
+    if any(
+        tok in tl
+        for tok in (
+            "(meeting)",
+            "(call)",
+            "(in call)",
+            "meeting in progress",
+            "meeting join |",
+            "screen sharing",
+            "presentation",
+        )
+    ):
         return True
     if pid and pid > 0:
         try:
@@ -1252,7 +1559,9 @@ class CallDetector:
         if not still_alive and verified_call_stages:
             # First, check if the CURRENT active session window is still present
             same_session_window = None
-            for v_hwnd, v_plat, v_title, _ in verified_call_stages:
+            for v_hwnd, v_plat, v_title, v_bounds in verified_call_stages:
+                if is_compact_or_pip_window(v_plat, v_title, v_bounds):
+                    continue
                 if v_plat.lower() == self.active_session.platform.lower():
                     v_clean = clean_meeting_title(v_title, v_plat)
                     is_same_hwnd = (self.active_session.window_hwnd is not None and self.active_session.window_hwnd == v_hwnd)
@@ -1269,38 +1578,57 @@ class CallDetector:
                     self.active_session.window_hwnd = s_hwnd
                     still_alive = True
             else:
-                # Active session window is no longer present.
-                # Check if a DIFFERENT meeting window on this platform exists
-                for v_hwnd, v_plat, v_title, _ in verified_call_stages:
-                    if v_plat.lower() == self.active_session.platform.lower():
-                        v_clean = clean_meeting_title(v_title, v_plat)
-                        is_same_hwnd = (self.active_session.window_hwnd is not None and self.active_session.window_hwnd == v_hwnd)
-                        is_same_title = (self.active_session.clean_title.strip().lower() == v_clean.strip().lower())
+                # Check if our currently bound window is simply minimized (still alive — NEVER a back-to-back split!)
+                bound_hwnd = self.active_session.window_hwnd
+                bound_minimized_alive = False
+                if bound_hwnd and user32.IsWindow(wintypes.HWND(bound_hwnd)):
+                    blen = user32.GetWindowTextLengthW(wintypes.HWND(bound_hwnd))
+                    if blen > 0:
+                        bbuf = ctypes.create_unicode_buffer(blen + 1)
+                        user32.GetWindowTextW(wintypes.HWND(bound_hwnd), bbuf, blen + 1)
+                        btitle = bbuf.value.strip()
+                        if not is_leaving_title(btitle) and not is_non_call_hub(self.active_session.platform, btitle):
+                            bound_minimized_alive = True
 
-                        if is_leaving_title(v_title):
-                            is_explicit_leave = True
-                        elif is_same_hwnd or (self.active_session.window_hwnd is None and is_same_title):
-                            # Genuine rebound / title adjustment of current session
-                            self.active_session.window_hwnd = v_hwnd
-                            still_alive = True
-                            break
-                        else:
-                            # HWND or clean title differs: genuine back-to-back meeting transition!
-                            logger.info(
-                                "Detected back-to-back meeting transition on %s: ending '%s' (HWND=%s), pending '%s' (HWND=%s)",
-                                v_plat,
-                                self.active_session.clean_title,
-                                self.active_session.window_hwnd,
-                                v_clean,
-                                v_hwnd,
-                            )
-                            is_explicit_leave = True
-                            still_alive = False
-                            break
+                if bound_minimized_alive:
+                    still_alive = True
+                else:
+                    # Active session window is genuinely gone.
+                    # Check if a DIFFERENT primary call stage window on this platform exists.
+                    for v_hwnd, v_plat, v_title, v_bounds in verified_call_stages:
+                        if is_compact_or_pip_window(v_plat, v_title, v_bounds):
+                            continue
+                        if v_plat.lower() == self.active_session.platform.lower():
+                            v_clean = clean_meeting_title(v_title, v_plat)
+                            is_same_hwnd = (self.active_session.window_hwnd is not None and self.active_session.window_hwnd == v_hwnd)
+                            is_same_title = (self.active_session.clean_title.strip().lower() == v_clean.strip().lower())
+
+                            if is_leaving_title(v_title):
+                                is_explicit_leave = True
+                            elif is_same_hwnd or (self.active_session.window_hwnd is None and is_same_title):
+                                # Genuine rebound / title adjustment of current session
+                                self.active_session.window_hwnd = v_hwnd
+                                still_alive = True
+                                break
+                            else:
+                                # HWND or clean title differs: genuine back-to-back meeting transition!
+                                logger.info(
+                                    "Detected back-to-back meeting transition on %s: ending '%s' (HWND=%s), pending '%s' (HWND=%s)",
+                                    v_plat,
+                                    self.active_session.clean_title,
+                                    self.active_session.window_hwnd,
+                                    v_clean,
+                                    v_hwnd,
+                                )
+                                is_explicit_leave = True
+                                still_alive = False
+                                break
 
         # 2b. Check cross-platform verified call stages if current active platform window disappeared
         if not still_alive and not is_explicit_leave and verified_call_stages:
-            for v_hwnd, v_plat, v_title, _ in verified_call_stages:
+            for v_hwnd, v_plat, v_title, v_bounds in verified_call_stages:
+                if is_compact_or_pip_window(v_plat, v_title, v_bounds):
+                    continue
                 if v_plat.lower() != self.active_session.platform.lower() and not is_leaving_title(v_title):
                     v_clean = clean_meeting_title(v_title, v_plat)
                     logger.info(
@@ -1314,12 +1642,20 @@ class CallDetector:
                     still_alive = False
                     break
 
-        # 3. Check active presentation / screen sharing session
+        # 3. Check active presentation / screen sharing session or Teams compact call monitor PiP
         if not still_alive and not is_explicit_leave:
             try:
-                from voxlocal.video.meeting_capture import find_teams_sharing_session, find_zoom_sharing_session
+                from voxlocal.video.meeting_capture import (
+                    find_teams_call_monitor_window,
+                    find_teams_sharing_session,
+                    find_zoom_sharing_session,
+                )
+                bound_h = self.active_session.window_hwnd
+                bound_exists = bool(not bound_h or user32.IsWindow(wintypes.HWND(bound_h)))
                 if "teams" in self.active_session.platform.lower():
-                    if find_teams_sharing_session(self.active_session.pid) is not None:
+                    if find_teams_sharing_session(self.active_session.pid) is not None or (
+                        bound_exists and find_teams_call_monitor_window(self.active_session.pid) is not None
+                    ):
                         still_alive = True
                 elif "zoom" in self.active_session.platform.lower():
                     if find_zoom_sharing_session(self.active_session.pid) is not None:
