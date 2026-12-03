@@ -515,6 +515,27 @@ def get_pixmap(name: str, color: str = "#0F172A", size: int = 16, filled: bool =
         pen_path.closeSubpath()
         p.drawPath(pen_path)
 
+    elif n == "info":
+        # Clean Material Symbols Rounded circle-i
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(_rect(3.5, 3.5, 17.0, 17.0))
+        p.drawLine(_pt(12.0, 11.0), _pt(12.0, 16.5))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(_rect(10.8, 6.8, 2.4, 2.4))
+
+    elif n == "arrow_down":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(12.0, 5.5), _pt(12.0, 18.0))
+        p.drawLine(_pt(6.8, 13.0), _pt(12.0, 18.2))
+        p.drawLine(_pt(17.2, 13.0), _pt(12.0, 18.2))
+
+    elif n == "arrow_right":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(5.5, 12.0), _pt(18.0, 12.0))
+        p.drawLine(_pt(13.0, 6.8), _pt(18.2, 12.0))
+        p.drawLine(_pt(13.0, 17.2), _pt(18.2, 12.0))
+
     else:
         p.drawEllipse(_rect(5, 5, 14, 14))
 

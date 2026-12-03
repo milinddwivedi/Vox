@@ -27,10 +27,37 @@ from voxlocal.engine.meeting_intelligence import MeetingIntelligenceEngine
 from voxlocal.storage.exporter import format_meeting_local_datetime, format_seconds_hms
 from voxlocal.ui.components import VoxSearchField
 from voxlocal.ui.meeting_studio import VoxKnowledgeBaseTab
-from voxlocal.ui.meeting_ui_helpers import VoxSegmentedControl, render_safe_markdown_html
+from voxlocal.ui.meeting_ui_helpers import (
+    VoxFlatComboBox,
+    VoxInfoTooltipButton,
+    VoxSegmentedControl,
+    format_short_human_date,
+    humanize_meeting_id_references,
+    render_safe_markdown_html,
+)
 from voxlocal.ui.theme import get_html_font_family, get_scrollbar_qss, get_theme_palette, get_theme_tokens, get_ui_font
 
 logger = get_logger("ui.overall_intelligence")
+
+
+class _ClickableKpiCard(QFrame):
+    """Material 3 interactive KPI summary tile that navigates to its matching subview when clicked."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None, *, clickable: bool = True) -> None:
+        super().__init__(parent)
+        self._clickable = bool(clickable)
+        self.setObjectName("overallKpiCard")
+        self.setProperty("clickable", "true" if self._clickable else "false")
+        if self._clickable:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        if self._clickable and event is not None and event.button() == Qt.MouseButton.LeftButton:
+            if self.rect().contains(event.pos()):
+                self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
 
 class VoxOverallIntelligenceView(QWidget):
@@ -97,29 +124,39 @@ class VoxOverallIntelligenceView(QWidget):
         hc_lay.setSpacing(8)
 
         title_row = QHBoxLayout()
-        title_row.setSpacing(8)
-        title_col = QVBoxLayout()
-        title_col.setSpacing(1)
+        title_row.setSpacing(6)
         self.lbl_title = QLabel("Overall Meeting Intelligence")
-        self.lbl_subtitle = QLabel(
-            "Cross-meeting discovery, commitments, decisions, knowledge memory, and comparisons."
-        )
-        self.lbl_subtitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_subtitle.setMinimumWidth(0)
-        title_col.addWidget(self.lbl_title)
-        title_col.addWidget(self.lbl_subtitle)
-        title_row.addLayout(title_col, 1)
+        title_row.addWidget(self.lbl_title)
 
-        self.lbl_scope_pill = QLabel("Scope: All Recorded Meetings")
+        _overall_info_desc = (
+            "Cross-meeting discovery, commitments, decisions, knowledge memory, and comparisons "
+            "across your filtered local meetings."
+        )
+        self.btn_info = VoxInfoTooltipButton(
+            _overall_info_desc,
+            theme=self.theme,
+            accessible_name="About Overall Meeting Intelligence",
+            size=20,
+            parent=self.header_card,
+        )
+        title_row.addWidget(self.btn_info)
+
+        # Hidden compatibility label preserving attribute parity without cluttering the header
+        self.lbl_subtitle = QLabel(_overall_info_desc, self.header_card)
+        self.lbl_subtitle.setVisible(False)
+
+        title_row.addStretch(1)
+
+        self.lbl_scope_pill = QLabel("All Recorded Meetings")
         self.lbl_scope_pill.setObjectName("overallScopePill")
         self.lbl_scope_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.lbl_scope_pill.setMaximumWidth(380)
+        self.lbl_scope_pill.setMaximumWidth(360)
         title_row.addWidget(self.lbl_scope_pill)
         hc_lay.addLayout(title_row)
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(6)
-        self.combo_date = QComboBox()
+        self.combo_date = VoxFlatComboBox(self.header_card, theme=self.theme, height=30, radius=8.0)
         self.combo_date.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_date.setMinimumContentsLength(9)
         for label, val in (
@@ -133,14 +170,14 @@ class VoxOverallIntelligenceView(QWidget):
         self.combo_date.currentIndexChanged.connect(self.refresh_data)
         filter_row.addWidget(self.combo_date)
 
-        self.combo_folder = QComboBox()
+        self.combo_folder = VoxFlatComboBox(self.header_card, leading_icon_name="folder", theme=self.theme, height=30, radius=8.0)
         self.combo_folder.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_folder.setMinimumContentsLength(9)
         self.combo_folder.addItem("All Folders", None)
         self.combo_folder.currentIndexChanged.connect(self.refresh_data)
         filter_row.addWidget(self.combo_folder)
 
-        self.combo_platform = QComboBox()
+        self.combo_platform = VoxFlatComboBox(self.header_card, theme=self.theme, height=30, radius=8.0)
         self.combo_platform.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_platform.setMinimumContentsLength(9)
         for label, val in (
@@ -162,6 +199,8 @@ class VoxOverallIntelligenceView(QWidget):
 
         self.btn_reset_filters = QPushButton("Reset")
         self.btn_reset_filters.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_filters.setToolTip("Clear active date, folder, platform, and search filters")
+        self.btn_reset_filters.setVisible(False)
         self.btn_reset_filters.clicked.connect(self.reset_filters)
         filter_row.addWidget(self.btn_reset_filters)
         hc_lay.addLayout(filter_row)
@@ -192,22 +231,25 @@ class VoxOverallIntelligenceView(QWidget):
         ov_lay.setContentsMargins(0, 2, 4, 8)
         ov_lay.setSpacing(10)
 
-        # KPI Strip
+        # KPI Strip (interactive cards that jump directly to matching subviews)
         self.kpi_row = QHBoxLayout()
         self.kpi_row.setSpacing(8)
         self._kpi_cards: Dict[str, Tuple[QFrame, QLabel, QLabel]] = {}
-        for key, label in (
-            ("meetings", "Meetings in Scope"),
-            ("duration", "Recorded Hours"),
-            ("decisions", "Decisions Logged"),
-            ("actions", "Open Commitments"),
-            ("knowledge", "Knowledge Items"),
-        ):
-            card = QFrame()
-            card.setObjectName("overallKpiCard")
+        kpi_specs = (
+            ("meetings", "Meetings in Scope", "", "Total meetings matching your active filters"),
+            ("duration", "Recorded Hours", "", "Total recorded audio duration in scope"),
+            ("decisions", "Decisions Logged", "decisions", "View all logged decisions across these meetings"),
+            ("actions", "Open Commitments", "actions", "View open action items and owners"),
+            ("knowledge", "Knowledge Items", "knowledge", "Browse remembered facts, people, and systems"),
+        )
+        for key, label, target_subview, tip in kpi_specs:
+            card = _ClickableKpiCard(clickable=bool(target_subview))
             card.setMinimumWidth(0)
+            card.setToolTip(tip)
+            if target_subview:
+                card.clicked.connect(lambda sv=target_subview: self.set_subview(sv))
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setContentsMargins(12, 9, 12, 9)
             cl.setSpacing(2)
             val_lbl = QLabel("0")
             val_lbl.setObjectName("overallKpiVal")
@@ -361,10 +403,18 @@ class VoxOverallIntelligenceView(QWidget):
         row_cmp.setSpacing(6)
         self.lbl_cmp_hdr = QLabel("Compare Two Meetings:")
         row_cmp.addWidget(self.lbl_cmp_hdr)
-        self.combo_cmp_a = QComboBox()
+        self.btn_cmp_info = VoxInfoTooltipButton(
+            "Compare two recorded meetings side by side to review topic evolution, decision updates, and carry-over commitments.",
+            theme=self.theme,
+            accessible_name="About meeting comparison",
+            size=20,
+            parent=cmp_bar,
+        )
+        row_cmp.addWidget(self.btn_cmp_info)
+        self.combo_cmp_a = VoxFlatComboBox(cmp_bar, theme=self.theme, height=30, radius=8.0)
         self.combo_cmp_a.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_cmp_a.setMinimumContentsLength(12)
-        self.combo_cmp_b = QComboBox()
+        self.combo_cmp_b = VoxFlatComboBox(cmp_bar, theme=self.theme, height=30, radius=8.0)
         self.combo_cmp_b.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_cmp_b.setMinimumContentsLength(12)
         row_cmp.addWidget(self.combo_cmp_a, 1)
@@ -523,18 +573,24 @@ class VoxOverallIntelligenceView(QWidget):
             date_val != "Anytime" or folder_id is not None or plat_val != "All Sources" or query
         )
         self._filtered_ids = [int(m["id"]) for m in meetings] if is_filtered else None
+        if hasattr(self, "btn_reset_filters"):
+            self.btn_reset_filters.setVisible(is_filtered)
 
         done_cnt = sum(1 for m in meetings if str(m.get("status") or "").lower() == "completed")
-        parts = [f"{len(meetings)} meeting{'s' if len(meetings) != 1 else ''} ({done_cnt} completed)"]
-        parts.append(date_lbl)
+        short_parts = [f"{len(meetings)} meeting{'s' if len(meetings) != 1 else ''}"]
+        if date_val != "Anytime":
+            short_parts.append(date_lbl)
         if folder_id is not None:
-            parts.append(folder_lbl)
+            short_parts.append(folder_lbl.replace("Folder: ", "", 1))
         if plat_val != "All Sources":
-            parts.append(plat_lbl)
+            short_parts.append(plat_lbl)
         if query:
-            parts.append(f'matching "{query[:28]}"')
-        self._scope_label = " · ".join(parts)
-        self.lbl_scope_pill.setText(f"Scope: {self._scope_label}")
+            short_parts.append(f'"{query[:22]}"')
+        self._scope_label = " · ".join(short_parts)
+        self.lbl_scope_pill.setText(self._scope_label)
+        self.lbl_scope_pill.setToolTip(
+            f"{len(meetings)} meeting{'s' if len(meetings) != 1 else ''} in scope ({done_cnt} completed) · {date_lbl}"
+        )
         self.scope_changed.emit(self._filtered_ids, self._scope_label)
 
         raw_snap = (
@@ -602,7 +658,7 @@ class VoxOverallIntelligenceView(QWidget):
                 for h in hits[:12]:
                     mid = int(h.get("meeting_id") or 0)
                     st = max(0.0, float(h.get("start_time") or 0.0))
-                    mtitle = html.escape(str(h.get("meeting_title") or f"Meeting #{mid}"))
+                    mtitle = html.escape(str(h.get("meeting_title") or "Untitled Meeting"))
                     spk = html.escape(str(h.get("speaker") or "Meeting"))
                     ts_lbl = format_seconds_hms(st)
                     snip = html.escape(str(h.get("text") or "").replace("\n", " ")[:220])
@@ -639,11 +695,11 @@ class VoxOverallIntelligenceView(QWidget):
             blocks.append(f'<div style="margin-bottom:8px;"><strong style="font-size:12px;color:{sec};">Recurring Themes:</strong><div style="margin-top:4px;line-height:2.0;">{t_pills}</div></div>')
         if speakers:
             s_pills = " &nbsp;".join(
-                f'<span style="background:{surf_alt};color:{fg};border:1px solid {border};border-radius:6px;padding:2px 8px;font-size:11.5px;">'
-                f'{html.escape(str(sp["speaker"]))} · {sp["meeting_count"]} mtg{"s" if sp["meeting_count"] != 1 else ""} ({sp["segment_count"]} segs)</span>'
+                f'<span style="background:{surf_alt};color:{fg};border:1px solid {border};border-radius:10px;padding:2px 9px;font-size:11.5px;">'
+                f'{html.escape(str(sp["speaker"]))} · {sp["meeting_count"]} meeting{"s" if sp["meeting_count"] != 1 else ""}</span>'
                 for sp in speakers[:8]
             )
-            blocks.append(f'<div style="margin-bottom:8px;"><strong style="font-size:12px;color:{sec};">Top Participants Across Scope:</strong><div style="margin-top:4px;line-height:2.0;">{s_pills}</div></div>')
+            blocks.append(f'<div style="margin-bottom:8px;"><strong style="font-size:12px;color:{sec};">Top Participants:</strong><div style="margin-top:4px;line-height:2.0;">{s_pills}</div></div>')
         if platforms:
             p_txt = " &nbsp;·&nbsp; ".join(f"{html.escape(str(p['platform']))}: <strong>{p['count']}</strong>" for p in platforms)
             blocks.append(f'<div style="font-size:12px;color:{sec};"><strong>Platforms:</strong> {p_txt}</div>')
@@ -771,12 +827,13 @@ class VoxOverallIntelligenceView(QWidget):
 
             mid = int(a.get("meeting_id") or 0)
             ts = float(a.get("timestamp_sec") or 0.0)
-            m_title = str(a.get("meeting_title") or f"Meeting #{mid}")
-            btn_src = QPushButton(f"{m_title[:24]} · {format_seconds_hms(ts)} →")
+            m_title = str(a.get("meeting_title") or "Untitled Meeting")
+            btn_src = QPushButton(f"{m_title[:24]} · {format_seconds_hms(ts)} →".replace("&", "&&"))
             btn_src.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_src.setToolTip(f"Open {m_title} at {format_seconds_hms(ts)}")
             btn_src.setStyleSheet(
                 f"QPushButton {{ background: {t['chip_bg']}; color: {t['accent_fathom']}; border: 1px solid {t['chip_border']}; "
-                f"border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 700; }}"
+                f"min-height: 24px; border-radius: 12px; padding: 2px 10px; font-size: 11px; font-weight: 600; }}"
             )
             btn_src.clicked.connect(lambda _=False, m_id=mid, sec=ts: self.open_meeting_requested.emit(m_id, sec))
             rl.addWidget(btn_src)
@@ -837,27 +894,36 @@ class VoxOverallIntelligenceView(QWidget):
             for d in rows[:150]:
                 mid = int(d.get("meeting_id") or 0)
                 ts = float(d.get("timestamp_sec") or 0.0)
-                mtitle = html.escape(str(d.get("meeting_title") or f"Meeting #{mid}"))
+                mtitle = html.escape(str(d.get("meeting_title") or "Untitled Meeting"))
                 dec = html.escape(str(d.get("decision") or "").strip())
-                st = html.escape(str(d.get("status") or "confirmed").title())
+                raw_st_low = str(d.get("status") or "confirmed").strip().lower()
+                st = html.escape(raw_st_low.title())
+                if raw_st_low in ("confirmed", "agreed", "approved", "final"):
+                    st_bg, st_fg = t["status_success_bg"], t["status_success_text"]
+                elif raw_st_low in ("proposed", "exploring", "tentative"):
+                    st_bg, st_fg = t["accent_dawn"], t["accent_dawn_text"]
+                elif raw_st_low in ("unresolved", "pending", "deferred", "open"):
+                    st_bg, st_fg = t["status_warning_bg"], t["status_warning_text"]
+                else:
+                    st_bg, st_fg = t["chip_bg"], t["chip_text"]
                 cat = html.escape(str(d.get("category") or "General"))
                 spk = html.escape(str(d.get("speaker") or "Speaker"))
                 rat = html.escape(str(d.get("rationale") or "").strip())
                 ev = html.escape(str(d.get("evidence_quote") or "").strip())
                 evo = str(d.get("evolution_relationship") or "new").lower()
                 conflict_badge = (
-                    f' &nbsp;<span style="background:{t["status_warning_bg"]};color:{t["status_warning_text"]};padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:700;">{html.escape(evo.upper())}</span>'
+                    f' &nbsp;<span style="background:{t["status_warning_bg"]};color:{t["status_warning_text"]};padding:1px 7px;border-radius:8px;font-size:10.5px;font-weight:700;">{html.escape(evo.upper())}</span>'
                     if evo in ("superseded", "reversed", "modified") else ""
                 )
-                rat_line = f'<div style="color:{t["text_secondary"]};font-size:12px;margin-top:3px;"><strong>Rationale:</strong> {rat}</div>' if rat else ""
+                rat_line = f'<div style="color:{t["text_secondary"]};font-size:12px;margin-top:4px;"><strong>Rationale:</strong> {rat}</div>' if rat else ""
                 ev_line = f'<div style="color:{t["text_muted"]};font-size:11.5px;font-style:italic;margin-top:2px;">"{ev}"</div>' if ev else ""
                 blocks.append(
-                    f'<div style="background:{t["surface"]};border:1px solid {t["border"]};border-radius:8px;padding:10px 12px;margin-bottom:8px;">'
-                    f'<div style="font-weight:700;font-size:13px;">{dec}</div>'
-                    f'<div style="margin-top:4px;font-size:11.5px;">'
-                    f'<span style="background:{t["chip_bg"]};color:{t["chip_text"]};padding:1px 6px;border-radius:4px;font-weight:600;">{st} · {cat}</span>'
+                    f'<div style="background:{t["surface"]};border:1px solid {t["outline_variant"]};border-radius:10px;padding:11px 14px;margin-bottom:8px;">'
+                    f'<div style="font-weight:600;font-size:13.5px;">{dec}</div>'
+                    f'<div style="margin-top:5px;font-size:11.5px;">'
+                    f'<span style="background:{st_bg};color:{st_fg};padding:1px 8px;border-radius:8px;font-weight:600;">{st} · {cat}</span>'
                     f'{conflict_badge} &nbsp;·&nbsp; By <strong>{spk}</strong> &nbsp;·&nbsp; '
-                    f'<a href="meeting:{mid}:{ts:.1f}" style="color:{t["accent_fathom"]};font-weight:700;text-decoration:none;">{mtitle} [{format_seconds_hms(ts)}] →</a>'
+                    f'<a href="meeting:{mid}:{ts:.1f}" style="color:{t["accent_fathom"]};font-weight:600;text-decoration:none;">{mtitle} [{format_seconds_hms(ts)}] →</a>'
                     f'</div>{rat_line}{ev_line}</div>'
                 )
         blocks.append("</div>")
@@ -873,8 +939,9 @@ class VoxOverallIntelligenceView(QWidget):
         self.combo_cmp_a.clear()
         self.combo_cmp_b.clear()
         for m in meetings[:80]:
-            dt_str = str(m.get("started_at") or m.get("created_at") or "")[:10]
-            lbl = f"{m.get('title') or 'Untitled'}" + (f" ({dt_str})" if dt_str else "")
+            raw_dt = str(m.get("started_at") or m.get("created_at") or "")
+            dt_str = format_short_human_date(raw_dt, include_year=False) or raw_dt[:10]
+            lbl = f"{m.get('title') or 'Untitled Meeting'}" + (f" ({dt_str})" if dt_str else "")
             self.combo_cmp_a.addItem(lbl, int(m["id"]))
             self.combo_cmp_b.addItem(lbl, int(m["id"]))
         for idx, combo, val in ((0, self.combo_cmp_a, cur_a), (1, self.combo_cmp_b, cur_b)):
@@ -901,8 +968,11 @@ class VoxOverallIntelligenceView(QWidget):
             res = self.engine.compare_meetings(int(id_a), int(id_b))
             md = str(res.get("comparison_markdown") or res.get("markdown") or res.get("summary") or "Comparison complete.")
             t = get_theme_tokens(self.theme)
-            lbl_a = html.escape(self.combo_cmp_a.currentText() or f"Meeting #{int(id_a)}")
-            lbl_b = html.escape(self.combo_cmp_b.currentText() or f"Meeting #{int(id_b)}")
+            title_a = self.combo_cmp_a.currentText() or "First Meeting"
+            title_b = self.combo_cmp_b.currentText() or "Second Meeting"
+            md = humanize_meeting_id_references(md, {int(id_a): title_a, int(id_b): title_b})
+            lbl_a = html.escape(title_a)
+            lbl_b = html.escape(title_b)
             hdr = (
                 f'<div style="margin-bottom:8px;">'
                 f'<a href="meeting:{int(id_a)}:0.0" style="color:{t["accent_fathom"]};font-weight:700;text-decoration:none;">Open {lbl_a} →</a>'
@@ -942,59 +1012,62 @@ class VoxOverallIntelligenceView(QWidget):
         self.theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self.theme)
         self.header_card.setStyleSheet(
-            f"QFrame#overallHeaderCard {{ background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 10px; }}"
+            f"QFrame#overallHeaderCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 12px; }}"
         )
-        self.lbl_title.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {t['text_primary']};")
+        self.lbl_title.setStyleSheet(f"font-size: 16.5px; font-weight: 600; color: {t['text_primary']};")
         self.lbl_subtitle.setStyleSheet(f"font-size: 11.5px; color: {t['text_secondary']};")
+        if hasattr(self, "btn_info"):
+            self.btn_info.set_theme(self.theme)
+        if hasattr(self, "btn_cmp_info"):
+            self.btn_cmp_info.set_theme(self.theme)
         self.lbl_scope_pill.setStyleSheet(
-            f"QLabel#overallScopePill {{ background: {t['accent_fathom_tint']}; color: {t['accent_fathom']}; "
-            f"border: 1px solid {t['chip_border']}; border-radius: 8px; padding: 3px 10px; font-size: 11.5px; font-weight: 700; }}"
-        )
-        combo_css = (
-            f"QComboBox {{ background: {t['input_bg']}; color: {t['text_primary']}; border: 1px solid {t['input_border']}; "
-            f"border-radius: 7px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; }} "
-            f"QComboBox QAbstractItemView {{ background: {t['surface']}; color: {t['text_primary']}; }}"
+            f"QLabel#overallScopePill {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
+            f"border: none; min-height: 24px; border-radius: 12px; padding: 2px 11px; font-size: 11.5px; font-weight: 600; }}"
         )
         for cb in (self.combo_date, self.combo_folder, self.combo_platform, self.combo_cmp_a, self.combo_cmp_b):
-            cb.setStyleSheet(combo_css)
+            if hasattr(cb, "set_theme"):
+                cb.set_theme(self.theme)
         for sf in (self.search_input, self.txt_briefing_topic):
             sf.setStyleSheet(
-                f"QLineEdit#voxSearchField {{ background: {t['input_bg']}; color: {t['text_primary']}; "
-                f"border: 1px solid {t['input_border']}; border-radius: 8px; padding: 5px 10px; font-size: 12px; }}"
+                f"QLineEdit#voxSearchField {{ background: {t['surface_container']}; color: {t['text_primary']}; "
+                f"border: 1px solid {t['outline_variant']}; border-radius: 8px; padding: 5px 10px; font-size: 12px; }} "
+                f"QLineEdit#voxSearchField:focus {{ background: {t['surface']}; border: 1.5px solid {t['input_focus_border']}; }}"
             )
         sec_btn = (
             f"QPushButton {{ background: {t['secondary_btn_bg']}; color: {t['text_primary']}; "
-            f"border: 1px solid {t['border']}; border-radius: 7px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; }} "
-            f"QPushButton:hover {{ background: {t['surface_hover']}; }}"
+            f"border: 1px solid {t['outline_variant']}; border-radius: 8px; padding: 5px 11px; font-size: 11.5px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background: {t['surface_hover']}; border-color: {t['border']}; }}"
         )
         self.btn_reset_filters.setStyleSheet(sec_btn)
         self.btn_run_briefing.setStyleSheet(sec_btn)
         self.btn_run_compare.setStyleSheet(
-            f"QPushButton {{ background: {t['fathom_btn_bg']}; color: {t['fathom_btn_text']}; "
-            f"border: 1px solid {t['fathom_btn_border']}; border-radius: 7px; padding: 5px 12px; font-size: 12px; font-weight: 700; }}"
+            f"QPushButton {{ background: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; "
+            f"border: none; border-radius: 8px; padding: 6px 13px; font-size: 12px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background: {t['primary_btn_hover']}; }}"
         )
         self.subnav.set_theme(self.theme)
 
         for card, val_lbl, cap_lbl in self._kpi_cards.values():
             card.setStyleSheet(
-                f"QFrame#overallKpiCard {{ background: {t['surface_container_low']}; border: 1px solid {t['outline_variant']}; border-radius: 10px; }}"
+                f"QFrame#overallKpiCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 12px; }} "
+                f"QFrame#overallKpiCard[clickable='true']:hover {{ background: {t['surface_hover']}; border-color: {t['accent']}; }}"
             )
             val_lbl.setFont(get_ui_font(19, 600))
-            val_lbl.setStyleSheet(f"font-size: 19px; font-weight: 600; color: {t['text_primary']};")
-            cap_lbl.setStyleSheet(f"font-size: 11px; font-weight: 500; color: {t['text_secondary']};")
+            val_lbl.setStyleSheet(f"font-size: 19px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
+            cap_lbl.setStyleSheet(f"font-size: 11px; font-weight: 500; color: {t['text_secondary']}; background: transparent;")
 
         for sc in (self.prompt_strip_card, self.compare_controls_card):
             sc.setStyleSheet(
-                f"QFrame#overallSectionCard {{ background: {t['surface_alt']}; border: 1px solid {t['border']}; border-radius: 9px; }}"
+                f"QFrame#overallSectionCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 11px; }}"
             )
-        self.lbl_ask_strip.setStyleSheet(f"font-size: 11.5px; font-weight: 700; color: {t['text_secondary']};")
-        self.lbl_cmp_hdr.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {t['text_primary']};")
-        self.lbl_brief_hdr.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {t['text_primary']};")
+        self.lbl_ask_strip.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t['text_secondary']};")
+        self.lbl_cmp_hdr.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {t['text_primary']};")
+        self.lbl_brief_hdr.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {t['text_primary']};")
         chip_css = (
-            f"QPushButton {{ background: {t['chip_bg']}; color: {t['text_secondary']}; border: 1px solid {t['chip_border']}; "
-            f"border-radius: 11px; padding: 3px 9px; font-size: 11px; font-weight: 600; }} "
-            f"QPushButton:checked {{ background: {t['accent_fathom_tint']}; color: {t['accent_fathom']}; border-color: {t['accent_fathom']}; font-weight: 700; }} "
-            f"QPushButton:hover {{ background: {t['surface_hover']}; }}"
+            f"QPushButton {{ background: {t['surface_container']}; color: {t['text_secondary']}; border: 1px solid {t['outline_variant']}; "
+            f"min-height: 26px; border-radius: 13px; padding: 2px 11px; font-size: 11.5px; font-weight: 600; }} "
+            f"QPushButton:checked {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; border-color: {t['accent']}; font-weight: 600; }} "
+            f"QPushButton:hover {{ background: {t['surface_hover']}; color: {t['text_primary']}; }}"
         )
         for b in [*self._prompt_buttons, *self._action_filter_btns.values(), *self._decision_filter_btns.values()]:
             b.setStyleSheet(chip_css)

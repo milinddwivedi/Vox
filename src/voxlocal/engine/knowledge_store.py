@@ -211,7 +211,7 @@ class LocalKnowledgeStore:
                 if hasattr(self.db, "replace_meeting_rag_chunks"):
                     self.db.replace_meeting_rag_chunks(
                         meeting_id=int(meeting_id),
-                        meeting_title=str(meeting.get("title") or f"Meeting #{meeting_id}"),
+                        meeting_title=str(meeting.get("title") or "Untitled Meeting"),
                         chunks=[],
                     )
                 return 0
@@ -220,7 +220,7 @@ class LocalKnowledgeStore:
                 if hasattr(self.db, "replace_meeting_rag_chunks"):
                     self.db.replace_meeting_rag_chunks(
                         meeting_id=int(meeting_id),
-                        meeting_title=str(meeting.get("title") or f"Meeting #{meeting_id}"),
+                        meeting_title=str(meeting.get("title") or "Untitled Meeting"),
                         chunks=[],
                     )
                 return 0
@@ -237,7 +237,7 @@ class LocalKnowledgeStore:
 
             self.db.replace_meeting_rag_chunks(
                 meeting_id=int(meeting_id),
-                meeting_title=str(meeting.get("title") or f"Meeting #{meeting_id}"),
+                meeting_title=str(meeting.get("title") or "Untitled Meeting"),
                 chunks=windows,
             )
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -269,7 +269,7 @@ class LocalKnowledgeStore:
         total_chunks = 0
         for i, m in enumerate(meetings, 1):
             mid = int(m["id"])
-            title = str(m.get("title") or f"Meeting #{mid}")
+            title = str(m.get("title") or "Untitled Meeting")
             if progress_callback:
                 progress_callback(i, total, f"Indexing {title}...")
             n = self.index_meeting(mid)
@@ -295,7 +295,7 @@ class LocalKnowledgeStore:
         if not items or not hasattr(self.db, "upsert_knowledge_item"):
             return {"inserted": 0, "updated": 0, "conflicted": 0}
         meeting = self.db.get_meeting(meeting_id) or {}
-        m_title = str(meeting.get("title") or f"Meeting #{meeting_id}")
+        m_title = str(meeting.get("title") or "Untitled Meeting")
         m_date = str(meeting.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
         counts = {"inserted": 0, "updated": 0, "conflicted": 0}
@@ -408,7 +408,7 @@ class LocalKnowledgeStore:
             if segs:
                 k_items = llm_engine.extract_meeting_knowledge(
                     segs,
-                    title=str(m.get("title") or f"Meeting #{meeting_id}"),
+                    title=str(m.get("title") or "Untitled Meeting"),
                     meeting_date=str(m.get("created_at") or "")[:10],
                 )
                 extracted = len(k_items or [])
@@ -543,7 +543,7 @@ class LocalKnowledgeStore:
                 {
                     "chunk_id": cid,
                     "meeting_id": mid,
-                    "meeting_title": str(row.get("meeting_title") or f"Meeting #{mid}"),
+                    "meeting_title": str(row.get("meeting_title") or "Untitled Meeting"),
                     "meeting_date": str(row.get("meeting_date") or ""),
                     "timestamp_sec": float(row.get("start_time") or 0.0),
                     "end_time_sec": float(row.get("end_time") or 0.0),

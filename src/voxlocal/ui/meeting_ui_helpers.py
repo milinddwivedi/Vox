@@ -12,23 +12,27 @@ from __future__ import annotations
 
 import html
 import re
-from typing import Callable, List, Optional, Tuple
+from datetime import datetime
+from typing import Callable, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFontMetrics, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSizePolicy,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
-from voxlocal.ui.icons import get_icon
-from voxlocal.ui.theme import get_html_font_family, get_theme_tokens
+from voxlocal.ui.icons import get_icon, get_pixmap
+from voxlocal.ui.theme import get_html_font_family, get_theme_tokens, get_ui_font
 
 _TS_TOKEN_RE = re.compile(r"\[(\d{1,2}:\d{2}(?::\d{2})?)\]")
 _ASK_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
@@ -40,6 +44,88 @@ _ASK_INFO_TIP_RE = re.compile(r"\n?>\s*ℹ️\s*\*?Click any citation[^\n]*\*?",
 _ASK_BRACKET_TS_RE = re.compile(r"\(\s*\[\d{1,2}:\d{2}(?::\d{2})?(?:\s*[·|]\s*[^\]]+)?\]\s*\)|\[\d{1,2}:\d{2}(?::\d{2})?(?:\s*[·|]\s*[^\]]+)?\]")
 _ASK_BACKTICK_TS_RE = re.compile(r"`\s*\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s*`")
 _ASK_REF_TAG_RE = re.compile(r"\[\d{1,2}\](?!\()")
+_MEETING_ID_PAIR_RE = re.compile(r"\bMeeting\s*#\s*(\d+)\b", re.IGNORECASE)
+_BARE_HASH_ID_RE = re.compile(r"(?<!\w)#(\d{2,6})\b")
+
+
+def format_short_human_date(raw_date: str, include_year: bool = False) -> str:
+    """Format an ISO timestamp/date string like '2026-12-03 18:14:22' into 'Dec 3' or 'Dec 3, 2026'."""
+    s = str(raw_date or "").strip()
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(s[: len(fmt.replace("%Y", "2026").replace("%m", "01").replace("%d", "01").replace("%H", "00").replace("%M", "00").replace("%S", "00"))], fmt)
+            day = str(dt.day)
+            return f"{dt.strftime('%b')} {day}, {dt.year}" if include_year else f"{dt.strftime('%b')} {day}"
+        except Exception:
+            continue
+    return s[:10]
+
+
+def humanize_meeting_id_references(
+    text: str,
+    meeting_title_map: Optional[Dict[int, str]] = None,
+) -> str:
+    """
+    Replace leaked internal database IDs (e.g. 'Meeting #300', '#299') with human meeting
+    titles when known, or neutral wording so raw SQLite primary keys never reach users.
+    """
+    raw = str(text or "")
+    if not raw or ("#" not in raw):
+        return raw
+    tmap = meeting_title_map or {}
+
+    def _repl_named(m: re.Match) -> str:
+        mid = int(m.group(1))
+        label = str(tmap.get(mid) or "").strip()
+        return label if label else "the meeting"
+
+    out = _MEETING_ID_PAIR_RE.sub(_repl_named, raw)
+
+    if tmap:
+        def _repl_bare(m: re.Match) -> str:
+            mid = int(m.group(1))
+            label = str(tmap.get(mid) or "").strip()
+            return label if label else m.group(0)
+
+        out = _BARE_HASH_ID_RE.sub(_repl_bare, out)
+
+    return out
+
+
+def humanize_processing_stage_message(raw_msg: str, stage_num: int = 0, stage_total: int = 5) -> str:
+    """Convert raw backend pipeline messages into calm, jargon-free human stage text."""
+    msg = str(raw_msg or "").strip()
+    low = msg.lower()
+    if not msg:
+        return "Processing meeting..."
+    # Check specific late-stage signals first (Stage 4 mentions 'verifying evidence', Stage 5 mentions 'knowledge/RAG')
+    if "stage 5/5" in low or stage_num == 5 or "knowledge" in low or "rag" in low or "index" in low:
+        return "Updating meeting memory..."
+    if (
+        "stage 4/5" in low
+        or stage_num == 4
+        or "qwen" in low
+        or "insight" in low
+        or "action item" in low
+        or "intelligence" in low
+    ):
+        return "Writing summary & action items..."
+    if "stage 1/5" in low or stage_num == 1 or "packaging" in low or "preparing audio" in low or "mux" in low:
+        return "Preparing audio & video..."
+    if "stage 3/5" in low or stage_num == 3 or "completeness" in low or ("verif" in low and "diariz" in low):
+        return "Refining transcript..."
+    if "diariz" in low or "pyannote" in low or "wespeaker" in low:
+        return "Identifying speakers..."
+    if "cohere" in low or "whisper" in low or "transcrib" in low or "stage 2/5" in low or stage_num == 2:
+        return "Transcribing speech..."
+    if "verif" in low:
+        return "Refining transcript..."
+    # Strip any trailing parenthetical engine tags like "(PyAnnote + WeSpeaker)"
+    cleaned = re.sub(r"^Stage\s+\d+/\d+:\s*", "", msg, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\s*\([^)]*(?:PyAnnote|WeSpeaker|Cohere|Qwen|INT8|GGUF|ONNX|BGE)[^)]*\)", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned or "Processing meeting..."
 
 
 def sanitize_ask_vox_display_markdown(text: str) -> str:
@@ -673,3 +759,152 @@ class VoxInlineFeedbackPill(QLabel):
         self.setText(text)
         self.setVisible(True)
         self._timer.start(max(1000, int(duration_ms)))
+
+
+class VoxInfoTooltipButton(QPushButton):
+    """
+    Minimal 20x20 Material 3 circular 'i' info badge for progressive disclosure.
+    Shows rich explanatory text strictly on hover or click, eliminating permanent subtitle clutter.
+    """
+
+    def __init__(
+        self,
+        info_text: str,
+        *,
+        theme: str = "light",
+        accessible_name: str = "More information",
+        size: int = 20,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__("", parent)
+        self._theme = (theme or "light").lower()
+        self._info_text = str(info_text or "").strip()
+        self._icon_px = max(12, size - 6)
+        self.setObjectName("voxInfoBadgeBtn")
+        self.setFixedSize(size, size)
+        self.setIconSize(QSize(self._icon_px, self._icon_px))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAccessibleName(accessible_name)
+        self.set_info_text(self._info_text)
+        self.clicked.connect(self._show_popover)
+        self.set_theme(self._theme)
+
+    def set_info_text(self, text: str) -> None:
+        self._info_text = str(text or "").strip()
+        self.setToolTip(self._info_text)
+        self.setAccessibleDescription(self._info_text)
+
+    def _show_popover(self) -> None:
+        if self._info_text:
+            pos = self.mapToGlobal(QPoint(self.width() // 2, self.height() + 4))
+            QToolTip.showText(pos, self._info_text, self)
+
+    def set_theme(self, theme_name: str) -> None:
+        self._theme = (theme_name or "light").lower()
+        t = get_theme_tokens(self._theme)
+        muted = t.get("text_muted", "#64748B")
+        hover_bg = t.get("surface_hover", "#F1F5F9")
+        r = self.width() // 2
+        self.setIcon(get_icon("info", muted, self._icon_px))
+        self.setStyleSheet(
+            f"QPushButton#voxInfoBadgeBtn {{ background: transparent; border: none; border-radius: {r}px; padding: 0px; }} "
+            f"QPushButton#voxInfoBadgeBtn:hover {{ background-color: {hover_bg}; }}"
+        )
+
+
+class VoxFlatComboBox(QComboBox):
+    """Minimal Google Material 3 flat dropdown button with vector chevron (zero Windows 95 bevel)."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        leading_icon_name: str = "",
+        theme: str = "light",
+        height: int = 30,
+        radius: float = 8.0,
+    ) -> None:
+        super().__init__(parent)
+        self._leading_icon_name = str(leading_icon_name or "")
+        self._theme = (theme or "light").lower()
+        self._radius = float(radius)
+        self._hovered = False
+        self.setFixedHeight(int(height))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = (theme or "light").lower()
+        t = get_theme_tokens(self._theme)
+        self.setStyleSheet(
+            f"QComboBox QAbstractItemView {{ background-color: {t['surface']}; color: {t['text_primary']}; "
+            f"border: 1px solid {t['border']}; border-radius: 8px; padding: 4px; outline: none; "
+            f"selection-background-color: {t['accent_dawn']}; selection-color: {t['accent_dawn_text']}; }}"
+        )
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        t = get_theme_tokens(self._theme)
+        rect = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        popup_vis = bool(self.view() and self.view().isVisible())
+        focused = self.hasFocus() or popup_vis
+
+        if focused:
+            bg = QColor(t.get("surface", "#FFFFFF"))
+            bdr = QColor(t.get("input_focus_border", t.get("accent", "#1967D2")))
+            pen_w = 1.4
+        elif self._hovered:
+            bg = QColor(t.get("surface_hover", "#F1F5F9"))
+            bdr = QColor(t.get("border", "#CBD5E1"))
+            pen_w = 1.0
+        else:
+            bg = QColor(t.get("surface_container", "#F8FAFC"))
+            bdr = QColor(t.get("outline_variant", "#E2E8F0"))
+            pen_w = 1.0
+
+        p.setBrush(bg)
+        p.setPen(QPen(bdr, pen_w))
+        p.drawRoundedRect(rect, self._radius, self._radius)
+
+        fg = t.get("text_primary", "#0F172A")
+        sec = t.get("text_secondary", "#475569")
+
+        left_x = 10
+        if self._leading_icon_name:
+            pm = get_pixmap(self._leading_icon_name, sec, 13)
+            iy = int((self.height() - 13) // 2)
+            p.drawPixmap(left_x, iy, pm)
+            left_x += 19
+
+        chev_sz = 12
+        chev_x = self.width() - chev_sz - 9
+        chev_y = int((self.height() - chev_sz) // 2)
+        chev_pm = get_pixmap("chevron_down", sec, chev_sz)
+        p.drawPixmap(chev_x, chev_y, chev_pm)
+
+        text_w = max(24, chev_x - left_x - 6)
+        font = get_ui_font(12, 550)
+        p.setFont(font)
+        p.setPen(QColor(fg))
+        elided = QFontMetrics(font).elidedText(self.currentText(), Qt.TextElideMode.ElideRight, text_w)
+        p.drawText(
+            QRect(left_x, 0, text_w, self.height()),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided,
+        )
+        p.end()
+

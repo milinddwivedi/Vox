@@ -111,8 +111,195 @@ DECISION_CUES = [
 
 SUMMARY_CUES = [
     "summarize", "summary", "recap", "overview", "what happened", "what was discussed",
-    "key points", "highlights", "brief", "briefing", "minutes", "arguments"
+    "key points", "highlights", "brief", "briefing", "minutes", "arguments",
+    "catch me up", "what did i miss", "update me", "give me an update", "what's going on",
+    "whats going on", "tell me about", "walk me through",
 ]
+
+_GREETING_RE = re.compile(
+    r"^(?:hi+|hey+|hello+|heya|howdy|yo+|sup|namaste|good\s+(?:morning|afternoon|evening|day)|"
+    r"what'?s\s+up|how\s+are\s+you(?:\s+doing)?|hi+\s+vox|hey+\s+vox|hello+\s+vox)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+_THANKS_RE = re.compile(
+    r"^(?:thanks?(?:\s+a\s+lot|\s+so\s+much|\s+vox)?|thank\s+you(?:\s+so\s+much|\s+very\s+much|\s+vox)?|"
+    r"thx|ty|got\s+it|great|awesome|perfect|cool|nice|ok|okay|sounds\s+good|cheers|appreciate\s+it)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+_HELP_CAPABILITY_RE = re.compile(
+    r"^(?:what\s+can\s+you\s+do|how\s+can\s+you\s+help|who\s+are\s+you|what\s+are\s+you|"
+    r"help(?:\s+me)?|what\s+should\s+i\s+ask)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+_LEAKED_MEETING_ID_RE = re.compile(r"\bMeeting\s*#\s*(\d+)\b", re.IGNORECASE)
+_LEAKED_BARE_ID_RE = re.compile(r"(?<!\w)#(\d{2,6})\b")
+
+
+def _extract_first_name(full_name: str) -> str:
+    parts = [p.strip() for p in str(full_name or "").split() if p.strip()]
+    return parts[0] if parts else ""
+
+
+def _format_human_meeting_date(raw_date: str, include_year: bool = False) -> str:
+    s = str(raw_date or "").strip()
+    if not s:
+        return ""
+    for fmt, n_chars in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%dT%H:%M:%S", 19), ("%Y-%m-%d", 10)):
+        try:
+            dt = datetime.strptime(s[:n_chars], fmt)
+            return f"{dt.strftime('%b')} {dt.day}, {dt.year}" if include_year else f"{dt.strftime('%b')} {dt.day}"
+        except Exception:
+            continue
+    return s[:10]
+
+
+def _safe_human_meeting_title(m: Optional[Dict[str, Any]], fallback_date: str = "") -> str:
+    raw = str((m or {}).get("title") or "").strip()
+    if raw and not re.fullmatch(r"Meeting\s*#\d+", raw, re.IGNORECASE):
+        return raw
+    d_lbl = _format_human_meeting_date(fallback_date or str((m or {}).get("created_at") or (m or {}).get("started_at") or ""))
+    return f"Meeting ({d_lbl})" if d_lbl else "Untitled Meeting"
+
+
+def _build_meeting_title_map(
+    all_meetings: List[Dict[str, Any]],
+    scoped_meeting: Optional[Dict[str, Any]] = None,
+) -> Dict[int, str]:
+    out: Dict[int, str] = {}
+    pool = ([scoped_meeting] if scoped_meeting else []) + list(all_meetings or [])
+    for m in pool:
+        if not isinstance(m, dict) or m.get("id") is None:
+            continue
+        mid = int(m["id"])
+        if mid in out:
+            continue
+        title = _safe_human_meeting_title(m)
+        d_short = _format_human_meeting_date(str(m.get("started_at") or m.get("created_at") or ""))
+        out[mid] = f"{title} ({d_short})" if (d_short and d_short.lower() not in title.lower()) else title
+    return out
+
+
+def _humanize_meeting_id_leaks(text: str, title_map: Optional[Dict[int, str]] = None) -> str:
+    raw = str(text or "")
+    if not raw or "#" not in raw:
+        return raw
+    tmap = title_map or {}
+
+    def _repl_named(m: re.Match) -> str:
+        mid = int(m.group(1))
+        return tmap.get(mid) or "that meeting"
+
+    out = _LEAKED_MEETING_ID_RE.sub(_repl_named, raw)
+    if tmap:
+        out = _LEAKED_BARE_ID_RE.sub(lambda m: tmap.get(int(m.group(1)), m.group(0)), out)
+        # Also catch single-digit list continuations like "and #2" or ", #3" when ID is in tmap
+        out = re.sub(
+            r"(\b(?:and|or)\s+|,\s*)#(\d{1,6})\b",
+            lambda m: f"{m.group(1)}{tmap[int(m.group(2))]}" if int(m.group(2)) in tmap else m.group(0),
+            out,
+            flags=re.IGNORECASE,
+        )
+    return out
+
+
+def _build_conversational_smalltalk_reply(
+    cleaned_q: str,
+    *,
+    local_user_name: str = "",
+    scoped_meeting: Optional[Dict[str, Any]] = None,
+    all_meetings: Optional[List[Dict[str, Any]]] = None,
+    effective_scope_label: str = "",
+) -> Optional[Tuple[str, List[str], str]]:
+    """
+    Detect conversational greetings, thanks, or capability questions and return a warm,
+    human ChatGPT/Gemini-style response referencing actual meeting titles (never raw DB IDs).
+    Returns `(answer_md, suggestions, intent_str)` or `None` if substantive query.
+    """
+    q = str(cleaned_q or "").strip()
+    if not q or len(q) > 90:
+        return None
+
+    is_greet = bool(_GREETING_RE.match(q))
+    is_thanks = bool(_THANKS_RE.match(q))
+    is_help = bool(_HELP_CAPABILITY_RE.match(q))
+    if not (is_greet or is_thanks or is_help):
+        return None
+
+    first = _extract_first_name(local_user_name)
+    salutation = f"Hey {first}!" if first else "Hey there!"
+    meetings = list(all_meetings or [])
+
+    if is_thanks:
+        who = f", {first}" if first else ""
+        if scoped_meeting:
+            title = _safe_human_meeting_title(scoped_meeting)
+            ans = f"You're welcome{who}! Let me know if you want to pull anything else from **{title}** or draft a follow-up."
+            sugg = ["Draft follow-up email", "List open action items", "Check risks & blockers"]
+        else:
+            ans = f"Anytime{who}! Ask whenever you want to look up decisions, track commitments, or recap another call."
+            sugg = ["Summarize key decisions", "Show my open action items", "Flag blockers & risks"]
+        return ans, sugg, "conversational"
+
+    if not meetings and scoped_meeting is None:
+        ans = (
+            f"{salutation}\n\n"
+            "I'm **VOX**, your private on-device meeting assistant. Once you record a call or add notes, "
+            "I can recap discussions, track decisions and action items, draft follow-up emails, and answer questions across your library."
+        )
+        return ans, [], "conversational"
+
+    if scoped_meeting is not None:
+        title = _safe_human_meeting_title(scoped_meeting)
+        d_short = _format_human_meeting_date(str(scoped_meeting.get("started_at") or scoped_meeting.get("created_at") or ""))
+        date_bit = f" *({d_short})*" if d_short else ""
+        if is_help:
+            ans = (
+                f"{salutation} I'm focused on **{title}**{date_bit}. Here's what I can help with:\n\n"
+                "- **Summarize** key points, decisions, and open questions\n"
+                "- **Track actions** — owners, deliverables, and target dates\n"
+                "- **Draft** customer-ready notes or a follow-up email\n"
+                "- **Answer specific questions** from what each speaker said"
+            )
+        else:
+            ans = (
+                f"{salutation} I have **{title}**{date_bit} open and ready.\n\n"
+                "What would you like to pull up, summarize, or draft?"
+            )
+        sugg = ["Summarize key decisions", "List action items", "Draft follow-up email"]
+        return ans, sugg, "conversational"
+
+    # Multi-meeting / overall scope: list up to 4 real human meeting titles (NEVER raw DB IDs!)
+    preview_lines: List[str] = []
+    for m in meetings[:4]:
+        t_clean = _safe_human_meeting_title(m)
+        d_short = _format_human_meeting_date(str(m.get("started_at") or m.get("created_at") or ""))
+        preview_lines.append(f"- **{t_clean}**" + (f" *({d_short})*" if d_short else ""))
+    extra = len(meetings) - len(preview_lines)
+    if extra > 0:
+        preview_lines.append(f"- *and {extra} more meeting{'s' if extra != 1 else ''}*")
+
+    raw_scope = str(effective_scope_label or "").strip()
+    if raw_scope.lower().endswith("scoped meetings"):
+        n_txt = raw_scope[: -len("scoped meetings")].strip()
+        scope_desc = f"your {n_txt} recent meetings" if n_txt else "your recent meetings"
+    elif raw_scope:
+        scope_desc = raw_scope
+    else:
+        scope_desc = f"your {len(meetings)} recent meeting{'s' if len(meetings) != 1 else ''}"
+    if is_help:
+        ans = (
+            f"{salutation} I can search and synthesize across **{scope_desc}**, including:\n"
+            + "\n".join(preview_lines)
+            + "\n\nAsk me to recap recent calls, pull your open action items, compare decisions across meetings, or draft a follow-up."
+        )
+    else:
+        ans = (
+            f"{salutation} I have **{scope_desc}** ready:\n"
+            + "\n".join(preview_lines)
+            + "\n\nWhat would you like to find, summarize, or draft?"
+        )
+    sugg = ["Catch me up on these calls", "My open action items", "Key decisions & blockers"]
+    return ans, sugg, "conversational"
 
 CUSTOMER_NOTE_CUES = [
     "share with the customer", "share with customer", "customer notes", "client notes",
@@ -479,17 +666,33 @@ class MeetingIntelligenceEngine:
                 scoped_meeting = self.db.get_meeting(target_meeting_id)
                 if scoped_meeting:
                     all_meetings = [scoped_meeting] + [m for m in all_meetings if m.get("id") != target_meeting_id]
-                    effective_scope_label = f"This Meeting: {scoped_meeting.get('title') or f'#{target_meeting_id}'}"
+                    effective_scope_label = _safe_human_meeting_title(scoped_meeting)
+
+            # Warm conversational small-talk fast path (greetings, thanks, capabilities)
+            smalltalk = _build_conversational_smalltalk_reply(
+                cleaned_q,
+                local_user_name=local_user_name,
+                scoped_meeting=scoped_meeting,
+                all_meetings=all_meetings,
+                effective_scope_label=effective_scope_label,
+            )
+            if smalltalk is not None:
+                st_ans, st_sugg, st_intent = smalltalk
+                return {
+                    "question": question,
+                    "answer": st_ans,
+                    "citations": [],
+                    "intent": st_intent,
+                    "suggestions": st_sugg,
+                    "effective_scope_label": effective_scope_label,
+                }
 
             if not all_meetings and target_meeting_id is None:
                 return {
                     "question": question,
                     "answer": (
-                        "### 🎙️ No Recorded Meetings Found\n\n"
-                        "No meeting recordings or transcripts are currently stored in your local VoxLocal database.\n\n"
-                        "**Next steps:**\n"
-                        "• Use the **Meeting Studio** tab or the floating pill (`⏺`) to record a live call or conversation.\n"
-                        "• Once recorded, VoxLocal's local AI will automatically transcribe and index your audio."
+                        "There aren't any recorded meetings in your local VOX library yet.\n\n"
+                        "Start a recording with **Start Notetaker** (or the floating bar), and I'll transcribe and index it automatically so we can chat about it here."
                     ),
                     "citations": [],
                     "intent": intent.value,
@@ -547,6 +750,9 @@ class MeetingIntelligenceEngine:
                 self_only=self_only,
             )
 
+            title_map = _build_meeting_title_map(all_meetings, scoped_meeting)
+            answer_md = _humanize_meeting_id_leaks(answer_md, title_map)
+
             return {
                 "question": question,
                 "answer": answer_md,
@@ -575,11 +781,13 @@ class MeetingIntelligenceEngine:
         answer_text: str,
         citations: List[Dict[str, Any]],
         intent: QueryIntent,
+        meeting_title_map: Optional[Dict[int, str]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
-        """Validate Ask VOX answer formatting & internal traceability without leaking raw metadata."""
+        """Validate Ask VOX answer formatting & internal traceability without leaking raw metadata or DB IDs."""
         cleaned = re.sub(r"<think>[\s\S]*?</think>", "", str(answer_text or ""), flags=re.IGNORECASE).strip()
         if "<think>" in cleaned:
             cleaned = cleaned.split("<think>", 1)[0].strip()
+        cleaned = _humanize_meeting_id_leaks(cleaned, meeting_title_map)
         report = {
             "citation_count": len(citations or []),
             "intent": intent.value if isinstance(intent, QueryIntent) else str(intent),
@@ -657,15 +865,36 @@ class MeetingIntelligenceEngine:
                 scoped_meeting = self.db.get_meeting(target_meeting_id)
                 if scoped_meeting:
                     all_meetings = [scoped_meeting] + [m for m in all_meetings if m.get("id") != target_meeting_id]
-                    effective_scope_label = f"This Meeting: {scoped_meeting.get('title') or f'#{target_meeting_id}'}"
+                    effective_scope_label = _safe_human_meeting_title(scoped_meeting)
+
+            # Warm conversational small-talk fast path (instant response, zero robotic lecturing, zero raw DB IDs)
+            smalltalk = _build_conversational_smalltalk_reply(
+                cleaned_q,
+                local_user_name=local_user_name,
+                scoped_meeting=scoped_meeting,
+                all_meetings=all_meetings,
+                effective_scope_label=effective_scope_label,
+            )
+            if smalltalk is not None:
+                st_ans, st_sugg, st_intent = smalltalk
+                _emit_status("generating")
+                if on_token and not (cancel_check and cancel_check()):
+                    on_token(st_ans)
+                return {
+                    "question": question,
+                    "answer": st_ans,
+                    "citations": [],
+                    "intent": st_intent,
+                    "suggestions": st_sugg,
+                    "effective_scope_label": effective_scope_label,
+                    "validation": {"grounded": True, "conversational": True},
+                    "cancelled": False,
+                }
 
             if not all_meetings and target_meeting_id is None:
                 empty_msg = (
-                    "### No Recorded Meetings Found\n\n"
-                    "No meeting recordings or transcripts are currently stored in your local VOX library.\n\n"
-                    "**Next steps:**\n"
-                    "• Start a recording from Notetaker or the floating bar.\n"
-                    "• Once recorded, VOX will automatically transcribe and analyze your meeting."
+                    "There aren't any recorded meetings in your local VOX library yet.\n\n"
+                    "Click **Start Notetaker** (or use the floating bar) to capture a call, and I'll transcribe and index it automatically."
                 )
                 if on_token:
                     on_token(empty_msg)
@@ -845,18 +1074,26 @@ class MeetingIntelligenceEngine:
                     if on_token and not (cancel_check and cancel_check()):
                         on_token(answer_md)
             elif has_llm_streamed:
-                meeting_label = (scoped_meeting.get("title") if scoped_meeting else None) or (citations[0].get("meeting_title", "recorded meetings") if citations else "recorded meetings")
-                suggestions = [
-                    f"What are the assigned action items in {meeting_label}?",
-                    f"Summarize key decisions made in {meeting_label}",
-                    "Were there any risks or blockers mentioned?",
-                ]
+                if scoped_meeting is not None:
+                    suggestions = [
+                        "List open action items",
+                        "Summarize key decisions",
+                        "Draft follow-up email",
+                    ]
+                else:
+                    suggestions = [
+                        "Show my open action items",
+                        "Compare key decisions",
+                        "Flag risks & blockers",
+                    ]
 
             _emit_status("validating")
+            title_map = _build_meeting_title_map(all_meetings, scoped_meeting)
             full_answer, validation_report = self._verify_ask_answer_grounding(
                 "".join(accumulated_answer),
                 citations,
                 intent,
+                meeting_title_map=title_map,
             )
             return {
                 "question": question,
@@ -1034,8 +1271,8 @@ class MeetingIntelligenceEngine:
             decision_deltas.append(delta_item)
 
         # Generate comparison Markdown report with canonical headers
-        title_early = m_early.get("title", f"Meeting #{id_early}")
-        title_later = m_later.get("title", f"Meeting #{id_later}")
+        title_early = _safe_human_meeting_title(m_early)
+        title_later = _safe_human_meeting_title(m_later)
         dur_early = format_seconds_hms(float(m_early.get("duration_sec") or 0.0))
         dur_later = format_seconds_hms(float(m_later.get("duration_sec") or 0.0))
         date_early_str = str(m_early.get("created_at") or m_early.get("start_time") or "N/A")
@@ -1819,10 +2056,11 @@ class MeetingIntelligenceEngine:
             mid = m.get("id")
             if mid is None:
                 continue
-            m_title = str(m.get("title") or f"Meeting #{mid}").strip()
-            m_date = str(m.get("created_at") or "").strip()
+            m_title = _safe_human_meeting_title(m)
+            m_date_raw = str(m.get("started_at") or m.get("created_at") or "").strip()
+            m_date = _format_human_meeting_date(m_date_raw, include_year=True) or "Date unknown"
             m_dur = format_seconds_hms(float(m.get("duration_sec") or 0.0))
-            parts: List[str] = [f"### Meeting #{mid}: {m_title} (Date: {m_date or 'Unknown'}, Duration: {m_dur})"]
+            parts: List[str] = [f"### {m_title} ({m_date} · {m_dur})"]
 
             mom = self._load_mom_dict(m)
             brief = str(mom.get("brief_summary") or m.get("summary") or "").strip()
@@ -2226,30 +2464,25 @@ class MeetingIntelligenceEngine:
         }
         if not citations and not structured_ctx:
             if scoped_meeting or target_meeting_id is not None:
-                target_title = scoped_meeting.get("title") if scoped_meeting else f"Meeting #{target_meeting_id}"
+                target_title = _safe_human_meeting_title(scoped_meeting)
                 ans = (
-                    f"### No Direct Matches Found\n\n"
-                    f"No relevant information found in '{target_title}' matching **'{question}'**.\n\n"
-                    f"**Tips:**\n"
-                    f"- Try rephrasing your question or using broader keywords.\n"
-                    f"- Check the verbatim transcript in the **Transcript** tab."
+                    f"I checked **{target_title}**, and it doesn't look like **\"{question}\"** came up in the recording.\n\n"
+                    "Try asking with a broader keyword, or I can give you a quick summary of what was covered."
                 )
                 return ans, [
-                    f"Summarize key decisions made in {target_title}",
-                    f"What are the assigned action items in {target_title}?",
+                    "Summarize key decisions",
+                    "List open action items",
+                    "Draft follow-up email",
                 ]
 
             ans = (
-                f"### No Direct Matches Found\n\n"
-                f"I searched across your recorded meetings but could not find explicit mentions matching **'{question}'**.\n\n"
-                f"**Tips to find what you need:**\n"
-                f"- Ask for an executive recap of a specific session.\n"
-                f"- Search by broader keywords (e.g. *'PLM'*, *'budget'*, *'upload'*).\n"
-                f"- Check the **Transcript** tab for verbatim speaker turns."
+                f"I searched your scoped meetings, and I didn't find any mention of **\"{question}\"**.\n\n"
+                "Try a broader keyword or ask me to recap your recent calls."
             )
             return ans, [
-                "What were the key decisions in recent meetings?",
-                "List all open action items",
+                "Catch me up on these calls",
+                "Show my open action items",
+                "Summarize key decisions",
             ]
 
         generic_intent_tokens = {
@@ -2277,11 +2510,11 @@ class MeetingIntelligenceEngine:
             entity_hits = sum(1 for t in entity_tokens if t in combined_blob)
             if entity_hits == 0:
                 return (
-                    "### Not Discussed in Recorded Meetings\n\n"
-                    f"No relevant discussion matching **\"{question}\"** was found in the recorded transcript(s)."
+                    f"It doesn't look like **\"{question}\"** was discussed in the selected meeting(s).\n\n"
+                    "Try asking with a slightly broader term, or ask me for a quick summary of what was covered."
                 ), [
-                    "What were the key decisions made?",
-                    "List the action items from this meeting.",
+                    "Summarize key decisions",
+                    "List open action items",
                 ]
 
         if tokens and intent not in structured_intents:
@@ -2293,11 +2526,11 @@ class MeetingIntelligenceEngine:
             struct_hits = sum(1 for t in tokens if t in ctx_l)
             if top_lex == 0 and struct_hits == 0 and top_sim < 0.25 and not self._last_retrieved_knowledge:
                 return (
-                    "### Not Discussed in Recorded Meetings\n\n"
-                    f"No relevant discussion matching **\"{question}\"** was found in the recorded transcript(s)."
+                    f"I didn't see **\"{question}\"** mentioned in the selected meeting(s).\n\n"
+                    "Would you like a recap of the main topics or open action items instead?"
                 ), [
-                    "What were the key decisions made?",
-                    "List the action items from this meeting.",
+                    "Summarize key decisions",
+                    "List open action items",
                 ]
 
         if self.llm_engine and getattr(self.llm_engine, "is_available", lambda: False)() and (citations or self._last_retrieved_knowledge or structured_ctx):

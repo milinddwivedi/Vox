@@ -342,7 +342,7 @@
         <div>
           <div style="font-weight:700; font-size:20px; margin-bottom:4px; display:flex; align-items:center; gap:10px;">
             <span>VoxLocal-Setup.exe</span>
-            <span class="version-badge" id="relVersionBadge">Latest v2.6.3</span>
+            <span class="version-badge" id="relVersionBadge">Latest v2.7.0</span>
           </div>
           <div id="relMetaLine" style="font-size:13px; color:var(--text-muted);">
             Windows 10 / 11 (64-bit x64) · 218.4 MB · Released 2026-12-04
@@ -412,7 +412,7 @@
       </div>
 
       <div class="checksum-bar">
-        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">e3f2ee51f0dd29ac0837de216c0eb45ecc22a4e1b656bfbcef5aa8547f55fa5d</span>
+        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">b2a2cad91c0525829ca9f06e400f5db82735ab582fa526b8b298f93034be7977</span>
       </div>
 
       <div class="meta-grid">
@@ -431,8 +431,9 @@
       </div>
 
       <div class="notes-box">
-        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.6.3</span></b>
+        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.7.0</span></b>
         <ul id="relNotesList">
+          <li>Notetaker &amp; Ask VOX 2026 Material 3 Overhaul (v2.7.0 — 94 Improvements): Differentiated per-meeting post-call processing from global banners with an inline 5-step progress strip inside This Meeting (calm human stage labels without PyAnnote/WeSpeaker/Cohere/Qwen jargon or emojis), tonal Step X/5 pills on the owning meeting row in the left library, and a clickable top-bar background pill explicitly naming the processing meeting when browsing elsewhere; made Ask VOX warm and conversational like Gemini/ChatGPT (first-name greetings listing real human meeting titles and dates, zero robotic lecturing, and zero leaked Meeting #300/#299 internal database IDs); moved permanent subtitle clutter into hover/click (i) info badges beside Overall Meeting Intelligence, Meeting Knowledge, Ask VOX, and meeting diagnostics; replaced all Windows 95 QComboBox dropdowns with flat Material 3 vector-chevron controls; eliminated right-edge scope clipping; added clickable follow-up chips, floating scroll-to-bottom button, ghost-free chat clearing, clickable KPI navigation cards, auto-hiding Reset button, and synced left-library selection.</li>
           <li>Smart Onboarding Tour Lifecycle &amp; Google Material 3 Redesign (v2.6.3): Shows once for genuine first-time users on first visible open (including first Dashboard open after silent Windows login boot); never auto-shows again after Finish, Skip, Esc, or closing via X; never nags established/upgrading users with existing history; and never interrupts an active Teams/Zoom/Meet call or dictation. Replaying from Sidebar Tour, Settings, or Command Palette always resets cleanly to Step 1 and centers safely on multi-monitor/DPI screens. Redesigned all 4 steps with Google Material 3 calm whitespace (55%+ less copy), smooth OutCubic animated progress bar and morphing step indicators, gentle page reveal transitions respecting reduced motion, live-breathing obsidian Flow Bar preview, miniature Light/Dark theme swatches, 1-click segmented Flow Bar edge pills, and crisp vector icons.</li>
           <li>Call-Only Video Privacy Guard, WASAPI Call Detection &amp; Real-Time Meeting Mute Guard (v2.6.2): Eliminated Teams Meeting compact view PiP hijacking, false full-desktop capture when minimizing Teams, and GetDC(0) occlusion leaks across VOX Notetaker/Excel/browsers/desktop; enabled Per-Monitor V2 DPI awareness, DWM shadow cropping, DPI partial-render margin trimming, clean 16:9 HD canvas normalization, multi-monitor negative coordinate clamping, and Teams/Zoom Web browser tab-switch privacy blocking; added pure-ctypes Windows 11 WASAPI live call detection (fixing missed popups when ConsentStore freezes or mic is muted), live Open Notes meeting title resolution, and real-time meeting-mute mic suppression across Teams, Zoom, Google Meet, Webex, and Windows hardware mute.</li>
           <li>Meeting Studio Scroll Layout Hotfix (v2.6.1): Eliminated large blank vertical scroll gaps in both Brief and Detailed Summary tabs caused by hidden or unlaid-out HTML sections wrapping at 0 px width before display; added auto-fitting text browsers with ancestor viewport width resolution and automatic refit on show, resize, and Brief/Detailed tab switches.</li>
@@ -469,7 +470,7 @@
 
   <script>
     let _currentUserSession = null;
-    let _latestManifest = { version: '2.6.3', artifact: 'releases/2.6.3/VoxLocal-Setup.exe' };
+    let _latestManifest = { version: '2.7.0', artifact: 'releases/2.7.0/VoxLocal-Setup.exe' };
 
     function handleGoogleSignIn() {
       const btn = document.getElementById('btnGoogleAuth');
@@ -518,7 +519,7 @@
       _setDownloadStatus('ok', 'Verifying Google account authorization...');
 
       try {
-        const artifact = 'releases/' + (_latestManifest.version || '2.6.3') + '/VoxLocal-Setup.exe';
+        const artifact = 'releases/' + (_latestManifest.version || '2.7.0') + '/VoxLocal-Setup.exe';
         const res = await fetch('/api/download/authorize', {
           method: 'POST',
           headers: {
@@ -539,7 +540,7 @@
           return;
         }
         if (btnText) btnText.textContent = 'Downloading VoxLocal-Setup.exe...';
-        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.6.3') + '). Starting browser download...');
+        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.7.0') + '). Starting browser download...');
         window.location.href = data.download_url;
       } catch (err) {
         _setDownloadStatus('err', 'Network error authorizing download. Please check your connection and retry.');

@@ -187,6 +187,7 @@ class AppController(QObject):
     # Meeting Recording & Transcription Signals (Core Feature 3)
     meeting_state_changed = pyqtSignal(str, str)    # (state, status_message)
     meeting_lifecycle_changed = pyqtSignal(str, str)  # (lifecycle_state, status_message)
+    meeting_processing_progress = pyqtSignal(int, str, str, int, int)  # (meeting_id, meeting_title, raw_msg, stage_num, stage_total)
     meeting_tick = pyqtSignal(float, float, float, bool, bool)  # (elapsed, mic_lvl, sys_lvl, mic_ok, sys_ok)
     meeting_progressive_segment = pyqtSignal(int, dict)         # (meeting_id, segment_dict)
     meeting_live_partial = pyqtSignal(int, dict)                # (meeting_id, partial_dict)
@@ -373,6 +374,12 @@ class AppController(QObject):
         # Milestone 5: Decoupled Dual-Track Meeting State Machine
         self._capture_state: str = "idle"  # "idle" | "recording" | "paused"
         self._finalizing_jobs: FinalizingJobsSet = FinalizingJobsSet()
+        self._active_processing_meeting_id: Optional[int] = None
+        self._active_processing_meeting_title: str = ""
+        self._active_processing_stage_num: int = 0
+        self._active_processing_stage_total: int = 5
+        self._active_processing_stage_msg: str = ""
+        self._active_processing_started_ts: float = 0.0
         self._meeting_lifecycle_state: MeetingLifecycleState = MeetingLifecycleState.NO_MEETING_DETECTED
         self._meeting_lifecycle_message: str = ""
         self._last_emitted_target_info: Optional[Tuple[int, str, str]] = None
@@ -774,12 +781,96 @@ class AppController(QObject):
             else:
                 self._capture_state = "idle"
 
-    def _safe_emit_finalization_progress(self, state: str, msg: str) -> None:
-        """Safely emit finalization state only if capture engine is not actively recording."""
+    @property
+    def active_processing_info(self) -> Dict[str, Any]:
+        """Return a snapshot of the currently finalizing/re-analyzing meeting."""
         with self._state_lock:
-            if self._capture_state in ("recording", "paused"):
-                # Active meeting in progress; suppress background progress so UI is not disrupted
-                return
+            mid = self._active_processing_meeting_id
+            queued = max(0, len(self._finalizing_jobs) - (1 if mid is not None else 0))
+            return {
+                "meeting_id": mid,
+                "meeting_title": self._active_processing_meeting_title,
+                "stage_num": self._active_processing_stage_num,
+                "stage_total": self._active_processing_stage_total,
+                "raw_message": self._active_processing_stage_msg,
+                "started_ts": self._active_processing_started_ts,
+                "queued_count": queued,
+                "active": bool(mid is not None and self._active_processing_stage_num > 0),
+            }
+
+    def _safe_emit_finalization_progress(
+        self,
+        state: str,
+        msg: str,
+        meeting_id: Optional[int] = None,
+        meeting_title: str = "",
+        stage_num: int = 0,
+        stage_total: int = 5,
+    ) -> None:
+        """Track meeting-attributed post-call progress and safely emit Qt signals."""
+        eff_stage = int(stage_num or 0)
+        eff_total = max(1, int(stage_total or 5))
+        m_stage = re.search(r"Stage\s+(\d+)\s*/\s*(\d+)", str(msg or ""), flags=re.IGNORECASE)
+        if m_stage:
+            if eff_stage <= 0:
+                eff_stage = int(m_stage.group(1))
+            eff_total = max(1, int(m_stage.group(2)))
+
+        eff_mid = int(meeting_id) if meeting_id is not None else None
+        eff_title = str(meeting_title or "").strip()
+        if eff_mid is not None and not eff_title and getattr(self, "db", None) is not None:
+            try:
+                rec = self.db.get_meeting(eff_mid) or {}
+                eff_title = str(rec.get("title") or "").strip()
+            except Exception:
+                pass
+
+        with self._state_lock:
+            if state in ("idle", "completed", "error"):
+                if eff_mid is None or self._active_processing_meeting_id == eff_mid:
+                    emit_mid = int(eff_mid or self._active_processing_meeting_id or 0)
+                    emit_title = eff_title or self._active_processing_meeting_title or ""
+                    self._active_processing_meeting_id = None
+                    self._active_processing_meeting_title = ""
+                    self._active_processing_stage_num = 0
+                    self._active_processing_stage_msg = ""
+                    self._active_processing_started_ts = 0.0
+                else:
+                    emit_mid = int(eff_mid or 0)
+                    emit_title = eff_title
+                emit_stage = 0
+            else:
+                if eff_mid is None:
+                    eff_mid = self._active_processing_meeting_id
+                if not eff_title and eff_mid is not None and eff_mid == self._active_processing_meeting_id:
+                    eff_title = self._active_processing_meeting_title
+                if eff_stage <= 0:
+                    eff_stage = self._active_processing_stage_num or 1
+                if self._active_processing_meeting_id != eff_mid or self._active_processing_started_ts <= 0.0:
+                    self._active_processing_started_ts = time.time()
+                self._active_processing_meeting_id = eff_mid
+                self._active_processing_meeting_title = eff_title or "Meeting"
+                self._active_processing_stage_num = eff_stage
+                self._active_processing_stage_total = eff_total
+                self._active_processing_stage_msg = str(msg or "")
+                emit_mid = int(eff_mid or 0)
+                emit_title = self._active_processing_meeting_title
+                emit_stage = eff_stage
+            is_capturing = self._capture_state in ("recording", "paused")
+
+        if hasattr(self, "meeting_processing_progress"):
+            self._safe_emit(
+                self.meeting_processing_progress,
+                int(emit_mid),
+                str(emit_title),
+                str(msg or ""),
+                int(emit_stage),
+                int(eff_total),
+            )
+
+        if is_capturing:
+            # Active meeting in progress; suppress legacy global banner so recording UI is not disrupted
+            return
         self._safe_emit(self.meeting_state_changed, state, msg)
 
     @property
@@ -3877,7 +3968,7 @@ class AppController(QObject):
                         logger.debug("Failed updating aborted meeting #%s in db: %s", meeting_id, exc_upd)
                     with self._state_lock:
                         self._finalizing_jobs.discard(meeting_id)
-                self._safe_emit_finalization_progress("idle", "Meeting stopped")
+                self._safe_emit_finalization_progress("idle", "Meeting stopped", meeting_id=meeting_id)
                 return
 
             # Recover meeting indexing if ID was missed or deleted mid-flight
@@ -4349,7 +4440,16 @@ class AppController(QObject):
         used_device = "cpu"
         used_compute_type = "int8"
         used_model_version = used_model
-        def _set_post_call_stage(stage: str, msg: str) -> None:
+        worker_title = ""
+        try:
+            _init_rec = self.db.get_meeting(meeting_id) or {}
+            worker_title = str(_init_rec.get("title") or "").strip()
+        except Exception:
+            worker_title = ""
+        if not worker_title:
+            worker_title = str(getattr(self, "_active_meeting_title", "") or "").strip() or "Meeting"
+
+        def _set_post_call_stage(stage: str, msg: str, stage_num: int = 0) -> None:
             try:
                 self.db.update_meeting(
                     meeting_id,
@@ -4358,7 +4458,13 @@ class AppController(QObject):
                 )
             except Exception:
                 pass
-            self._safe_emit_finalization_progress("transcribing", msg)
+            self._safe_emit_finalization_progress(
+                "transcribing",
+                msg,
+                meeting_id=meeting_id,
+                meeting_title=worker_title,
+                stage_num=stage_num,
+            )
 
         with operation_context(corr_id, f"fin_m{meeting_id}"):
             if os.name == "nt":
@@ -4528,6 +4634,9 @@ class AppController(QObject):
                     self._safe_emit_finalization_progress(
                         "transcribing",
                         "Stage 2/5: Transcribing recording...",
+                        meeting_id=meeting_id,
+                        meeting_title=worker_title,
+                        stage_num=2,
                     )
                     dt_kwargs: Dict[str, Any] = dict(
                         mixed_wav_path=getattr(result, "mixed_wav_path", None),
@@ -4535,7 +4644,13 @@ class AppController(QObject):
                         sys_wav_path=getattr(result, "sys_wav_path", None),
                         initial_prompt=eff_prompt,
                         language=self.config.language,
-                        progress_callback=lambda s: self._safe_emit_finalization_progress("transcribing", f"Stage 2/5: {s}"),
+                        progress_callback=lambda s: self._safe_emit_finalization_progress(
+                            "transcribing",
+                            f"Stage 2/5: {s}",
+                            meeting_id=meeting_id,
+                            meeting_title=worker_title,
+                            stage_num=2,
+                        ),
                         cancel_check=is_cancelled,
                         output_script="roman",
                         remote_speaker_label=remote_name,
@@ -4601,7 +4716,13 @@ class AppController(QObject):
                             diarization_threshold=float(getattr(self.config, "meeting_diarization_threshold", 0.72) or 0.72),
                             echo_bleed_suppression=bool(getattr(self.config, "meeting_echo_bleed_suppression", True)),
                             glossary_correction=bool(getattr(self.config, "meeting_glossary_correction", True)),
-                            progress_callback=lambda s: self._safe_emit_finalization_progress("transcribing", f"Stage 2/5: {s}"),
+                            progress_callback=lambda s: self._safe_emit_finalization_progress(
+                                "transcribing",
+                                f"Stage 2/5: {s}",
+                                meeting_id=meeting_id,
+                                meeting_title=worker_title,
+                                stage_num=2,
+                            ),
                             cancel_check=is_cancelled,
                             pause_check=self._should_pause_finalization_for_live_work,
                         )
@@ -4873,6 +4994,9 @@ class AppController(QObject):
                         self._safe_emit_finalization_progress(
                             "transcribing",
                             "Stage 4/5: Extracting meeting insights & verifying evidence (Qwen3.5-4B)...",
+                            meeting_id=meeting_id,
+                            meeting_title=m_title or worker_title,
+                            stage_num=4,
                         )
                         if self.llm_engine is not None and hasattr(self.llm_engine, "set_preferred_device"):
                             self.llm_engine.set_preferred_device(getattr(self.config, "llm_device", "auto"))
@@ -5039,6 +5163,9 @@ class AppController(QObject):
                         self._safe_emit_finalization_progress(
                             "transcribing",
                             "Stage 5/5: Extracting durable knowledge & updating local RAG index...",
+                            meeting_id=meeting_id,
+                            meeting_title=(meeting_obj.get("title", "") if meeting_obj else "") or worker_title,
+                            stage_num=5,
                         )
                         if (
                             ai_allowed
@@ -5218,10 +5345,18 @@ class AppController(QObject):
                         logger.debug("Metering record_completed_meeting error: %s", m_exc)
 
                 if final_status == "completed":
-                    self._safe_emit_finalization_progress("idle", "Meeting saved & transcribed")
+                    self._safe_emit_finalization_progress(
+                        "idle",
+                        "Meeting saved & transcribed",
+                        meeting_id=meeting_id,
+                        meeting_title=upgraded_title or worker_title,
+                    )
                 else:
                     self._safe_emit_finalization_progress(
-                        "error", f"Transcription {final_status}: {final_reason}"
+                        "error",
+                        f"Transcription {final_status}: {final_reason}",
+                        meeting_id=meeting_id,
+                        meeting_title=upgraded_title or worker_title,
                     )
                 self._safe_emit(self.meeting_saved_and_transcribed, meeting_id)
                 self._safe_emit(self.history_updated)
@@ -5235,7 +5370,12 @@ class AppController(QObject):
                             MeetingLifecycleState.FAILED,
                             f"Failed finalizing meeting #{meeting_id}: {exc}",
                         )
-                self._safe_emit_finalization_progress("error", f"Processing failed in Stage {current_stage}: {exc}")
+                self._safe_emit_finalization_progress(
+                    "error",
+                    f"Processing failed in Stage {current_stage}: {exc}",
+                    meeting_id=meeting_id,
+                    meeting_title=worker_title,
+                )
                 self._safe_emit(self.meeting_saved_and_transcribed, meeting_id)
                 self._safe_emit(self.history_updated)
             finally:
@@ -5270,7 +5410,11 @@ class AppController(QObject):
                 )
         with self._state_lock:
             self._finalizing_jobs.discard(meeting_id)
-        self._safe_emit_finalization_progress("error", f"Processing cancelled in Stage {current_stage}")
+        self._safe_emit_finalization_progress(
+            "error",
+            f"Processing cancelled in Stage {current_stage}",
+            meeting_id=meeting_id,
+        )
         self._safe_emit(self.meeting_saved_and_transcribed, meeting_id)
         self._safe_emit(self.history_updated)
 
@@ -5342,7 +5486,13 @@ class AppController(QObject):
             self._finalizing_jobs.add(meeting_id)
 
         self._cancel_finalization_event.clear()
-        self._safe_emit_finalization_progress("transcribing", f"Re-transcribing '{meeting.get('title')}'...")
+        self._safe_emit_finalization_progress(
+            "transcribing",
+            f"Stage 1/5: Preparing re-transcription for '{meeting.get('title') or 'Meeting'}'...",
+            meeting_id=meeting_id,
+            meeting_title=str(meeting.get("title") or "Meeting"),
+            stage_num=1,
+        )
         retrans_done = threading.Event()
         with self._state_lock:
             self._retrans_wait_events[int(meeting_id)] = retrans_done
@@ -6164,7 +6314,14 @@ class AppController(QObject):
                 if not m_obj or not segs:
                     self._safe_emit(self.notification_requested, "Re-run Skipped", "No saved transcript segments found for this meeting.")
                     return
-                self._safe_emit_finalization_progress("transcribing", "Extracting meeting insights & verifying evidence...")
+                m_title_re = str(m_obj.get("title") or "Meeting Notes").strip()
+                self._safe_emit_finalization_progress(
+                    "transcribing",
+                    "Stage 4/5: Extracting meeting insights & verifying evidence...",
+                    meeting_id=mid,
+                    meeting_title=m_title_re,
+                    stage_num=4,
+                )
                 full_txt = "\n".join(str(s.get("text") or "").strip() for s in segs if str(s.get("text") or "").strip())
                 local_name = self._resolve_local_user_name()
                 if self.llm_engine is not None and hasattr(self.llm_engine, "set_preferred_device"):
@@ -6240,7 +6397,13 @@ class AppController(QObject):
                             evidence_quote=str(rk.get("evidence_quote") or ""),
                             certainty=str(rk.get("certainty") or ""),
                         )
-                self._safe_emit_finalization_progress("transcribing", "Stage 5/5: Preparing knowledge...")
+                self._safe_emit_finalization_progress(
+                    "transcribing",
+                    "Stage 5/5: Preparing knowledge...",
+                    meeting_id=mid,
+                    meeting_title=m_title_re,
+                    stage_num=5,
+                )
                 if getattr(self, "knowledge_store", None) is not None:
                     if self.llm_engine is not None and self.llm_engine.is_available():
                         k_items = self.llm_engine.extract_meeting_knowledge(segs, title=str(m_obj.get("title") or ""), meeting_date=str(m_obj.get("created_at") or "")[:10])
@@ -6278,12 +6441,12 @@ class AppController(QObject):
                     post_call_stage="completed",
                     post_call_status_message="Ready",
                 )
-                self._safe_emit_finalization_progress("completed", "Ready")
+                self._safe_emit_finalization_progress("completed", "Ready", meeting_id=mid, meeting_title=m_title_re)
                 self._safe_emit(self.meeting_saved_and_transcribed, mid)
                 self._safe_emit(self.knowledge_updated)
             except Exception as exc:
                 logger.warning("Re-analyze meeting #%d failed cleanly: %s", mid, exc)
-                self._safe_emit_finalization_progress("completed", "Ready")
+                self._safe_emit_finalization_progress("completed", "Ready", meeting_id=mid)
             finally:
                 with self._state_lock:
                     if hasattr(self, "_active_reanalysis_ids"):

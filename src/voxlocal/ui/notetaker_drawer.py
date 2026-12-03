@@ -50,6 +50,7 @@ from voxlocal.core.controller import AppController
 from voxlocal.core.logger import get_logger
 from voxlocal.storage.exporter import TranscriptExporter, format_meeting_local_datetime, format_seconds_hms
 from voxlocal.ui.icons import VectorCompatIconButton, VectorCompatPushButton, get_icon
+from voxlocal.ui.meeting_ui_helpers import VoxFlatComboBox
 from voxlocal.ui.theme import (
     get_dialog_qss,
     get_html_font_family,
@@ -233,10 +234,9 @@ class VoxNotetakerDrawer(QWidget):
         # Recent Meeting Selector + Title
         sel_row = QHBoxLayout()
         sel_row.setSpacing(6)
-        self.combo_recent_meetings = QComboBox()
+        self.combo_recent_meetings = VoxFlatComboBox(self.page_mode_live, theme=self._theme, height=28, radius=8.0)
         self.combo_recent_meetings.setObjectName("drawerMeetingSelector")
         self.combo_recent_meetings.setToolTip("Switch meeting viewed in drawer")
-        self.combo_recent_meetings.setFixedHeight(26)
         self.combo_recent_meetings.currentIndexChanged.connect(self._on_recent_combo_changed)
         sel_row.addWidget(self.combo_recent_meetings, 1)
         self.btn_open_studio = QPushButton("Open Studio")
@@ -281,7 +281,7 @@ class VoxNotetakerDrawer(QWidget):
 
         meta_row.addStretch()
 
-        self.lbl_tele_status = QLabel("● Recording · Live Preview")
+        self.lbl_tele_status = QLabel("● Recording Audio")
         self.lbl_tele_status.setObjectName("teleStatusLabel")
         self.lbl_tele_status.setStyleSheet("color: #10B981; font-size: 11px; font-weight: 600;")
         meta_row.addWidget(self.lbl_tele_status)
@@ -292,7 +292,7 @@ class VoxNotetakerDrawer(QWidget):
         tabs_bar.setSpacing(20)
 
         self._tab_buttons: list[QPushButton] = []
-        tab_names = ["My thoughts", "Transcript", "★ Summary"]
+        tab_names = ["My thoughts", "Transcript", "Summary"]
         for idx, name in enumerate(tab_names):
             b = QPushButton(name)
             b.setObjectName(f"tabBtn_{idx}")
@@ -683,6 +683,8 @@ class VoxNotetakerDrawer(QWidget):
             self.resize(540, 680)
             self.btn_expand.setCompatText("□")
         self._refresh_drawer_icons()
+        if hasattr(self, "combo_recent_meetings") and hasattr(self.combo_recent_meetings, "set_theme"):
+            self.combo_recent_meetings.set_theme(self._theme)
 
     def _toggle_search(self) -> None:
         self._search_visible = not self._search_visible
@@ -1335,7 +1337,7 @@ class VoxNotetakerDrawer(QWidget):
         s = (state or "idle").lower()
         t = get_theme_tokens(self._theme)
         if s == "recording":
-            self.lbl_tele_status.setText("● Recording · Live Preview (Provisional)")
+            self.lbl_tele_status.setText("● Recording Audio")
             self.lbl_tele_status.setStyleSheet(
                 f"color: {t['status_success_text']}; font-weight: 600; font-size: 11px;"
             )
@@ -1919,6 +1921,8 @@ class VoxNotetakerDrawer(QWidget):
             """
         )
         self._refresh_drawer_icons()
+        if hasattr(self, "combo_recent_meetings") and hasattr(self.combo_recent_meetings, "set_theme"):
+            self.combo_recent_meetings.set_theme(self._theme)
         if self._live_segments:
             q_cur = self.txt_tx_search.text().strip() if hasattr(self, "txt_tx_search") else ""
             self._render_conversational_transcript(query=q_cur)

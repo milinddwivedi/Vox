@@ -61,6 +61,8 @@ from voxlocal.ui.animations import is_reduced_motion_enabled
 from voxlocal.ui.components import VoxFlowLayout
 from voxlocal.ui.icons import get_icon, get_pixmap
 from voxlocal.ui.meeting_ui_helpers import (
+    VoxFlatComboBox,
+    VoxInfoTooltipButton,
     WheelForwardingFilter,
     render_safe_markdown_html,
     sanitize_ask_vox_display_markdown,
@@ -104,11 +106,39 @@ class AskChatMessage:
     content: str = ""
     state: AskMessageState = AskMessageState.COMPLETED
     citations: List[Dict[str, Any]] = field(default_factory=list)
+    suggestions: List[str] = field(default_factory=list)
     scope_key: str = ""
     scope_label: str = ""
     error_message: str = ""
     question_for_retry: str = ""
     created_at: float = field(default_factory=time.time)
+
+
+class _ElidedScopeLabel(QLabel):
+    """Single-line muted context label that always elides cleanly with '...' and never clips off-edge."""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__("", parent)
+        self._full_text = str(text or "")
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(self._full_text)
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text or "")
+        self._apply_elide()
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        avail = max(24, self.width() - 4) if self.width() > 0 else 220
+        fm = QFontMetrics(self.font())
+        super().setText(fm.elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail))
 
 
 class VoxProcessingIndicator(QWidget):
@@ -291,21 +321,21 @@ class VoxUserMessageWidget(QFrame):
         self.setStyleSheet("QFrame#askUserTurnHost { background: transparent; border: none; }")
         self.bubble.setStyleSheet(
             f"QFrame#askUserBubble {{ background-color: {bubble_bg}; border: none; "
-            f"border-radius: 16px; border-bottom-right-radius: 5px; }}"
+            f"border-radius: 18px; border-bottom-right-radius: 6px; }}"
         )
         self.lbl_text.setStyleSheet(
-            f"background: transparent; border: none; color: {fg}; font-size: 13px; line-height: 1.45;"
+            f"background: transparent; border: none; color: {fg}; font-size: 13px; line-height: 1.48;"
         )
 
 
 class VoxAssistantMessageWidget(QFrame):
     """
-    Borderless, conversational assistant turn with smooth animated processing placeholder,
-    progressive Markdown streaming (tables, lists, headings, code blocks), zero visible
-    citations/sources, and an icon-only Copy button (Copy -> Check -> Copy).
+    Borderless, conversational 2026 assistant turn with smooth animated processing placeholder,
+    progressive Markdown streaming, subtle bottom Copy/Retry actions, and interactive follow-up chips.
     """
 
     retry_requested = pyqtSignal(str)
+    follow_up_clicked = pyqtSignal(str)
     content_height_changed = pyqtSignal()
 
     def __init__(
@@ -324,16 +354,19 @@ class VoxAssistantMessageWidget(QFrame):
         self._last_rendered_md: str = ""
         self._last_rendered_theme: str = ""
         self._dirty_stream = False
+        self._show_follow_ups = True
+        self._followup_btns: List[QPushButton] = []
 
         self.setObjectName("askAssistantTurn")
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._viewport_w_hint = 0
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self.setMinimumWidth(0)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(2, 4, 2, 8)
-        root.setSpacing(4)
+        root.setContentsMargins(2, 4, 2, 6)
+        root.setSpacing(5)
 
-        # Minimal top row: quiet sparkle icon on left + hover-accented icon-only action cluster
+        # Minimal top badge: quiet sparkle icon on left
         hdr = QHBoxLayout()
         hdr.setContentsMargins(0, 0, 0, 0)
         hdr.setSpacing(6)
@@ -341,31 +374,7 @@ class VoxAssistantMessageWidget(QFrame):
         self.lbl_badge_icon = QLabel(self)
         self.lbl_badge_icon.setFixedSize(16, 16)
         hdr.addWidget(self.lbl_badge_icon)
-
         hdr.addStretch(1)
-
-        self.btn_retry = QPushButton("", self)
-        self.btn_retry.setObjectName("askIconActionBtn")
-        self.btn_retry.setFixedSize(26, 26)
-        self.btn_retry.setIconSize(QSize(14, 14))
-        self.btn_retry.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_retry.setToolTip("Retry")
-        self.btn_retry.setAccessibleName("Retry generation")
-        self.btn_retry.clicked.connect(self._on_retry_clicked)
-        self.btn_retry.setVisible(False)
-        hdr.addWidget(self.btn_retry)
-
-        self.btn_copy = QPushButton("", self)
-        self.btn_copy.setObjectName("askIconActionBtn")
-        self.btn_copy.setFixedSize(26, 26)
-        self.btn_copy.setIconSize(QSize(14, 14))
-        self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_copy.setToolTip("Copy response")
-        self.btn_copy.setAccessibleName("Copy response")
-        self.btn_copy.clicked.connect(self._on_copy_clicked)
-        self.btn_copy.setVisible(False)
-        hdr.addWidget(self.btn_copy)
-
         root.addLayout(hdr)
 
         # Pending animation placeholder (icons + motion only, zero status text)
@@ -403,6 +412,46 @@ class VoxAssistantMessageWidget(QFrame):
         self.trailing_indicator.setVisible(False)
         root.addWidget(self.trailing_indicator)
 
+        # Subtle ChatGPT/Gemini-style bottom action row (Copy & Retry)
+        self.action_row_widget = QWidget(self)
+        self.action_row_widget.setStyleSheet("background: transparent;")
+        act_lay = QHBoxLayout(self.action_row_widget)
+        act_lay.setContentsMargins(0, 0, 0, 0)
+        act_lay.setSpacing(4)
+
+        self.btn_copy = QPushButton("", self.action_row_widget)
+        self.btn_copy.setObjectName("askIconActionBtn")
+        self.btn_copy.setFixedSize(26, 26)
+        self.btn_copy.setIconSize(QSize(13, 13))
+        self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy.setToolTip("Copy response")
+        self.btn_copy.setAccessibleName("Copy response")
+        self.btn_copy.clicked.connect(self._on_copy_clicked)
+        self.btn_copy.setVisible(False)
+        act_lay.addWidget(self.btn_copy)
+
+        self.btn_retry = QPushButton("", self.action_row_widget)
+        self.btn_retry.setObjectName("askIconActionBtn")
+        self.btn_retry.setFixedSize(26, 26)
+        self.btn_retry.setIconSize(QSize(13, 13))
+        self.btn_retry.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_retry.setToolTip("Regenerate response")
+        self.btn_retry.setAccessibleName("Retry generation")
+        self.btn_retry.clicked.connect(self._on_retry_clicked)
+        self.btn_retry.setVisible(False)
+        act_lay.addWidget(self.btn_retry)
+
+        act_lay.addStretch(1)
+        self.action_row_widget.setVisible(False)
+        root.addWidget(self.action_row_widget)
+
+        # Contextual interactive follow-up chips (shown on latest completed turn)
+        self.followup_wrap = QWidget(self)
+        self.followup_wrap.setStyleSheet("background: transparent;")
+        self._followup_flow = VoxFlowLayout(self.followup_wrap, margin=0, h_spacing=6, v_spacing=6)
+        self.followup_wrap.setVisible(False)
+        root.addWidget(self.followup_wrap)
+
         self._copy_reset_timer = QTimer(self)
         self._copy_reset_timer.setSingleShot(True)
         self._copy_reset_timer.timeout.connect(self._reset_copy_icon)
@@ -431,7 +480,8 @@ class VoxAssistantMessageWidget(QFrame):
         anim.start()
         self._entrance_anim = anim
 
-    def set_viewport_width(self, _width_px: int) -> None:
+    def set_viewport_width(self, width_px: int) -> None:
+        self._viewport_w_hint = max(0, int(width_px or 0))
         if self.browser.isVisible():
             self._sync_browser_height()
 
@@ -461,6 +511,7 @@ class VoxAssistantMessageWidget(QFrame):
         *,
         content: str,
         citations: Optional[List[Dict[str, Any]]] = None,
+        suggestions: Optional[List[str]] = None,
         state: AskMessageState = AskMessageState.COMPLETED,
         error_message: str = "",
     ) -> None:
@@ -470,10 +521,50 @@ class VoxAssistantMessageWidget(QFrame):
         self.message.content = str(content or "")
         if citations is not None:
             self.message.citations = list(citations)
+        if suggestions is not None:
+            self.message.suggestions = [str(s).strip() for s in suggestions if str(s).strip()][:3]
         self.message.state = state
         self.message.error_message = str(error_message or "")
         self.sync_from_message()
         self.content_height_changed.emit()
+
+    def set_show_follow_ups(self, show: bool) -> None:
+        self._show_follow_ups = bool(show)
+        self._rebuild_follow_up_chips()
+
+    def _rebuild_follow_up_chips(self) -> None:
+        for b in self._followup_btns:
+            self._followup_flow.removeWidget(b)
+            b.deleteLater()
+        self._followup_btns.clear()
+
+        suggs = list(self.message.suggestions or [])
+        if not self._show_follow_ups or self.message.state != AskMessageState.COMPLETED or not suggs:
+            self.followup_wrap.setVisible(False)
+            return
+
+        t = get_theme_tokens(self._theme)
+        chip_css = (
+            f"QPushButton#askFollowUpChip {{ min-height: 26px; background-color: {t['surface_container']}; "
+            f"color: {t['text_secondary']}; border: 1px solid {t['outline_variant']}; "
+            f"border-radius: 13px; padding: 0px 11px; font-size: 11.5px; font-weight: 500; }} "
+            f"QPushButton#askFollowUpChip:hover {{ background-color: {t['accent_dawn']}; "
+            f"color: {t['accent_dawn_text']}; border-color: {t['dawn_btn_border']}; }}"
+        )
+        for raw_s in suggs[:3]:
+            s_txt = str(raw_s or "").strip()
+            if not s_txt:
+                continue
+            disp = s_txt if len(s_txt) <= 38 else s_txt[:35].rstrip() + "..."
+            btn = QPushButton(disp.replace("&&", "&").replace("&", "&&"), self.followup_wrap)
+            btn.setObjectName("askFollowUpChip")
+            btn.setToolTip(s_txt)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(chip_css)
+            btn.clicked.connect(lambda _=False, q=s_txt: self.follow_up_clicked.emit(q))
+            self._followup_flow.addWidget(btn)
+            self._followup_btns.append(btn)
+        self.followup_wrap.setVisible(bool(self._followup_btns))
 
     def sync_from_message(self) -> None:
         st = self.message.state
@@ -509,7 +600,7 @@ class VoxAssistantMessageWidget(QFrame):
             body = sanitized or "No matching information was found in the selected meeting scope."
             self._render_markdown(body)
             self.browser.setVisible(True)
-            self.btn_retry.setVisible(False)
+            self.btn_retry.setVisible(bool(self.message.question_for_retry))
             self.btn_copy.setVisible(True)
         elif st == AskMessageState.FAILED:
             self.indicator.stop()
@@ -541,6 +632,8 @@ class VoxAssistantMessageWidget(QFrame):
             self.btn_copy.setVisible(has_text)
             self.btn_retry.setVisible(bool(self.message.question_for_retry))
 
+        self.action_row_widget.setVisible(self.btn_copy.isVisible() or self.btn_retry.isVisible())
+        self._rebuild_follow_up_chips()
         self._refresh_action_icons()
 
     def _render_markdown(self, markdown_text: str) -> None:
@@ -565,13 +658,15 @@ class VoxAssistantMessageWidget(QFrame):
         doc = self.browser.document()
         if doc is None:
             return
-        w = self.browser.viewport().width()
-        if w <= 40:
-            w = max(200, self.width() - 16)
+        vp_w = self.browser.viewport().width()
+        hint_w = max(0, getattr(self, "_viewport_w_hint", 0) - 24)
+        self_w = max(0, self.width() - 16)
+        # Before first layout pass Qt reports narrow 100px width; prefer the real viewport hint
+        w = vp_w if vp_w >= 160 else max(vp_w, hint_w, self_w, 240)
         doc.setTextWidth(float(max(160, w)))
-        h = int(math.ceil(doc.size().height())) + 8
-        self.browser.setMinimumHeight(max(24, h))
-        self.browser.setMaximumHeight(max(24, h + 4))
+        h = int(math.ceil(doc.size().height())) + 6
+        self.browser.setFixedHeight(max(24, h))
+        self.updateGeometry()
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
@@ -664,6 +759,7 @@ class VoxAssistantMessageWidget(QFrame):
         self.indicator.set_theme(self._theme)
         self.trailing_indicator.set_theme(self._theme)
         self._refresh_action_icons()
+        self._rebuild_follow_up_chips()
         if self._last_rendered_md:
             self._render_markdown(self._last_rendered_md)
 
@@ -891,23 +987,27 @@ class VoxChatInputComposer(QFrame):
         focused = self.input_edit.hasFocus()
         bdr = t.get("input_focus_border", "#1A73E8") if focused else t.get("outline_variant", "#E2E8F0")
         bw = "1.5px" if focused else "1px"
-        bg = t.get("surface", "#FFFFFF") if self._theme == "light" else t.get("surface_container_low", "#0F1624")
+        bg = t.get("surface", "#FFFFFF") if focused else t.get("surface_container_low", "#F8FAFC")
+        if self._theme == "dark":
+            bg = t.get("surface_container", "#161E2E") if focused else t.get("surface_container_low", "#0F1624")
         self.setStyleSheet(
-            f"QFrame#askChatComposer {{ background-color: {bg}; border: {bw} solid {bdr}; border-radius: 16px; }} "
+            f"QFrame#askChatComposer {{ background-color: {bg}; border: {bw} solid {bdr}; border-radius: 20px; }} "
             f"QPlainTextEdit#askChatTextEdit {{ background: transparent; border: none; color: {t['text_primary']}; "
             f"selection-background-color: {t['accent_dawn']}; selection-color: {t['text_primary']}; }}"
         )
+        self.input_edit.setToolTip("Enter to send · Shift+Enter for new line · Esc to stop")
         self._sync_action_button()
 
 
 class VoxAskConversationView(QScrollArea):
     """
     Smooth vertical conversation feed holding user bubbles, borderless assistant answers,
-    subtle empty-state chips, and context dividers without source/citation clutter.
+    subtle empty-state chips, floating scroll-to-bottom pill, and follow-up chips.
     """
 
     retry_requested = pyqtSignal(str)
     chip_clicked = pyqtSignal(int)
+    follow_up_clicked = pyqtSignal(str)
 
     def __init__(
         self,
@@ -983,14 +1083,39 @@ class VoxAskConversationView(QScrollArea):
         if sb is not None:
             sb.valueChanged.connect(self._on_scroll_changed)
 
+        # Floating "Jump to latest" circular pill shown only when scrolled up
+        self.btn_scroll_bottom = QPushButton("", self)
+        self.btn_scroll_bottom.setObjectName("askScrollBottomBtn")
+        self.btn_scroll_bottom.setFixedSize(30, 30)
+        self.btn_scroll_bottom.setIconSize(QSize(14, 14))
+        self.btn_scroll_bottom.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_scroll_bottom.setToolTip("Scroll to latest message")
+        self.btn_scroll_bottom.setAccessibleName("Scroll to latest message")
+        self.btn_scroll_bottom.clicked.connect(lambda: self.scroll_to_bottom(force=True))
+        self.btn_scroll_bottom.setVisible(False)
+
         self.set_theme(self._theme)
+
+    def _position_scroll_bottom_btn(self) -> None:
+        if hasattr(self, "btn_scroll_bottom"):
+            vp = self.viewport()
+            w = vp.width() if vp is not None else self.width()
+            h = vp.height() if vp is not None else self.height()
+            self.btn_scroll_bottom.move(max(8, w - 38), max(8, h - 38))
+            self.btn_scroll_bottom.raise_()
 
     def _on_scroll_changed(self, value: int) -> None:
         sb = self.verticalScrollBar()
         if sb is None or sb.maximum() <= 0:
             self._user_scrolled_up = False
+            if hasattr(self, "btn_scroll_bottom"):
+                self.btn_scroll_bottom.setVisible(False)
             return
         self._user_scrolled_up = (sb.maximum() - value) > 48
+        if hasattr(self, "btn_scroll_bottom"):
+            self.btn_scroll_bottom.setVisible(self._user_scrolled_up and bool(self._ordered_ids))
+            if self._user_scrolled_up:
+                self._position_scroll_bottom_btn()
 
     def set_empty_prompts(self, title: str, subtitle: str, chips: List[Tuple[str, str]]) -> None:
         self.lbl_empty_title.setText(title)
@@ -1008,13 +1133,19 @@ class VoxAskConversationView(QScrollArea):
             w = self._msg_widgets.pop(mid, None)
             if w is not None:
                 self._feed_layout.removeWidget(w)
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         for div in self._dividers:
             self._feed_layout.removeWidget(div)
+            div.hide()
+            div.setParent(None)
             div.deleteLater()
         self._dividers.clear()
         self._ordered_ids.clear()
         self._user_scrolled_up = False
+        if hasattr(self, "btn_scroll_bottom"):
+            self.btn_scroll_bottom.setVisible(False)
         self.empty_state.setVisible(True)
 
     def load_messages(self, messages: List[AskChatMessage]) -> None:
@@ -1039,6 +1170,10 @@ class VoxAskConversationView(QScrollArea):
         scroll: bool = True,
     ) -> QWidget:
         self.empty_state.setVisible(False)
+        # Hide stale follow-up chips on earlier turns so only the latest answer shows next steps
+        for existing_w in self._msg_widgets.values():
+            if isinstance(existing_w, VoxAssistantMessageWidget):
+                existing_w.set_show_follow_ups(False)
         vp_w = self.viewport().width() if self.viewport() else 320
         if message.role == "user":
             w: QWidget = VoxUserMessageWidget(
@@ -1050,6 +1185,7 @@ class VoxAskConversationView(QScrollArea):
                 message, theme=self._theme, config=self._config, parent=self._host
             )
             w.retry_requested.connect(self.retry_requested.emit)
+            w.follow_up_clicked.connect(self.follow_up_clicked.emit)
             w.content_height_changed.connect(lambda: self.scroll_to_bottom(force=False))
             w.set_viewport_width(vp_w)
             if animate:
@@ -1098,6 +1234,7 @@ class VoxAskConversationView(QScrollArea):
         for w in self._msg_widgets.values():
             if hasattr(w, "set_viewport_width"):
                 w.set_viewport_width(vp_w)
+        self._position_scroll_bottom_btn()
         if not self._user_scrolled_up and self._ordered_ids:
             self._scroll_timer.start()
 
@@ -1136,13 +1273,24 @@ class VoxAskConversationView(QScrollArea):
             f"QWidget#askConversationHost {{ background: {t['surface']}; border: none; }} "
             f"{get_scrollbar_qss(self._theme)} "
             f"QLabel#askEmptyTitle {{ color: {t['text_primary']}; font-size: 14px; font-weight: 600; background: transparent; }} "
-            f"QLabel#askEmptySub {{ color: {t['text_secondary']}; font-size: 12.5px; line-height: 1.45; background: transparent; }} "
-            f"QPushButton#askStarterChipBtn {{ background-color: {t['surface_container']}; color: {t['text_primary']}; "
-            f"border: 1px solid {t['outline_variant']}; border-radius: 14px; padding: 6px 11px; "
-            f"font-size: 12px; font-weight: 500; }} "
-            f"QPushButton#askStarterChipBtn:hover {{ background-color: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
-            f"border-color: {t['dawn_btn_border']}; }}"
+            f"QLabel#askEmptySub {{ color: {t['text_secondary']}; font-size: 12.5px; background: transparent; }}"
         )
+        chip_qss = (
+            f"QPushButton#askStarterChipBtn {{ min-height: 28px; background-color: {t['surface_container']}; "
+            f"color: {t['text_primary']}; border: 1px solid {t['outline_variant']}; border-radius: 14px; "
+            f"padding: 2px 12px; font-size: 12px; font-weight: 500; }} "
+            f"QPushButton#askStarterChipBtn:hover {{ background-color: {t['accent_dawn']}; "
+            f"color: {t['accent_dawn_text']}; border-color: {t['dawn_btn_border']}; }}"
+        )
+        for cb in self.starter_chip_buttons:
+            cb.setStyleSheet(chip_qss)
+        if hasattr(self, "btn_scroll_bottom"):
+            self.btn_scroll_bottom.setIcon(get_icon("arrow_down", t.get("text_primary", "#0F172A"), 14))
+            self.btn_scroll_bottom.setStyleSheet(
+                f"QPushButton#askScrollBottomBtn {{ background-color: {t['surface']}; border: 1px solid {t['border']}; "
+                f"border-radius: 15px; padding: 0px; }} "
+                f"QPushButton#askScrollBottomBtn:hover {{ background-color: {t['surface_hover']}; }}"
+            )
         for div in self._dividers:
             div.set_theme(self._theme)
         for w in self._msg_widgets.values():
@@ -1200,6 +1348,16 @@ class VoxAskPanel(QFrame):
         self.lbl_title.setObjectName("askPanelTitle")
         self.lbl_title.setFont(get_ui_font(14, 600))
         hdr.addWidget(self.lbl_title)
+
+        self.btn_info = VoxInfoTooltipButton(
+            "Ask VOX runs 100% locally on your PC across the selected meeting scope. "
+            "Press Enter to send, Shift+Enter for a new line, or Esc to stop.",
+            theme=self._theme,
+            accessible_name="About Ask VOX",
+            size=20,
+            parent=self,
+        )
+        hdr.addWidget(self.btn_info)
         hdr.addStretch(1)
 
         self.btn_new_chat = QPushButton("", self)
@@ -1217,20 +1375,23 @@ class VoxAskPanel(QFrame):
         self.btn_close.setFixedSize(28, 28)
         self.btn_close.setIconSize(QSize(14, 14))
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_close.setToolTip("Close Ask VOX")
+        self.btn_close.setToolTip("Close Ask VOX (Ctrl+Shift+A)")
         self.btn_close.setAccessibleName("Close Ask VOX rail")
         self.btn_close.clicked.connect(self.close_requested.emit)
         hdr.addWidget(self.btn_close)
 
         self._root_layout.addLayout(hdr)
 
-        # Minimal scope bar (compact selector + calm muted scope label)
+        # Clean 2026 scope bar (Material 3 flat pill selector + elided non-redundant context label)
         scope_row = QHBoxLayout()
         scope_row.setContentsMargins(0, 0, 0, 2)
         scope_row.setSpacing(8)
+        scope_row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
-        self.combo_scope = QComboBox(self)
+        self.combo_scope = VoxFlatComboBox(self, theme=self._theme, height=28, radius=14.0)
         self.combo_scope.setObjectName("askScopeCombo")
+        self.combo_scope.setMinimumWidth(134)
+        self.combo_scope.setMaximumWidth(156)
         self.combo_scope.addItem("This Meeting", "this_meeting")
         self.combo_scope.addItem("Last 3 Meetings", "last_3")
         self.combo_scope.addItem("Last 5 Meetings", "last_5")
@@ -1242,10 +1403,8 @@ class VoxAskPanel(QFrame):
         )
         scope_row.addWidget(self.combo_scope)
 
-        self.lbl_scope_context = QLabel("", self)
+        self.lbl_scope_context = _ElidedScopeLabel("", self)
         self.lbl_scope_context.setObjectName("askScopeContextLbl")
-        self.lbl_scope_context.setMinimumWidth(0)
-        self.lbl_scope_context.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         scope_row.addWidget(self.lbl_scope_context, 1)
 
         self._root_layout.addLayout(scope_row)
@@ -1258,6 +1417,7 @@ class VoxAskPanel(QFrame):
         )
         self.conversation_view.retry_requested.connect(self.retry_requested.emit)
         self.conversation_view.chip_clicked.connect(self._on_starter_chip_clicked)
+        self.conversation_view.follow_up_clicked.connect(self._on_follow_up_clicked)
         self._root_layout.addWidget(self.conversation_view, 1)
 
         # Bottom multiline composer
@@ -1293,14 +1453,28 @@ class VoxAskPanel(QFrame):
         empty_title: str,
         empty_subtitle: str,
         chips: List[Tuple[str, str]],
+        scope_tooltip: str = "",
     ) -> None:
         self.combo_scope.setVisible(scope_selector_visible)
-        self.lbl_scope_context.setText(str(context_text or ""))
-        self.lbl_scope_context.setToolTip(str(context_text or ""))
+        clean_ctx = str(context_text or "").strip()
+        self.lbl_scope_context.setText(clean_ctx)
+        tip = str(scope_tooltip or clean_ctx or "Choose conversation scope")
+        self.lbl_scope_context.setToolTip(tip)
+        self.combo_scope.setToolTip(tip)
+        self.lbl_scope_context.setVisible(bool(clean_ctx))
         self.conversation_view.set_empty_prompts(empty_title, empty_subtitle, chips)
 
     def set_busy(self, busy: bool) -> None:
         self.composer.set_busy(busy)
+
+    def _on_follow_up_clicked(self, prompt: str) -> None:
+        q = str(prompt or "").strip()
+        if not q:
+            return
+        if self._submit_validator is not None:
+            self._submit_validator(q)
+        else:
+            self.query_submitted.emit(q)
 
     def _on_starter_chip_clicked(self, idx: int) -> None:
         if 0 <= idx < len(self.starter_chip_buttons):
@@ -1316,18 +1490,17 @@ class VoxAskPanel(QFrame):
         t = get_theme_tokens(self._theme)
         self.setPalette(get_theme_palette(self._theme))
         self.setStyleSheet(
-            f"QFrame#ntAskRail {{ background-color: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 12px; }} "
+            f"QFrame#ntAskRail {{ background-color: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 14px; }} "
             f"QLabel#askPanelTitle {{ color: {t['text_primary']}; background: transparent; }} "
             f"QLabel#askScopeContextLbl {{ color: {t['text_muted']}; font-size: 11.5px; font-weight: 500; background: transparent; }} "
             f"QPushButton#askHeaderIconBtn {{ background: transparent; border: none; border-radius: 14px; padding: 0px; }} "
-            f"QPushButton#askHeaderIconBtn:hover {{ background-color: {t['surface_hover']}; }} "
-            f"QComboBox#askScopeCombo {{ background-color: {t['surface_container']}; color: {t['text_primary']}; "
-            f"border: 1px solid {t['outline_variant']}; border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600; }} "
-            f"QComboBox#askScopeCombo:hover {{ background-color: {t['surface_hover']}; }} "
-            f"QComboBox#askScopeCombo QAbstractItemView {{ background-color: {t['surface']}; color: {t['text_primary']}; "
-            f"border: 1px solid {t['border']}; selection-background-color: {t['accent_dawn']}; selection-color: {t['accent_dawn_text']}; }}"
+            f"QPushButton#askHeaderIconBtn:hover {{ background-color: {t['surface_hover']}; }}"
         )
         self.lbl_header_icon.setPixmap(get_pixmap("sparkles", t.get("accent", "#1967D2"), 15))
+        if hasattr(self, "btn_info"):
+            self.btn_info.set_theme(self._theme)
+        if hasattr(self, "combo_scope") and hasattr(self.combo_scope, "set_theme"):
+            self.combo_scope.set_theme(self._theme)
         fg_sec = t.get("text_secondary", "#475569")
         self.btn_new_chat.setIcon(get_icon("new_chat", fg_sec, 14))
         self.btn_close.setIcon(get_icon("close", fg_sec, 14))

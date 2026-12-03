@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -1025,9 +1026,17 @@ class LocalLLMEngine:
     ) -> List[Dict[str, str]]:
         excerpts: List[str] = []
         for i, c in enumerate(citations[:max(1, int(max_citations))], 1):
-            m_title = c.get("meeting_title") or "Meeting"
-            m_date = str(c.get("meeting_date") or "")[:10]
-            date_tag = f" {m_date}" if m_date else ""
+            m_title = str(c.get("meeting_title") or "Untitled Meeting").strip()
+            if re.fullmatch(r"Meeting\s*#\d+", m_title, re.IGNORECASE):
+                m_title = "Untitled Meeting"
+            raw_date = str(c.get("meeting_date") or "")[:10]
+            date_tag = ""
+            if raw_date:
+                try:
+                    dt_obj = datetime.strptime(raw_date, "%Y-%m-%d")
+                    date_tag = f" · {dt_obj.strftime('%b')} {dt_obj.day}, {dt_obj.year}"
+                except Exception:
+                    date_tag = f" · {raw_date}"
             ts = c.get("timestamp_formatted")
             if not ts:
                 st = int(float(c.get("timestamp_sec") or c.get("start_time") or c.get("start_sec") or 0.0))
@@ -1039,7 +1048,7 @@ class LocalLLMEngine:
             else:
                 spk_display = str(c.get("speaker") or "Speaker").replace(", ", " / ")
             txt = c.get("quote") or c.get("text") or ""
-            excerpts.append(f"[{i}] ({m_title}{date_tag} @ {ts} | Speakers in excerpt: {spk_display}):\n{txt}")
+            excerpts.append(f"[{i}] ({m_title}{date_tag} @ {ts} | Speakers: {spk_display}):\n{txt}")
 
         k_block = ""
         if knowledge_items:
@@ -1056,13 +1065,13 @@ class LocalLLMEngine:
         hist_block = ""
         if conversation_history:
             hist_lines: List[str] = []
-            for entry in list(conversation_history)[-4:]:
+            for entry in list(conversation_history)[-5:]:
                 if isinstance(entry, dict):
                     hq_s = str(entry.get("question") or entry.get("q") or "").strip()
-                    ha_s = str(entry.get("answer") or entry.get("a") or "").strip()[:360]
+                    ha_s = str(entry.get("answer") or entry.get("a") or "").strip()[:380]
                 elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
                     hq_s = str(entry[0] or "").strip()
-                    ha_s = str(entry[1] or "").strip()[:360]
+                    ha_s = str(entry[1] or "").strip()[:380]
                 else:
                     continue
                 if hq_s and ha_s:
@@ -1071,8 +1080,17 @@ class LocalLLMEngine:
                 hist_block = "\n\nPRIOR CONVERSATION IN THIS SCOPE:\n" + "\n---\n".join(hist_lines)
 
         excerpts_text = "\n\n".join(excerpts)
-        scope_info = f" (scoped ONLY to '{context_meeting_title}')" if context_meeting_title else " (across all scoped meetings)"
-        user_ref = f" The local user ('You (Mic)') is {local_user_name}." if local_user_name else ""
+        scope_info = f" (scoped ONLY to '{context_meeting_title}')" if context_meeting_title else " (across the scoped meetings)"
+        first_name = str(local_user_name or "").strip().split()[0] if str(local_user_name or "").strip() else ""
+        if local_user_name and first_name and first_name.lower() != local_user_name.strip().lower():
+            user_ref = (
+                f" The user's first name is {first_name} (full name '{local_user_name}' for matching 'You (Mic)' "
+                f"speaker/owner attribution — address them casually as {first_name} when greeting, never formally by full name)."
+            )
+        elif local_user_name:
+            user_ref = f" The local user ('You (Mic)') is {local_user_name}."
+        else:
+            user_ref = ""
 
         intent_norm = str(answer_intent or "general").strip().lower()
         format_guides = {
@@ -1121,13 +1139,14 @@ class LocalLLMEngine:
         )
 
         sys_msg = (
-            "You are VOX, a strictly grounded offline meeting intelligence assistant.\n"
+            "You are VOX, a warm, helpful, sharp local meeting assistant (conversational like Gemini/ChatGPT, strictly factual).\n"
             f"Rules:{user_ref}\n"
-            "1. Answer ONLY from the provided Authoritative Structured Intelligence, Meeting Excerpts, and Verified Knowledge Memory.\n"
-            "2. Present natural, readable answers using exact speaker names and dates when relevant, without appending bracketed timestamp tags (`[MM:SS]`), reference numbers (`[1]`), or a 'Sources:' footer.\n"
-            "3. CRITICAL SPEAKER ATTRIBUTION: Each transcript line is tagged `[MM:SS|ExactSpeaker]`. Attribute every statement strictly to the ExactSpeaker tag on that line. NEVER merge two different speaker names into one person or present an unverified generic speaker as named without noting uncertainty.\n"
-            "4. CRITICAL REFUSAL RULE: If the answer or requested detail (number, budget, date, decision, owner, topic) is NOT present in the provided excerpts, state naturally and honestly that it was not discussed in the meeting without guessing or extrapolating.\n"
-            "5. If excerpts span multiple meetings, distinguish each meeting clearly by title and date.\n"
+            "1. TONE & CLARITY: Speak naturally, concisely, and warmly — like a great executive teammate. Never lecture the user about how they phrased a message or sound robotic/legalistic.\n"
+            "2. NEVER EXPOSE DATABASE IDs: NEVER write internal IDs like 'Meeting #300', '#299', or 'ID 297'. ALWAYS refer to meetings by their human title and readable date (e.g., 'Lali Cut Ticket (Dec 3)').\n"
+            "3. STRICT FACTUAL GROUNDING: Answer factual questions ONLY from the provided Authoritative Structured Intelligence, Meeting Excerpts, and Verified Knowledge Memory. Present clean prose without bracketed timestamps (`[MM:SS]`), reference numbers (`[1]`), or a 'Sources:' footer.\n"
+            "4. CRITICAL SPEAKER ATTRIBUTION: Each transcript line is tagged `[MM:SS|ExactSpeaker]`. Attribute every statement strictly to the ExactSpeaker tag on that line. NEVER merge two different speaker names into one person or present a generic speaker as named without noting uncertainty.\n"
+            "5. HONESTY WHEN ABSENT: If a requested detail (number, budget, date, decision, owner, topic) was NOT discussed in the provided excerpts, say so briefly and warmly without guessing, and offer related highlights if helpful.\n"
+            "6. If excerpts span multiple meetings, clearly name each meeting by its title and date.\n"
             f"{format_rule}"
         )
         usr_msg = (

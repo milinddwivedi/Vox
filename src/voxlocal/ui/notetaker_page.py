@@ -59,7 +59,12 @@ from voxlocal.ui.components import VoxEmptyStateWidget, VoxFlowLayout
 from voxlocal.ui.icons import get_icon, get_pixmap
 from voxlocal.ui.meeting_studio import VoxMeetingStudioWorkspace
 from voxlocal.ui.meeting_ui_helpers import (
+    VoxFlatComboBox,
+    VoxInfoTooltipButton,
     VoxSegmentedControl,
+    format_short_human_date,
+    humanize_meeting_id_references,
+    humanize_processing_stage_message,
     render_safe_markdown_html,
     sanitize_ask_vox_display_markdown,
     split_markdown_sections,
@@ -86,93 +91,6 @@ if TYPE_CHECKING:
     from voxlocal.core.controller import AppController
 
 logger = get_logger("ui.notetaker_page")
-
-
-class VoxFlatComboBox(QComboBox):
-    """Minimal Google Material 3 flat dropdown button with vector chevron (zero Windows 95 bevel)."""
-
-    def __init__(
-        self,
-        parent: Optional[QWidget] = None,
-        *,
-        leading_icon_name: str = "",
-        theme: str = "light",
-    ) -> None:
-        super().__init__(parent)
-        self._leading_icon_name = str(leading_icon_name or "")
-        self._theme = (theme or "light").lower()
-        self._hovered = False
-        self.setFixedHeight(30)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    def set_theme(self, theme: str) -> None:
-        self._theme = (theme or "light").lower()
-        self.update()
-
-    def enterEvent(self, event) -> None:
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
-        t = get_theme_tokens(self._theme)
-        rect = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
-        popup_vis = bool(self.view() and self.view().isVisible())
-        focused = self.hasFocus() or popup_vis
-
-        if focused:
-            bg = QColor(t.get("surface", "#FFFFFF"))
-            bdr = QColor(t.get("input_focus_border", t.get("accent", "#1967D2")))
-            pen_w = 1.4
-        elif self._hovered:
-            bg = QColor(t.get("surface_hover", "#F1F5F9"))
-            bdr = QColor(t.get("border", "#CBD5E1"))
-            pen_w = 1.0
-        else:
-            bg = QColor(t.get("surface_container", "#F8FAFC"))
-            bdr = QColor(t.get("outline_variant", "#E2E8F0"))
-            pen_w = 1.0
-
-        p.setBrush(bg)
-        p.setPen(QPen(bdr, pen_w))
-        p.drawRoundedRect(rect, 8.0, 8.0)
-
-        fg = t.get("text_primary", "#0F172A")
-        sec = t.get("text_secondary", "#475569")
-
-        left_x = 10
-        if self._leading_icon_name:
-            pm = get_pixmap(self._leading_icon_name, sec, 13)
-            iy = int((self.height() - 13) // 2)
-            p.drawPixmap(left_x, iy, pm)
-            left_x += 19
-
-        chev_sz = 12
-        chev_x = self.width() - chev_sz - 9
-        chev_y = int((self.height() - chev_sz) // 2)
-        chev_pm = get_pixmap("chevron_down", sec, chev_sz)
-        p.drawPixmap(chev_x, chev_y, chev_pm)
-
-        text_w = max(24, chev_x - left_x - 6)
-        font = get_ui_font(12, 550)
-        p.setFont(font)
-        p.setPen(QColor(fg))
-        elided = QFontMetrics(font).elidedText(self.currentText(), Qt.TextElideMode.ElideRight, text_w)
-        p.drawText(
-            QRect(left_x, 0, text_w, self.height()),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            elided,
-        )
-        p.end()
 
 
 class VoxMeetingListDelegate(QStyledItemDelegate):
@@ -254,6 +172,7 @@ class VoxMeetingListDelegate(QStyledItemDelegate):
         sub = str(meta.get("sub") or "")
         dur_short = str(meta.get("dur") or "")
         status_kind = str(meta.get("status_kind") or "ok")
+        status_pill = str(meta.get("status_pill") or "").strip()
         is_compact = bool(meta.get("compact", self.compact))
 
         pad_x = 12
@@ -274,9 +193,50 @@ class VoxMeetingListDelegate(QStyledItemDelegate):
                 painter.drawLine(box_r.left() + 7, box_r.top() + 12, box_r.left() + 13, box_r.top() + 5)
             painter.restore()
         inner_left = card_rect.left() + pad_x + chk_offset
-        inner_w = max(40, card_rect.width() - (pad_x * 2) - 12 - chk_offset)
 
-        # Status dot
+        # Semantic tonal status pill colors (Recording / Stage X/5 / Rescued)
+        pill_palette = {
+            "recording": (
+                t.get("status_danger_bg", "#FEE2E2"),
+                t.get("status_danger_text", "#B91C1C"),
+                t.get("status_danger", "#DC2626"),
+            ),
+            "processing": (
+                t.get("accent_dawn", "#E8F0FE"),
+                t.get("accent_dawn_text", "#1967D2"),
+                t.get("accent", "#1967D2"),
+            ),
+            "recoverable": (
+                t.get("status_warning_bg", "#FEF3C7"),
+                t.get("status_warning_text", "#B45309"),
+                t.get("status_warning", "#D97706"),
+            ),
+        }.get(status_kind)
+
+        pfont = get_ui_font(10, 600)
+        pill_w = 0
+        if status_pill and pill_palette is not None:
+            pill_w = min(84, QFontMetrics(pfont).horizontalAdvance(status_pill) + 14)
+
+        def _draw_status_pill(right_edge: int, top_y: int, height_px: int = 18) -> None:
+            if not (status_pill and pill_palette is not None and pill_w > 0):
+                return
+            bg_c, fg_c, dot_c = pill_palette
+            pr = QRect(right_edge - pill_w, top_y, pill_w, height_px)
+            painter.save()
+            painter.setBrush(QColor(bg_c))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(pr, height_px / 2.0, height_px / 2.0)
+            painter.setFont(pfont)
+            painter.setPen(QColor(fg_c))
+            painter.drawText(
+                pr.adjusted(5, 0, -5, 0),
+                Qt.AlignmentFlag.AlignCenter,
+                QFontMetrics(pfont).elidedText(status_pill, Qt.TextElideMode.ElideRight, max(18, pill_w - 10)),
+            )
+            painter.restore()
+
+        # Subtle status dot fallback when no pill text is present
         dot_color = {
             "recoverable": t.get("status_warning", "#D97706"),
             "processing": t.get("accent", "#1967D2"),
@@ -284,11 +244,11 @@ class VoxMeetingListDelegate(QStyledItemDelegate):
         }.get(status_kind, "")
 
         if is_compact:
-            # Crisp 1-line row: title on left, duration + status dot on right
+            # Crisp 1-line row: title on left, duration + status pill/dot on right
             sfont = get_ui_font(10, 500)
-            dur_w = (QFontMetrics(sfont).horizontalAdvance(dur_short) + 10) if dur_short else 0
-            dot_w = 12 if dot_color else 0
-            title_w = max(40, card_rect.width() - (pad_x * 2) - chk_offset - dur_w - dot_w)
+            dur_w = (QFontMetrics(sfont).horizontalAdvance(dur_short) + 10) if (dur_short and not pill_w) else 0
+            badge_reserve = (pill_w + 6) if pill_w else (12 if dot_color else 0)
+            title_w = max(40, card_rect.width() - (pad_x * 2) - chk_offset - dur_w - badge_reserve)
 
             tfont = get_ui_font(12, 600 if selected else 500)
             painter.setFont(tfont)
@@ -301,13 +261,16 @@ class VoxMeetingListDelegate(QStyledItemDelegate):
                 elided_title,
             )
 
-            right_cursor = card_rect.right() - 10
-            if dot_color:
+            right_cursor = card_rect.right() - 8
+            if pill_w > 0:
+                _draw_status_pill(right_cursor, card_rect.top() + max(2, (card_rect.height() - 18) // 2), 18)
+                right_cursor -= pill_w + 6
+            elif dot_color:
                 painter.setBrush(QColor(dot_color))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawEllipse(right_cursor - 7, card_rect.top() + max(4, (card_rect.height() - 7) // 2), 7, 7)
                 right_cursor -= 12
-            if dur_short:
+            if dur_w > 0:
                 painter.setFont(sfont)
                 painter.setPen(QColor(t.get("text_muted", "#64748B")))
                 painter.drawText(
@@ -316,7 +279,12 @@ class VoxMeetingListDelegate(QStyledItemDelegate):
                     dur_short,
                 )
         else:
-            if dot_color:
+            right_reserve = (pill_w + 10) if pill_w else (14 if dot_color else 4)
+            inner_w = max(40, card_rect.width() - (pad_x * 2) - chk_offset - right_reserve)
+
+            if pill_w > 0:
+                _draw_status_pill(card_rect.right() - 8, card_rect.top() + 8, 18)
+            elif dot_color:
                 painter.setBrush(QColor(dot_color))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawEllipse(card_rect.right() - 14, card_rect.top() + 12, 7, 7)
@@ -486,6 +454,14 @@ class NotetakerPage(QWidget):
         self._fin_elapsed_timer = QTimer(self)
         self._fin_elapsed_timer.setInterval(1000)
         self._fin_elapsed_timer.timeout.connect(self._update_finalization_timer)
+        # Per-meeting post-call processing attribution (differentiates THIS meeting vs. global processes)
+        self._active_processing_meeting_id: Optional[int] = None
+        self._active_processing_meeting_title: str = ""
+        self._active_processing_stage_num: int = 0
+        self._active_processing_stage_total: int = 5
+        self._active_processing_stage_msg: str = ""
+        self._active_processing_raw_msg: str = ""
+        self._active_processing_queued: int = 0
 
         self.media_player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
@@ -515,6 +491,13 @@ class NotetakerPage(QWidget):
 
         self.controller.meeting_saved_and_transcribed.connect(self._on_meeting_saved)
         self.controller.meeting_state_changed.connect(self._refresh_recording_banner)
+        if hasattr(self.controller, "meeting_processing_progress"):
+            try:
+                self.controller.meeting_processing_progress.connect(
+                    self._on_meeting_processing_progress, Qt.ConnectionType.QueuedConnection
+                )
+            except TypeError:
+                self.controller.meeting_processing_progress.connect(self._on_meeting_processing_progress)
         self.controller.meeting_tick.connect(self._on_meeting_tick)
         if hasattr(self.controller, "calendar_upcoming_changed"):
             self.controller.calendar_upcoming_changed.connect(self._refresh_calendar_strip)
@@ -618,6 +601,16 @@ class NotetakerPage(QWidget):
         self.btn_rescued_pill.clicked.connect(self._on_recover_interrupted_clicked)
         hdr.addWidget(self.btn_rescued_pill)
 
+        # Clickable background processing pill — shown ONLY when another meeting is finalizing
+        # while the user is browsing elsewhere (always explicitly names the owning meeting!)
+        self.btn_bg_processing_pill = QPushButton("")
+        self.btn_bg_processing_pill.setObjectName("ntProcPillBtn")
+        self.btn_bg_processing_pill.setVisible(False)
+        self.btn_bg_processing_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_bg_processing_pill.setAccessibleName("Open currently processing meeting")
+        self.btn_bg_processing_pill.clicked.connect(self._on_bg_processing_pill_clicked)
+        hdr.addWidget(self.btn_bg_processing_pill)
+
         hdr.addStretch(1)
 
         self.btn_ask_vox_rail = QPushButton("Ask VOX")
@@ -671,21 +664,22 @@ class NotetakerPage(QWidget):
         self.auto_start_banner.not_now_clicked.connect(self._on_auto_start_not_now)
         root.addWidget(self.auto_start_banner)
 
-        # Live recording status banner (shown only during active capture/finalizing)
+        # Live recording status banner (strictly for active recording / paused capture ONLY)
         self.rec_banner = QFrame()
         self.rec_banner.setObjectName("ntBanner")
         self.rec_banner.setVisible(False)
         b_lay = QHBoxLayout(self.rec_banner)
-        b_lay.setContentsMargins(10, 5, 10, 5)
+        b_lay.setContentsMargins(12, 6, 12, 6)
         b_lay.setSpacing(8)
-        self.lbl_rec_dot = QLabel("● Capturing Call")
+        self.lbl_rec_dot = QLabel("● Recording")
         self.lbl_rec_dot.setStyleSheet("font-weight: 700; font-size: 12px;")
         self.lbl_rec_timer = QLabel("00:00")
+        self.lbl_rec_timer.setFont(get_ui_font(12, 600, mono=True))
         b_lay.addWidget(self.lbl_rec_dot)
         b_lay.addWidget(self.lbl_rec_timer)
 
         t_init = get_theme_tokens(self._theme)
-        self.lbl_mic_health = QLabel("🎙 Mic OK")
+        self.lbl_mic_health = QLabel("Mic OK")
         self.lbl_mic_health.setStyleSheet(
             f"font-size: 11px; font-weight: 600; color: {t_init['status_success_text']};"
         )
@@ -698,7 +692,7 @@ class NotetakerPage(QWidget):
         self.bar_mic_level.setFixedSize(46, 6)
         b_lay.addWidget(self.bar_mic_level)
 
-        self.lbl_sys_health = QLabel("🔊 Loopback OK")
+        self.lbl_sys_health = QLabel("Audio OK")
         self.lbl_sys_health.setStyleSheet(
             f"font-size: 11px; font-weight: 600; color: {t_init['status_success_text']};"
         )
@@ -711,7 +705,7 @@ class NotetakerPage(QWidget):
         self.bar_sys_level.setFixedSize(46, 6)
         b_lay.addWidget(self.bar_sys_level)
 
-        self.lbl_capture_anomaly = QLabel("⚠ Loopback silent — check output device")
+        self.lbl_capture_anomaly = QLabel("Call audio silent — check output device")
         self.lbl_capture_anomaly.setStyleSheet(
             f"background: {t_init['status_warning_bg']}; color: {t_init['status_warning_text']}; "
             f"border: 1px solid {t_init['status_warning']}; border-radius: 6px; padding: 2px 7px; "
@@ -720,9 +714,20 @@ class NotetakerPage(QWidget):
         self.lbl_capture_anomaly.setVisible(False)
         b_lay.addWidget(self.lbl_capture_anomaly)
 
+        self.btn_rec_info = VoxInfoTooltipButton(
+            "Dual-track local audio capture is active. Post-call transcription, speaker identification, "
+            "and AI meeting notes run automatically right after you click Stop & Save.",
+            theme=self._theme,
+            accessible_name="About live call recording",
+            size=20,
+            parent=self.rec_banner,
+        )
+        b_lay.addWidget(self.btn_rec_info)
+
         self.lbl_rec_live = QLabel("")
         self.lbl_rec_live.setObjectName("ntMuted")
-        b_lay.addWidget(self.lbl_rec_live, 1)
+        self.lbl_rec_live.setVisible(False)
+        b_lay.addWidget(self.lbl_rec_live)
         b_lay.addStretch(1)
         self.btn_pause_rec = QPushButton("Pause")
         self.btn_pause_rec.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1080,7 +1085,7 @@ class NotetakerPage(QWidget):
         lib_pill_row.addStretch(1)
 
         self.combo_sort = VoxFlatComboBox(leading_icon_name="sort", theme=self._theme)
-        self.combo_sort.setFixedWidth(98)
+        self.combo_sort.setFixedWidth(108)
         self.combo_sort.setAccessibleName("Sort meetings")
         self.combo_sort.addItem("Newest", "newest")
         self.combo_sort.addItem("Longest", "duration")
@@ -1206,7 +1211,7 @@ class NotetakerPage(QWidget):
         top_meta.addWidget(self.btn_more)
         act_lay.addLayout(top_meta)
 
-        # Row 2: Unclipped Human-Readable Metadata + Contextual Actions
+        # Row 2: Unclipped Human-Readable Metadata + Progressive Disclosure (i) + Contextual Actions
         sub_meta_row = QHBoxLayout()
         sub_meta_row.setSpacing(6)
         self.lbl_sel_meta = QLabel("Pick a recorded meeting from the left library or start a new capture.")
@@ -1214,6 +1219,21 @@ class NotetakerPage(QWidget):
         self.lbl_sel_meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_sel_meta.setMinimumWidth(0)
         sub_meta_row.addWidget(self.lbl_sel_meta, 1)
+
+        self.lbl_sel_status_pill = QLabel("")
+        self.lbl_sel_status_pill.setObjectName("ntSelStatusPill")
+        self.lbl_sel_status_pill.setVisible(False)
+        sub_meta_row.addWidget(self.lbl_sel_status_pill)
+
+        self.btn_meta_info = VoxInfoTooltipButton(
+            "Meeting transcription & audio processing details",
+            theme=self._theme,
+            accessible_name="Meeting technical details",
+            size=20,
+            parent=self.action_card,
+        )
+        self.btn_meta_info.setVisible(False)
+        sub_meta_row.addWidget(self.btn_meta_info)
 
         self.btn_reprocess = QPushButton("↻ Reprocess")
         self.btn_reprocess.setEnabled(False)
@@ -1242,6 +1262,51 @@ class NotetakerPage(QWidget):
         self.btn_speakers.clicked.connect(self._assign_speakers_dialog)
         sub_meta_row.addWidget(self.btn_speakers)
         act_lay.addLayout(sub_meta_row)
+
+        # Inline Per-Meeting Processing Progress Strip (shown ONLY for the meeting actively processing!)
+        self.meeting_proc_bar = QFrame(self.action_card)
+        self.meeting_proc_bar.setObjectName("ntMeetingProcBar")
+        self.meeting_proc_bar.setVisible(False)
+        proc_lay = QHBoxLayout(self.meeting_proc_bar)
+        proc_lay.setContentsMargins(10, 6, 10, 6)
+        proc_lay.setSpacing(8)
+
+        self.lbl_proc_dot = QLabel("●", self.meeting_proc_bar)
+        self.lbl_proc_dot.setObjectName("ntProcDot")
+        proc_lay.addWidget(self.lbl_proc_dot)
+
+        self.lbl_proc_stage = QLabel("Processing meeting...", self.meeting_proc_bar)
+        self.lbl_proc_stage.setObjectName("ntProcStageLbl")
+        self.lbl_proc_stage.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_proc_stage.setMinimumWidth(80)
+        proc_lay.addWidget(self.lbl_proc_stage, 1)
+
+        seg_wrap = QHBoxLayout()
+        seg_wrap.setContentsMargins(0, 0, 0, 0)
+        seg_wrap.setSpacing(4)
+        self._proc_segments: List[QFrame] = []
+        for _si in range(5):
+            seg = QFrame(self.meeting_proc_bar)
+            seg.setFixedSize(24, 5)
+            seg.setObjectName("ntProcSeg")
+            seg_wrap.addWidget(seg)
+            self._proc_segments.append(seg)
+        proc_lay.addLayout(seg_wrap)
+
+        self.lbl_proc_elapsed = QLabel("00:00", self.meeting_proc_bar)
+        self.lbl_proc_elapsed.setObjectName("ntProcElapsedLbl")
+        self.lbl_proc_elapsed.setFont(get_ui_font(11, 600, mono=True))
+        proc_lay.addWidget(self.lbl_proc_elapsed)
+
+        self.btn_proc_info = VoxInfoTooltipButton(
+            "Local post-call processing runs privately on your PC.",
+            theme=self._theme,
+            accessible_name="Processing stage technical details",
+            size=20,
+            parent=self.meeting_proc_bar,
+        )
+        proc_lay.addWidget(self.btn_proc_info)
+        act_lay.addWidget(self.meeting_proc_bar)
 
         # Docked Compact Audio Scrubber Strip
         player_row = QHBoxLayout()
@@ -1416,6 +1481,7 @@ class NotetakerPage(QWidget):
     # ------------------------------------------------------------------
     def refresh_all(self) -> None:
         self._refresh_auto_start_banner()
+        self._hydrate_processing_state_from_controller()
         self._refresh_recording_banner()
         self._refresh_calendar_strip()
         self.refresh_folders()
@@ -1426,14 +1492,149 @@ class NotetakerPage(QWidget):
                 self.overall_view.refresh_data()
             else:
                 self.overall_view._needs_refresh = True
+        self._sync_processing_indicators()
         self._refresh_ask_rail_ui()
+
+    def _hydrate_processing_state_from_controller(self) -> None:
+        info = getattr(self.controller, "active_processing_info", None)
+        if not isinstance(info, dict):
+            return
+        if info.get("active") and info.get("meeting_id") is not None:
+            self._active_processing_meeting_id = int(info["meeting_id"])
+            self._active_processing_meeting_title = str(info.get("meeting_title") or "Meeting").strip()
+            self._active_processing_stage_num = int(info.get("stage_num") or 1)
+            self._active_processing_stage_total = max(1, int(info.get("stage_total") or 5))
+            raw_msg = str(info.get("raw_message") or "")
+            self._active_processing_raw_msg = raw_msg
+            self._active_processing_stage_msg = humanize_processing_stage_message(
+                raw_msg, self._active_processing_stage_num, self._active_processing_stage_total
+            )
+            self._active_processing_queued = max(0, int(info.get("queued_count") or 0))
+            started_ts = float(info.get("started_ts") or 0.0)
+            if self._fin_started_mono is None:
+                elapsed_already = max(0.0, time.time() - started_ts) if started_ts > 0 else 0.0
+                self._fin_started_mono = time.monotonic() - elapsed_already
+            if not self._fin_elapsed_timer.isActive():
+                self._fin_elapsed_timer.start()
+        elif self._active_processing_meeting_id is not None:
+            self._active_processing_meeting_id = None
+            self._active_processing_meeting_title = ""
+            self._active_processing_stage_num = 0
+            self._active_processing_stage_msg = ""
+            self._active_processing_raw_msg = ""
+            self._active_processing_queued = 0
+
+    def _on_meeting_processing_progress(
+        self,
+        meeting_id: int,
+        meeting_title: str,
+        raw_msg: str,
+        stage_num: int,
+        stage_total: int = 5,
+    ) -> None:
+        prev_mid = self._active_processing_meeting_id
+        prev_stage = self._active_processing_stage_num
+        mid_i = int(meeting_id or 0)
+        stg_i = int(stage_num or 0)
+        tot_i = max(1, int(stage_total or 5))
+
+        info = getattr(self.controller, "active_processing_info", None)
+        queued_cnt = int(info.get("queued_count") or 0) if isinstance(info, dict) else 0
+
+        if stg_i <= 0 or mid_i <= 0:
+            if prev_mid is None or mid_i <= 0 or prev_mid == mid_i:
+                self._active_processing_meeting_id = None
+                self._active_processing_meeting_title = ""
+                self._active_processing_stage_num = 0
+                self._active_processing_stage_msg = ""
+                self._active_processing_raw_msg = ""
+                self._active_processing_queued = queued_cnt
+                self._fin_started_mono = None
+                if self._fin_elapsed_timer.isActive():
+                    self._fin_elapsed_timer.stop()
+        else:
+            if self._active_processing_meeting_id != mid_i or self._fin_started_mono is None:
+                self._fin_started_mono = time.monotonic()
+            self._active_processing_meeting_id = mid_i
+            self._active_processing_meeting_title = str(meeting_title or "").strip() or "Meeting"
+            self._active_processing_stage_num = stg_i
+            self._active_processing_stage_total = tot_i
+            self._active_processing_raw_msg = str(raw_msg or "").strip()
+            self._active_processing_stage_msg = humanize_processing_stage_message(
+                self._active_processing_raw_msg, stg_i, tot_i
+            )
+            self._active_processing_queued = queued_cnt
+            if not self._fin_elapsed_timer.isActive():
+                self._fin_elapsed_timer.start()
+
+        self._sync_processing_indicators()
+        if prev_mid != self._active_processing_meeting_id or prev_stage != self._active_processing_stage_num:
+            self.refresh_meetings_list(force=True)
+
+    def _on_bg_processing_pill_clicked(self) -> None:
+        mid = self._active_processing_meeting_id
+        if mid is not None and mid > 0:
+            self._open_meeting_at_seconds(int(mid), 0.0)
+
+    def _sync_processing_indicators(self) -> None:
+        """
+        Differentiate per-meeting post-call processing from global banners:
+        - When viewing the owning meeting in 'This Meeting': show inline 5-step bar inside action_card.
+        - When viewing another meeting or 'Overall Intelligence': show clickable top pill naming that meeting.
+        """
+        active_mid = self._active_processing_meeting_id
+        stg = int(self._active_processing_stage_num or 0)
+        tot = max(1, int(self._active_processing_stage_total or 5))
+        is_active = bool(active_mid is not None and active_mid > 0 and stg > 0)
+        viewing_owner = bool(
+            is_active
+            and self._workspace_context == "meeting"
+            and self._selected_meeting_id is not None
+            and int(self._selected_meeting_id) == int(active_mid)
+        )
+
+        elapsed_s = max(0.0, time.monotonic() - self._fin_started_mono) if self._fin_started_mono is not None else 0.0
+        elapsed_txt = format_seconds_hms(elapsed_s)
+        title = self._active_processing_meeting_title or "Meeting"
+        short_title = title if len(title) <= 22 else (title[:21].rstrip() + "…")
+        human_msg = self._active_processing_stage_msg or "Processing meeting..."
+        raw_msg = self._active_processing_raw_msg or human_msg
+        q_cnt = max(0, int(self._active_processing_queued or 0))
+        q_suffix = f" (+{q_cnt} queued)" if q_cnt > 0 else ""
+
+        if hasattr(self, "meeting_proc_bar"):
+            self.meeting_proc_bar.setVisible(viewing_owner)
+            if viewing_owner:
+                self.lbl_proc_stage.setText(f"{human_msg} · Step {stg} of {tot}{q_suffix}")
+                self.lbl_proc_elapsed.setText(elapsed_txt)
+                if hasattr(self, "btn_proc_info"):
+                    self.btn_proc_info.set_info_text(
+                        f"Processing '{title}' locally on your PC.\nStage {stg} of {tot}: {raw_msg}"
+                    )
+                t = get_theme_tokens(self._theme)
+                filled_col = t.get("accent", "#1967D2")
+                track_col = t.get("outline_variant", "#CBD5E1")
+                for idx, seg in enumerate(getattr(self, "_proc_segments", [])):
+                    col = filled_col if (idx + 1) <= stg else track_col
+                    seg.setStyleSheet(f"QFrame#ntProcSeg {{ background-color: {col}; border: none; border-radius: 2.5px; }}")
+
+        if hasattr(self, "btn_bg_processing_pill"):
+            show_pill = bool(is_active and not viewing_owner)
+            self.btn_bg_processing_pill.setVisible(show_pill)
+            if show_pill:
+                pill_txt = f"● {short_title} · {stg}/{tot} · {elapsed_txt}"
+                if q_cnt > 0:
+                    pill_txt += f" (+{q_cnt})"
+                self.btn_bg_processing_pill.setText(pill_txt.replace("&", "&&"))
+                self.btn_bg_processing_pill.setToolTip(
+                    f"Processing '{title}' — {human_msg} (Step {stg} of {tot})\n"
+                    f"Click to open this meeting."
+                )
 
     def _update_finalization_timer(self) -> None:
         if self._fin_started_mono is None:
             return
-        elapsed = max(0.0, time.monotonic() - self._fin_started_mono)
-        if hasattr(self, "lbl_rec_timer"):
-            self.lbl_rec_timer.setText(format_seconds_hms(elapsed))
+        self._sync_processing_indicators()
 
     def _on_media_error(self, _err: Any, err_str: str = "") -> None:
         msg = (err_str or "").strip()
@@ -1821,22 +2022,24 @@ class NotetakerPage(QWidget):
         rec = eff_state == "recording"
         paused = eff_state == "paused"
         proc = eff_state in {"processing", "transcribing"}
-        active = rec or paused or proc
-        self.rec_banner.setVisible(active)
+
+        # Live capture banner is STRICTLY for active recording/paused capture — NEVER vague global finalization!
+        live_capture = rec or paused
+        self.rec_banner.setVisible(live_capture)
         if hasattr(self, "bar_mic_level"):
-            show_meters = rec or paused
-            self.lbl_mic_health.setVisible(show_meters)
-            self.bar_mic_level.setVisible(show_meters)
-            self.lbl_sys_health.setVisible(show_meters)
-            self.bar_sys_level.setVisible(show_meters)
-            if not show_meters:
+            self.lbl_mic_health.setVisible(live_capture)
+            self.bar_mic_level.setVisible(live_capture)
+            self.lbl_sys_health.setVisible(live_capture)
+            self.bar_sys_level.setVisible(live_capture)
+            if not live_capture:
                 self.lbl_capture_anomaly.setVisible(False)
                 self._silent_loopback_since = None
 
+        active_title = str(getattr(self.controller, "_active_meeting_title", "") or "").strip()
+        short_active = (active_title[:36].rstrip() + "…") if len(active_title) > 37 else active_title
+
         if rec:
-            self.lbl_rec_dot.setText("● Recording Dual-Track English Audio")
-            if hasattr(self, "lbl_rec_live"):
-                self.lbl_rec_live.setText("Post-call English transcription & AI intelligence runs automatically after stop")
+            self.lbl_rec_dot.setText(f'● Recording "{short_active}"' if short_active else "● Recording Call Audio")
             self.btn_pause_rec.setVisible(True)
             self.btn_stop_rec.setVisible(True)
             self.btn_pause_rec.setText("Pause")
@@ -1850,36 +2053,36 @@ class NotetakerPage(QWidget):
                 except Exception:
                     pass
         elif paused:
-            self.lbl_rec_dot.setText("❚❚ Notetaker Paused (Post-Call Transcription Queued on Stop)")
+            self.lbl_rec_dot.setText(f'❚❚ Paused "{short_active}"' if short_active else "❚❚ Recording Paused")
             self.btn_pause_rec.setVisible(True)
             self.btn_stop_rec.setVisible(True)
             self.btn_pause_rec.setText("Resume")
             self.btn_start_adhoc.setText("Stop Notetaker")
             self.refresh_meetings_list(force=True)
         elif proc:
-            stage_text = status_msg.strip() if status_msg else "Finalizing full transcript..."
-            self.lbl_rec_dot.setText(f"⏳ {stage_text}")
-            self.btn_pause_rec.setVisible(False)
-            self.btn_stop_rec.setVisible(False)
-            self.btn_start_adhoc.setText("Finalizing...")
-            if self._fin_started_mono is None:
-                self._fin_started_mono = time.monotonic()
-            if not self._fin_elapsed_timer.isActive():
-                self._fin_elapsed_timer.start()
+            # Post-call processing runs per-meeting (inline in action_card or as clickable top pill).
+            # Keep 'Start Notetaker' available so user can start a consecutive meeting anytime!
+            self.btn_start_adhoc.setText("Start Notetaker")
+            self._hydrate_processing_state_from_controller()
+            if self._active_processing_meeting_id is None and status_msg.strip():
+                # Backward-compatibility fallback for dummy controllers emitting only legacy meeting_state_changed
+                fallback_mid = self._selected_meeting_id or 0
+                if fallback_mid > 0:
+                    self._on_meeting_processing_progress(fallback_mid, active_title or "Meeting", status_msg, 1, 5)
+            else:
+                self._sync_processing_indicators()
             self.refresh_meetings_list(force=True)
         else:
             self._silent_loopback_since = None
-            self._fin_started_mono = None
-            if hasattr(self, "_fin_elapsed_timer") and self._fin_elapsed_timer.isActive():
-                self._fin_elapsed_timer.stop()
             if hasattr(self, "lbl_capture_anomaly"):
                 self.lbl_capture_anomaly.setVisible(False)
             self.btn_pause_rec.setVisible(True)
             self.btn_stop_rec.setVisible(True)
             self.btn_start_adhoc.setText("Start Notetaker")
             self.lbl_rec_timer.setText("00:00")
-            if hasattr(self, "lbl_rec_live"):
-                self.lbl_rec_live.setText("")
+            if raw_state in ("idle", "completed", "error"):
+                self._hydrate_processing_state_from_controller()
+                self._sync_processing_indicators()
 
     def _on_knowledge_updated(self) -> None:
         if hasattr(self, "studio") and hasattr(self.studio, "tab_knowledge"):
@@ -1964,7 +2167,7 @@ class NotetakerPage(QWidget):
             self.bar_sys_level.setValue(_pct(sys_lvl))
         self._mic_ok = mic_ok
         if hasattr(self, "lbl_mic_health"):
-            self.lbl_mic_health.setText("🎙 Mic OK" if mic_ok else "🎙 Mic Silent")
+            self.lbl_mic_health.setText("Mic OK" if mic_ok else "Mic Silent")
             mic_col = t["status_success_text"] if mic_ok else t["status_warning_text"]
             self.lbl_mic_health.setStyleSheet(
                 f"font-size: 11px; font-weight: 600; color: {mic_col};"
@@ -1972,7 +2175,7 @@ class NotetakerPage(QWidget):
         if hasattr(self, "lbl_sys_health"):
             sys_healthy = sys_ok and sys_lvl >= 0.005
             self._sys_healthy = sys_healthy
-            self.lbl_sys_health.setText("🔊 Loopback OK" if sys_healthy else "🔊 Loopback Flat")
+            self.lbl_sys_health.setText("Audio OK" if sys_healthy else "Audio Silent")
             sys_col = t["status_success_text"] if sys_healthy else t["status_warning_text"]
             self.lbl_sys_health.setStyleSheet(
                 f"font-size: 11px; font-weight: 600; color: {sys_col};"
@@ -2087,6 +2290,7 @@ class NotetakerPage(QWidget):
                 self.overall_view.apply_theme(self._theme)
             self.overall_view.refresh_folders()
             self.overall_view.refresh_data()
+        self._sync_processing_indicators()
         self._refresh_ask_rail_ui()
 
     def _open_meeting_at_seconds(self, meeting_id: int, seconds: float = 0.0) -> None:
@@ -2667,6 +2871,8 @@ class NotetakerPage(QWidget):
             bool(getattr(self, "_multi_select_mode", False)),
             tuple(sorted(self._checked_meeting_ids)),
             self._selected_meeting_id,
+            self._active_processing_meeting_id,
+            self._active_processing_stage_num,
             recoverable_count,
             first_interrupted,
             bool(self._interrupted_dismissed),
@@ -2692,28 +2898,40 @@ class NotetakerPage(QWidget):
         self.meetings_list.clear()
         prev_group = ""
         for m in meetings:
+            mid_int = int(m["id"])
             dur = format_seconds_hms(float(m.get("duration_sec") or 0.0))
-            date_str = str(m.get("started_at") or m.get("created_at") or "")[:10]
+            raw_dt = str(m.get("started_at") or m.get("created_at") or "")
+            date_str = format_short_human_date(raw_dt, include_year=False) or raw_dt[:10]
             plat = str(m.get("source_platform") or "Call")
-            has_vid = vid_exists_by_id.get(int(m["id"]), False)
+            has_vid = vid_exists_by_id.get(mid_int, False)
             raw_status = str(m.get("status") or "").strip().lower()
             is_recoverable = raw_status in ("interrupted", "incomplete", "finalization_failed", "error", "failed")
+            is_active_proc = bool(
+                self._active_processing_meeting_id is not None
+                and mid_int == int(self._active_processing_meeting_id)
+                and self._active_processing_stage_num > 0
+            )
             badge = " · Video" if has_vid else ""
-            status_badge = self._format_status_badge(raw_status, str(m.get("post_call_stage") or ""))
-            if status_badge and raw_status not in ("completed", ""):
-                badge += f" · {status_badge}"
+
+            status_pill = ""
+            if raw_status == "recording":
+                status_kind = "recording"
+                status_pill = "Recording"
+            elif is_active_proc:
+                status_kind = "processing"
+                status_pill = f"Step {self._active_processing_stage_num}/{self._active_processing_stage_total}"
+            elif raw_status in ("transcribing", "processing", "finalizing"):
+                status_kind = "processing"
+                pc_st = str(m.get("post_call_stage") or "").strip().lower()
+                status_pill = "Queued" if pc_st == "recording_saved" else "Processing"
+            elif is_recoverable:
+                status_kind = "recoverable"
+                status_pill = "Rescued" if raw_status in ("interrupted", "incomplete") else "Needs Retry"
+            else:
+                status_kind = "ok"
 
             title_text = str(m.get("title") or "Untitled Meeting")
             sub_text = f"{date_str} · {dur} · {plat}{badge}"
-            status_kind = (
-                "recoverable"
-                if is_recoverable
-                else (
-                    "recording"
-                    if raw_status == "recording"
-                    else ("processing" if raw_status in ("transcribing", "processing", "finalizing") else "ok")
-                )
-            )
             grp = self._date_group_for_meeting(m) if sort_mode == "newest" else ""
             grp_header = grp if (grp and grp != prev_group) else ""
             if grp:
@@ -2728,11 +2946,12 @@ class NotetakerPage(QWidget):
                     "sub": sub_text,
                     "dur": dur,
                     "status_kind": status_kind,
+                    "status_pill": status_pill,
                     "compact": self._library_compact,
                 },
             )
             item.setData(VoxMeetingListDelegate.ROLE_GROUP, grp_header)
-            item.setData(VoxMeetingListDelegate.ROLE_CHECKED, int(m["id"]) in self._checked_meeting_ids)
+            item.setData(VoxMeetingListDelegate.ROLE_CHECKED, mid_int in self._checked_meeting_ids)
             self.meetings_list.addItem(item)
             if m["id"] == self._selected_meeting_id:
                 item.setSelected(True)
@@ -2889,6 +3108,8 @@ class NotetakerPage(QWidget):
                 if changed_filter:
                     self.refresh_meetings_list(force=True)
             self.select_meeting(meeting_id)
+            self._hydrate_processing_state_from_controller()
+            self._sync_processing_indicators()
             if hasattr(self, "overall_view"):
                 if self._workspace_context == "overall":
                     self.overall_view.refresh_data()
@@ -2912,30 +3133,41 @@ class NotetakerPage(QWidget):
         pc = str(post_call_stage or "").strip().lower()
         if st in ("transcribing", "processing", "finalizing") and pc:
             pc_map = {
-                "recording_saved": "● Recording Saved · Queued",
-                "preparing_audio": "⏳ Preparing Audio...",
-                "transcribing": "⏳ Transcribing Full Audio...",
-                "verifying": "⏳ Verifying Transcript...",
-                "finalizing": "⏳ Finalizing Notes...",
+                "recording_saved": "Queued",
+                "preparing_audio": "Preparing Audio",
+                "transcribing": "Transcribing",
+                "verifying": "Refining Transcript",
+                "finalizing": "Writing Summary",
             }
             if pc in pc_map:
                 return pc_map[pc]
         mapping = {
-            "recording": "● Recording Audio (Post-Call)",
-            "transcribing": "⏳ Finalizing...",
-            "processing": "⏳ Finalizing...",
-            "finalizing": "⏳ Finalizing...",
-            "completed": "✓ Completed",
-            "incomplete": "⚠ Incomplete",
-            "interrupted": "⚠ Interrupted",
-            "finalization_failed": "✕ Finalization Failed",
-            "error": "✕ Finalization Failed",
-            "failed": "✕ Finalization Failed",
+            "recording": "Recording",
+            "transcribing": "Processing",
+            "processing": "Processing",
+            "finalizing": "Processing",
+            "completed": "",
+            "incomplete": "Rescued",
+            "interrupted": "Rescued",
+            "finalization_failed": "Needs Retry",
+            "error": "Needs Retry",
+            "failed": "Needs Retry",
         }
         return mapping.get(st, "")
 
     def select_meeting(self, meeting_id: int) -> None:
         self._selected_meeting_id = meeting_id
+        # Keep the left meetings library selection synchronized with the opened meeting
+        if hasattr(self, "meetings_list") and not getattr(self, "_multi_select_mode", False):
+            self.meetings_list.blockSignals(True)
+            for i in range(self.meetings_list.count()):
+                it = self.meetings_list.item(i)
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) == meeting_id:
+                    self.meetings_list.clearSelection()
+                    it.setSelected(True)
+                    self.meetings_list.setCurrentItem(it)
+                    break
+            self.meetings_list.blockSignals(False)
         if hasattr(self, "empty_card"):
             self.empty_card.setVisible(False)
         if hasattr(self, "action_card"):
@@ -2963,21 +3195,35 @@ class NotetakerPage(QWidget):
         self.lbl_sel_title.setReadOnly(False)
         self.lbl_sel_title.blockSignals(False)
 
+        # Clean, human-readable header metadata (technical diagnostics live inside the (i) info badge)
         meta_text = f"{date_str} · {dur} · {plat}"
         post_stage = str(m.get("post_call_stage") or "").strip().lower()
         status_badge = self._format_status_badge(raw_status, post_stage)
-        if status_badge:
-            meta_text += f" · {status_badge}"
         eng_summary = str(m.get("post_call_engine_summary") or "").strip()
         post_msg = str(m.get("post_call_status_message") or "").strip()
-        if raw_status in ("transcribing", "processing", "finalizing") and post_msg:
-            meta_text += f" · {post_msg}"
-        if cal_ev_id:
-            meta_text += " · Calendar Event"
 
-        tooltip_parts = [meta_text]
+        if hasattr(self, "lbl_sel_status_pill"):
+            show_st_pill = bool(status_badge) and raw_status not in ("completed", "")
+            self.lbl_sel_status_pill.setVisible(show_st_pill)
+            if show_st_pill:
+                t_st = get_theme_tokens(self._theme)
+                if raw_status == "recording":
+                    bg_s, fg_s = t_st["status_danger_bg"], t_st["status_danger_text"]
+                elif is_recoverable:
+                    bg_s, fg_s = t_st["status_warning_bg"], t_st["status_warning_text"]
+                else:
+                    bg_s, fg_s = t_st["accent_dawn"], t_st["accent_dawn_text"]
+                self.lbl_sel_status_pill.setText(status_badge)
+                self.lbl_sel_status_pill.setStyleSheet(
+                    f"background-color: {bg_s}; color: {fg_s}; border: none; "
+                    f"min-height: 20px; border-radius: 10px; padding: 1px 8px; font-size: 11px; font-weight: 600;"
+                )
+
+        info_lines: List[str] = [meta_text]
         if eng_summary:
-            tooltip_parts.append(f"Engine: {eng_summary}")
+            info_lines.append(f"Transcription engine: {eng_summary}")
+        if raw_status in ("transcribing", "processing", "finalizing") and post_msg:
+            info_lines.append(f"Current step: {humanize_processing_stage_message(post_msg)}")
         comp_raw = str(m.get("completeness_report_json") or "").strip()
         if comp_raw:
             try:
@@ -2993,14 +3239,21 @@ class NotetakerPage(QWidget):
                     if v is not None
                 ]
                 if cov_vals:
-                    tooltip_parts.append(f"{min(cov_vals):.0f}% audio processed")
+                    info_lines.append(f"Audio processed: {min(cov_vals):.0f}%")
                 if unc_cnt > 0:
-                    meta_text += f" · {unc_cnt} uncertain"
-                    tooltip_parts.append(f"{unc_cnt} uncertain span{'s' if unc_cnt != 1 else ''}")
+                    info_lines.append(f"Low-confidence spans: {unc_cnt}")
             except Exception:
                 pass
+        if cal_ev_id:
+            info_lines.append("Linked to a calendar event")
+
         self.lbl_sel_meta.setText(meta_text)
-        self.lbl_sel_meta.setToolTip(" · ".join(tooltip_parts))
+        self.lbl_sel_meta.setToolTip("\n".join(info_lines))
+        if hasattr(self, "btn_meta_info"):
+            has_extra_info = len(info_lines) > 1
+            self.btn_meta_info.setVisible(has_extra_info)
+            if has_extra_info:
+                self.btn_meta_info.set_info_text("\n".join(info_lines))
         if hasattr(self, "btn_view_in_calendar"):
             self.btn_view_in_calendar.setVisible(bool(cal_ev_id))
 
@@ -3047,6 +3300,7 @@ class NotetakerPage(QWidget):
         self._sync_play_pause_visual(False)
 
         self.studio.load_meeting(meeting_id)
+        self._sync_processing_indicators()
         self._refresh_ask_rail_ui()
 
     @staticmethod
@@ -3602,17 +3856,56 @@ class NotetakerPage(QWidget):
                 background-color: {t['status_warning_bg']};
                 color: {t['status_warning_text']};
                 border: 1px solid {t['status_warning']};
-                border-radius: 8px;
-                padding: 4px 10px;
+                min-height: 26px;
+                border-radius: 13px;
+                padding: 2px 11px;
                 font-size: 11.5px;
                 font-weight: 600;
+            }}
+            QPushButton#ntProcPillBtn {{
+                background-color: {t['accent_dawn']};
+                color: {t['accent_dawn_text']};
+                border: 1px solid {t['dawn_btn_border']};
+                min-height: 26px;
+                border-radius: 13px;
+                padding: 2px 12px;
+                font-size: 11.5px;
+                font-weight: 600;
+            }}
+            QPushButton#ntProcPillBtn:hover {{
+                background-color: {t['accent_dawn_hover']};
+                border-color: {t['accent']};
+            }}
+            QFrame#ntMeetingProcBar {{
+                background-color: {t['accent_dawn']};
+                border: 1px solid {t['dawn_btn_border']};
+                border-radius: 10px;
+            }}
+            QLabel#ntProcDot {{
+                color: {t['accent']};
+                font-size: 11px;
+                font-weight: 700;
+                background: transparent;
+            }}
+            QLabel#ntProcStageLbl {{
+                color: {t['accent_dawn_text']};
+                font-size: 12px;
+                font-weight: 600;
+                background: transparent;
+            }}
+            QLabel#ntProcElapsedLbl {{
+                color: {t['accent_dawn_text']};
+                font-size: 11.5px;
+                font-weight: 600;
+                background: transparent;
             }}
             QPushButton#ntChipBtn {{
                 background-color: transparent;
                 color: {t['text_secondary']};
                 border: 1px solid transparent;
-                border-radius: 7px;
-                padding: 3px 6px;
+                min-height: 24px;
+                border-radius: 12px;
+                padding: 2px 8px;
                 font-size: 11px;
                 font-weight: 600;
             }}
@@ -3794,6 +4087,14 @@ class NotetakerPage(QWidget):
             for c_box in (getattr(self, "combo_folders", None), getattr(self, "combo_sort", None)):
                 if isinstance(c_box, VoxFlatComboBox):
                     c_box.set_theme(self._theme)
+            for info_btn in (
+                getattr(self, "btn_rec_info", None),
+                getattr(self, "btn_proc_info", None),
+                getattr(self, "btn_meta_info", None),
+            ):
+                if isinstance(info_btn, VoxInfoTooltipButton):
+                    info_btn.set_theme(self._theme)
+            self._sync_processing_indicators()
             self._refresh_toolbar_icons()
             self._refresh_ask_rail_ui()
         finally:
@@ -3996,6 +4297,45 @@ class NotetakerPage(QWidget):
             return self._meeting_ask_threads.setdefault(int(self._selected_meeting_id), [])
         return []
 
+    def _build_ask_scope_tooltip(self, scope_mode: str, scope_lbl: str) -> str:
+        """Build a clean human tooltip listing the actual meeting titles included in the Ask VOX scope."""
+        db = getattr(self.controller, "db", None)
+        if scope_mode == "this_meeting":
+            if self._selected_meeting_id is not None and db is not None:
+                try:
+                    m = db.get_meeting(int(self._selected_meeting_id)) or {}
+                    title = str(m.get("title") or scope_lbl or "Current Meeting").strip()
+                    d_str = format_short_human_date(str(m.get("created_at") or m.get("started_at") or ""), include_year=True)
+                    return f"Scoped to: {title}" + (f" ({d_str})" if d_str else "")
+                except Exception:
+                    pass
+            return f"Scoped to: {scope_lbl}"
+
+        win_n = {"last_3": 3, "last_5": 5}.get(scope_mode)
+        if db is None:
+            return f"Scoped to: {scope_lbl}"
+        try:
+            all_m = db.list_meetings(limit=250) or []
+            if scope_mode == "overall" and self._overall_scope_ids:
+                id_set = set(int(x) for x in self._overall_scope_ids)
+                scoped = [m for m in all_m if m.get("id") is not None and int(m["id"]) in id_set]
+            elif win_n is not None:
+                scoped = all_m[:win_n]
+            else:
+                scoped = all_m
+            if not scoped:
+                return f"Scoped to: {scope_lbl} (no meetings recorded yet)"
+            lines = [f"{scope_lbl} ({len(scoped)} meeting{'s' if len(scoped) != 1 else ''}):"]
+            for m in scoped[:6]:
+                t_name = str(m.get("title") or "Untitled Meeting").strip()
+                d_s = format_short_human_date(str(m.get("created_at") or m.get("started_at") or ""), include_year=False)
+                lines.append(f"• {t_name}" + (f" ({d_s})" if d_s else ""))
+            if len(scoped) > 6:
+                lines.append(f"• +{len(scoped) - 6} more meetings")
+            return "\n".join(lines)
+        except Exception:
+            return f"Scoped to: {scope_lbl}"
+
     def _current_scope_summary(self) -> Tuple[str, str, str, str, List[Tuple[str, str]]]:
         """Return (scope_mode, scope_label, context_text, placeholder, chips)."""
         scope_mode = str(self.combo_ask_scope.currentData() or "this_meeting") if hasattr(self, "combo_ask_scope") else "this_meeting"
@@ -4003,7 +4343,7 @@ class NotetakerPage(QWidget):
             return (
                 "overall",
                 self._overall_scope_label,
-                f"Overall Library · {self._overall_scope_label}",
+                f"Overall · {self._overall_scope_label}",
                 "Ask VOX anything...",
                 [
                     ("Last 3 Recap", "Summarize the last 3 meetings and list action items that belong only to me."),
@@ -4017,10 +4357,11 @@ class NotetakerPage(QWidget):
                 "last_5": "Last 5 Meetings",
                 "all": "All Meetings",
             }.get(scope_mode, "Multi-Meeting")
+            # Avoid redundant clipped label beside combo_scope (hover tooltip shows exact meeting titles!)
             return (
                 scope_mode,
                 scope_lbl,
-                f"Scoped to {scope_lbl.lower()}",
+                "",
                 "Ask VOX anything...",
                 [
                     ("My Actions", "Summarize these meetings and list action items that belong only to me."),
@@ -4055,6 +4396,7 @@ class NotetakerPage(QWidget):
         if not hasattr(self, "ask_panel"):
             return
         scope_mode, scope_lbl, ctx_txt, placeholder, chips = self._current_scope_summary()
+        scope_tip = self._build_ask_scope_tooltip(scope_mode, scope_lbl)
         key = self._active_ask_key()
         self._ask_last_scope_by_key.setdefault(key, scope_mode)
 
@@ -4074,6 +4416,7 @@ class NotetakerPage(QWidget):
             empty_title=empty_title,
             empty_subtitle=empty_sub,
             chips=chips,
+            scope_tooltip=scope_tip,
         )
         self.ask_panel.composer.set_placeholder(placeholder)
         if self._rendered_ask_key != key:
@@ -4425,6 +4768,9 @@ class NotetakerPage(QWidget):
                     res = self.controller.query_meeting_memory(query, meeting_id=meeting_id)
                 ans = str((res or {}).get("answer") or "No relevant excerpts found in scoped recorded meetings.")
                 cits = list((res or {}).get("citations") or [])
+                suggs = [str(s).strip() for s in ((res or {}).get("suggestions") or []) if str(s).strip()][:3]
+                if local_qid in self._inflight_ask_requests:
+                    self._inflight_ask_requests[local_qid]["suggestions"] = suggs
             except Exception as exc:
                 err_msg = f"Couldn't generate a response right now ({exc})."
                 cits = []
@@ -4507,10 +4853,11 @@ class NotetakerPage(QWidget):
         q = str(res_dict.get("question") or info["query"])
         ans = str(res_dict.get("answer") or "")
         cits = list(res_dict.get("citations") or info["asst_msg"].citations or [])
+        suggs = [str(s).strip() for s in (res_dict.get("suggestions") or []) if str(s).strip()][:3]
         err_msg = ""
         if res_dict.get("error"):
             err_msg = str(res_dict.get("error_message") or ans or "Couldn't generate a response right now.")
-        self._finalize_ask_entry(info["target_key"], int(query_id), q, ans, cits, err_msg)
+        self._finalize_ask_entry(info["target_key"], int(query_id), q, ans, cits, err_msg, suggestions=suggs)
 
     def _on_studio_ask_completed(
         self, target_key: str, query_id: int, question: str, answer: str, citations: object, error_message: str
@@ -4518,7 +4865,9 @@ class NotetakerPage(QWidget):
         if getattr(self.controller, "_cancel_ask_vox", False):
             return
         cits = list(citations) if isinstance(citations, (list, tuple)) else []
-        self._finalize_ask_entry(target_key, int(query_id), question, answer, cits, error_message)
+        info = self._inflight_ask_requests.get(int(query_id)) or {}
+        suggs = list(info.get("suggestions") or [])
+        self._finalize_ask_entry(target_key, int(query_id), question, answer, cits, error_message, suggestions=suggs)
 
     def _finalize_ask_entry(
         self,
@@ -4528,6 +4877,7 @@ class NotetakerPage(QWidget):
         answer: str,
         citations: List[Dict[str, Any]],
         error_message: str,
+        suggestions: Optional[List[str]] = None,
     ) -> None:
         info = self._inflight_ask_requests.pop(int(query_id), None) if query_id is not None else None
         if query_id is not None and self._active_ask_qid == int(query_id):
@@ -4538,8 +4888,21 @@ class NotetakerPage(QWidget):
 
         raw_ans = str(answer or "").strip()
         clean_ans = sanitize_ask_vox_display_markdown(raw_ans)
+        if clean_ans:
+            tmap: Dict[int, str] = {}
+            db = getattr(self.controller, "db", None)
+            if db is not None and "#" in clean_ans:
+                try:
+                    for m_row in (db.list_meetings(limit=100) or []):
+                        if m_row.get("id") is not None and str(m_row.get("title") or "").strip():
+                            tmap[int(m_row["id"])] = str(m_row["title"]).strip()
+                except Exception:
+                    pass
+            clean_ans = humanize_meeting_id_references(clean_ans, tmap)
         if not error_message and not clean_ans:
             clean_ans = "No matching information was found in the selected meeting scope."
+
+        clean_suggs = [str(s).strip() for s in (suggestions or []) if str(s).strip()][:3] if not error_message else []
 
         asst_msg: Optional[AskChatMessage] = info["asst_msg"] if info else None
         if asst_msg is None:
@@ -4551,6 +4914,7 @@ class NotetakerPage(QWidget):
                 scope_key=target_key,
                 error_message=error_message,
                 question_for_retry=question,
+                suggestions=clean_suggs,
             )
             self._ask_messages_by_key.setdefault(target_key, []).append(asst_msg)
         else:
@@ -4558,6 +4922,7 @@ class NotetakerPage(QWidget):
             asst_msg.error_message = error_message
             asst_msg.state = AskMessageState.FAILED if error_message else AskMessageState.COMPLETED
             asst_msg.content = clean_ans
+            asst_msg.suggestions = clean_suggs
 
         entry = {"id": asst_msg.id, "q": question, "a": clean_ans, "citations": citations}
         persist_mid = info.get("meeting_id") if info else None
@@ -4586,6 +4951,7 @@ class NotetakerPage(QWidget):
                     citations=citations,
                     state=asst_msg.state,
                     error_message=error_message,
+                    suggestions=clean_suggs,
                 )
             else:
                 self.ask_panel.conversation_view.append_message(asst_msg, animate=True, scroll=True)

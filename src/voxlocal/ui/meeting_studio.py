@@ -136,6 +136,8 @@ from voxlocal.ui.components import (
 from voxlocal.ui.meeting_ui_helpers import (
     WheelForwardingFilter,
     VoxCollapsibleSectionCard,
+    VoxFlatComboBox,
+    VoxInfoTooltipButton,
     VoxInlineFeedbackPill,
     VoxSegmentedControl,
     parse_timestamp_seconds,
@@ -1420,7 +1422,7 @@ class VoxInteractiveTranscriptTab(QWidget):
         self.lbl_match_count.setStyleSheet(f"color: {t.get('text_secondary', '#94A3B8')}; font-size: 11px;")
         b_layout.addWidget(self.lbl_match_count)
 
-        self.combo_speaker_filter = QComboBox()
+        self.combo_speaker_filter = VoxFlatComboBox(b_host, theme=self.theme, height=28, radius=8.0)
         self.combo_speaker_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_speaker_filter.setMinimumContentsLength(8)
         self.combo_speaker_filter.addItem("All Speakers", "")
@@ -1435,7 +1437,7 @@ class VoxInteractiveTranscriptTab(QWidget):
 
         self.btn_toggle_raw = AnimatedPushButton("View: Corrected")
         self.btn_toggle_raw.setCheckable(True)
-        self.btn_toggle_raw.setToolTip("Toggle between glossary-corrected transcript text and immutable raw Cohere ASR text")
+        self.btn_toggle_raw.setToolTip("Switch between polished transcript and original verbatim speech")
         self.btn_toggle_raw.clicked.connect(self._toggle_raw_view)
         b_layout.addWidget(self.btn_toggle_raw)
 
@@ -1587,7 +1589,7 @@ class VoxInteractiveTranscriptTab(QWidget):
                 )
             elif st in ("transcribing", "processing", "finalizing"):
                 self.lbl_transcript_provenance.setText(
-                    "⏳ Post-call English transcription in progress (original audio preserved)..."
+                    "● Post-call transcription in progress (original audio preserved)..."
                 )
             elif self._active_engine_summary:
                 self.lbl_transcript_provenance.setText(
@@ -1637,6 +1639,8 @@ class VoxInteractiveTranscriptTab(QWidget):
             )
         if hasattr(self, "lbl_match_count"):
             self.lbl_match_count.setStyleSheet(f"color: {t.get('text_secondary', '#94A3B8')}; font-size: 11px;")
+        if hasattr(self, "combo_speaker_filter") and hasattr(self.combo_speaker_filter, "set_theme"):
+            self.combo_speaker_filter.set_theme(self.theme)
         self._apply_live_overlay_styles(t)
         muted = t.get("text_secondary", "#5F6368")
         if hasattr(self, "btn_copy_transcript"):
@@ -4261,18 +4265,27 @@ class VoxKnowledgeBaseTab(QWidget):
         hdr_lay.setSpacing(8)
 
         title_row = QHBoxLayout()
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
+        title_row.setSpacing(6)
         self.lbl_kb_title = QLabel("Meeting Knowledge")
-        self.lbl_kb_subtitle = QLabel(
+        title_row.addWidget(self.lbl_kb_title)
+
+        _kb_desc = (
             "People, companies, systems, acronyms, and key facts remembered across your meetings."
         )
-        self.lbl_kb_subtitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_kb_subtitle.setMinimumWidth(0)
-        self.lbl_kb_subtitle.setWordWrap(True)
-        title_col.addWidget(self.lbl_kb_title)
-        title_col.addWidget(self.lbl_kb_subtitle)
-        title_row.addLayout(title_col, 1)
+        self.btn_kb_info = VoxInfoTooltipButton(
+            _kb_desc,
+            theme=self.theme,
+            accessible_name="About Meeting Knowledge",
+            size=20,
+            parent=hdr_frame,
+        )
+        title_row.addWidget(self.btn_kb_info)
+
+        # Hidden compatibility label preserving attribute parity while moving description to hover (i)
+        self.lbl_kb_subtitle = QLabel(_kb_desc, hdr_frame)
+        self.lbl_kb_subtitle.setVisible(False)
+
+        title_row.addStretch(1)
 
         self.feedback_pill = VoxInlineFeedbackPill(parent=hdr_frame, theme=self.theme)
         title_row.addWidget(self.feedback_pill)
@@ -4467,14 +4480,13 @@ class VoxKnowledgeBaseTab(QWidget):
         if hasattr(self, "lbl_kb_title") and hasattr(self, "lbl_kb_subtitle"):
             if self._strict_meeting_scope:
                 self.lbl_kb_title.setText("This Meeting's Knowledge")
-                self.lbl_kb_subtitle.setText(
-                    "Facts, entities, decisions, and acronyms linked strictly to the selected meeting."
-                )
+                desc_txt = "Facts, entities, decisions, and acronyms linked strictly to the selected meeting."
             else:
                 self.lbl_kb_title.setText("Meeting Knowledge")
-                self.lbl_kb_subtitle.setText(
-                    "People, companies, systems, acronyms, and key facts remembered across your meetings."
-                )
+                desc_txt = "People, companies, systems, acronyms, and key facts remembered across your meetings."
+            self.lbl_kb_subtitle.setText(desc_txt)
+            if hasattr(self, "btn_kb_info"):
+                self.btn_kb_info.set_info_text(desc_txt)
         self.refresh_items()
 
     def set_active_meeting_id(self, meeting_id: Optional[int]) -> None:
@@ -5050,16 +5062,18 @@ class VoxKnowledgeBaseTab(QWidget):
         self.kb_header_frame.setStyleSheet(
             f"QFrame#kbHeaderFrame {{ background: {t['surface_alt']}; border: 1px solid {t['border']}; border-radius: 10px; }}"
         )
-        self.lbl_kb_title.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {t['text_primary']};")
+        self.lbl_kb_title.setStyleSheet(f"font-size: 16px; font-weight: 600; color: {t['text_primary']};")
         self.lbl_kb_subtitle.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']};")
+        if hasattr(self, "btn_kb_info"):
+            self.btn_kb_info.set_theme(self.theme)
         self.lbl_stats.setStyleSheet(f"font-size: 11.5px; color: {t['text_secondary']}; font-weight: 600;")
         self.lbl_rebuild_status.setStyleSheet(f"font-size: 11.5px; color: {t['accent_fathom']}; font-weight: 600;")
 
         for k, btn in self._cat_buttons.items():
             btn.setStyleSheet(
                 f"QPushButton {{ background: {t['chip_bg']}; color: {t['text_secondary']}; border: 1px solid {t['chip_border']}; "
-                f"border-radius: 12px; padding: 3px 10px; font-size: 11.5px; font-weight: 600; }} "
-                f"QPushButton:checked {{ background: {t['accent_fathom_tint']}; color: {t['accent_fathom']}; border-color: {t['accent_fathom']}; font-weight: 700; }} "
+                f"min-height: 26px; border-radius: 13px; padding: 2px 10px; font-size: 11.5px; font-weight: 600; }} "
+                f"QPushButton:checked {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; border-color: {t['accent']}; font-weight: 600; }} "
                 f"QPushButton:hover {{ background: {t['surface_hover']}; }}"
             )
         self.btn_add.setStyleSheet(
