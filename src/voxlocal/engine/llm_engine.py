@@ -1038,8 +1038,17 @@ class LocalLLMEngine:
         answer_intent: str = "general",
         local_user_name: str = "",
     ) -> List[Dict[str, str]]:
+        # Slice top-ranked citations FIRST (relevance order), then sort chronologically within a single meeting
+        # so the LLM reads the discussion in natural cause -> resolution -> action-item order without ever losing
+        # late-meeting action items to truncation!
+        chosen_cits = list(citations[: max(1, int(max_citations))])
+        distinct_mids = {c.get("meeting_id") for c in chosen_cits if c.get("meeting_id") is not None}
+        if len(distinct_mids) == 1 and len(chosen_cits) > 1:
+            chosen_cits.sort(key=lambda c: float(c.get("timestamp_sec") or c.get("start_time") or 0.0))
+
         excerpts: List[str] = []
-        for i, c in enumerate(citations[:max(1, int(max_citations))], 1):
+        per_cit_cap = 1350 if max_citations <= 6 else 1800
+        for i, c in enumerate(chosen_cits, 1):
             m_title = str(c.get("meeting_title") or "Untitled Meeting").strip()
             if re.fullmatch(r"Meeting\s*#\d+", m_title, re.IGNORECASE):
                 m_title = "Untitled Meeting"
@@ -1061,7 +1070,9 @@ class LocalLLMEngine:
                 spk_display = " / ".join(str(s) for s in spks_list if str(s).strip())
             else:
                 spk_display = str(c.get("speaker") or "Speaker").replace(", ", " / ")
-            txt = c.get("quote") or c.get("text") or ""
+            txt = str(c.get("quote") or c.get("text") or "").strip()
+            if len(txt) > per_cit_cap:
+                txt = txt[:per_cit_cap].rstrip() + "..."
             excerpts.append(f"[{i}] ({m_title}{date_tag} @ {ts} | Speakers: {spk_display}):\n{txt}")
 
         k_block = ""
@@ -1074,7 +1085,8 @@ class LocalLLMEngine:
 
         struct_block = ""
         if structured_context and str(structured_context).strip():
-            struct_block = f"\n\nAUTHORITATIVE STRUCTURED MEETING INTELLIGENCE:\n{str(structured_context).strip()[:3500]}"
+            struct_cap = 5500 if max_citations >= 8 else 2400
+            struct_block = f"\n\nAUTHORITATIVE STRUCTURED MEETING INTELLIGENCE:\n{str(structured_context).strip()[:struct_cap]}"
 
         hist_block = ""
         if conversation_history:
@@ -1094,8 +1106,9 @@ class LocalLLMEngine:
                 hist_block = "\n\nPRIOR CONVERSATION IN THIS SCOPE:\n" + "\n---\n".join(hist_lines)[-2400:]
 
         excerpts_text = "\n\n".join(excerpts)
-        if len(excerpts_text) > 14000:
-            excerpts_text = excerpts_text[:14000] + "\n...[additional excerpts truncated to fit context]"
+        excerpts_cap = 13000 if max_citations >= 8 else 7600
+        if len(excerpts_text) > excerpts_cap:
+            excerpts_text = excerpts_text[:excerpts_cap] + "\n...[additional excerpts truncated to fit context]"
         scope_info = f" (scoped ONLY to '{context_meeting_title}')" if context_meeting_title else " (across the scoped meetings)"
         first_name = str(local_user_name or "").strip().split()[0] if str(local_user_name or "").strip() else ""
         if local_user_name and first_name and first_name.lower() != local_user_name.strip().lower():
@@ -1133,11 +1146,14 @@ class LocalLLMEngine:
                 "   - End with a clean Markdown action table `| Meeting | Action | Owner | Target Date |` highlighting tasks for the requested owner/self."
             ),
             "action_items": (
-                "6. OUTPUT FORMAT (Action Plan Table):\n"
-                "   - Present a clean Markdown table `| Action | Owner | Target Date | Status |`. Use 'Owner needed' for unassigned tasks."
+                "6. OUTPUT FORMAT (Action Plan):\n"
+                "   - Check BOTH the structured Action Items list AND the Meeting Excerpts for spoken commitments, reconfigurations, follow-ups, and next steps.\n"
+                "   - If the user asks about a specific client, person, or topic (e.g. 'action items for Skims'), include ONLY the action items, commitments, and follow-up steps relevant to that specific client/person/topic — do NOT pad with unrelated clients.\n"
+                "   - Present a clean Markdown table `| Action | Owner | Target Date / Status |` (plus a short 1-sentence context lead-in if helpful). Use 'Owner needed' or 'TBD' when unstated."
             ),
             "decisions": (
                 "6. OUTPUT FORMAT (Decisions Breakdown):\n"
+                "   - Check BOTH structured Decisions and Meeting Excerpts. If the user asks about a specific topic/client, focus strictly on that topic.\n"
                 "   - Clearly separate **Confirmed Decisions**, **Proposed / Pending Confirmation**, and **Rejected / Unresolved**."
             ),
             "risks_open_items": (
@@ -1191,7 +1207,7 @@ class LocalLLMEngine:
         if not self._ensure_best_model_started():
             return None
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
-        max_cit = 5 if ctx_now <= 8192 else (8 if self._server.active_device == "cpu" else 12)
+        max_cit = 4 if ctx_now <= 8192 else (5 if self._server.active_device == "cpu" else 10)
         msgs = self._build_ask_messages(
             question=question,
             citations=citations,
@@ -1224,7 +1240,7 @@ class LocalLLMEngine:
         if not self._ensure_best_model_started():
             return
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
-        max_cit = 5 if ctx_now <= 8192 else (8 if self._server.active_device == "cpu" else 12)
+        max_cit = 4 if ctx_now <= 8192 else (5 if self._server.active_device == "cpu" else 10)
         msgs = self._build_ask_messages(
             question=question,
             citations=citations,

@@ -6777,18 +6777,22 @@ class AppController(QObject):
                     )
                 except TypeError:
                     res = self.intelligence.query(question, meeting_id=meeting_id)
-            if hasattr(self, "metering") and self.metering is not None:
+            is_err = bool((res or {}).get("error")) or str((res or {}).get("intent") or "").lower() == "error"
+            if not is_err and hasattr(self, "metering") and self.metering is not None:
                 self.metering.record_ask_vox_query(question)
                 self.usage_updated.emit(self.metering.get_weekly_usage())
             return res
         except Exception as exc:
             logger.error("Error in query_meeting_memory: %s", exc, exc_info=True)
+            friendly = "Couldn't complete the analysis right now. Please try again."
             return {
                 "question": question,
-                "answer": f"### ⚠️ Analysis Notice\n\nCould not complete search across meetings: {exc}",
+                "answer": friendly,
+                "error": True,
+                "error_message": friendly,
                 "citations": [],
                 "intent": "error",
-                "suggestions": ["Summarize recent meetings", "List all action items"],
+                "suggestions": ["Summarize recent meetings", "List open action items"],
             }
 
     def query_meeting_memory_stream(
@@ -6877,6 +6881,19 @@ class AppController(QObject):
                             self.ask_vox_status_changed.emit(current_qid, "cancelled")
                         if hasattr(self, "ask_vox_stream_cancelled"):
                             self.ask_vox_stream_cancelled.emit(current_qid)
+                    return
+
+                is_err = bool((res or {}).get("error")) or str((res or {}).get("intent") or "").lower() == "error"
+                if is_err:
+                    res_out = dict(res or {})
+                    res_out["error"] = True
+                    res_out.setdefault(
+                        "error_message",
+                        str(res_out.get("answer") or "Couldn't generate a response right now. Please try again."),
+                    )
+                    if hasattr(self, "ask_vox_status_changed"):
+                        self.ask_vox_status_changed.emit(current_qid, "failed")
+                    self.ask_vox_stream_finished.emit(current_qid, res_out)
                     return
 
                 if hasattr(self, "metering") and self.metering is not None:

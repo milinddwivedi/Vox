@@ -134,6 +134,104 @@ _HELP_CAPABILITY_RE = re.compile(
 _LEAKED_MEETING_ID_RE = re.compile(r"\bMeeting\s*#\s*(\d+)\b", re.IGNORECASE)
 _LEAKED_BARE_ID_RE = re.compile(r"(?<!\w)#(\d{2,6})\b")
 
+# Canonical intent/meta filler words excluded when identifying specific subject/entity tokens
+_ASK_INTENT_FILLER_TOKENS: Set[str] = {
+    "meeting", "meetings", "call", "calls", "session", "sessions", "sync",
+    "summary", "summarize", "summarizing", "recap", "overview", "highlights", "brief", "briefing",
+    "decision", "decisions", "decide", "decided", "agreed", "agreement", "consensus",
+    "action", "actions", "item", "items", "task", "tasks", "todo", "todos", "deliverable", "deliverables",
+    "risk", "risks", "blocker", "blockers", "issue", "issues", "concern", "concerns",
+    "question", "questions", "open", "pending", "unresolved", "outstanding", "status",
+    "follow", "followup", "follow-up", "next", "step", "steps", "email", "mail", "message", "slack",
+    "note", "notes", "customer", "client", "internal", "team", "share", "shareable",
+    "discussed", "discussion", "discussions", "topic", "topics", "detail", "details", "detailed",
+    "compare", "comparison", "timeline", "timestamp", "timestamps", "date", "dates", "time",
+    "owner", "owners", "assigned", "assign", "deadline", "deadlines", "due", "responsibility",
+    "speaker", "speakers", "spoke", "talk", "talked", "talking", "mention", "mentioned",
+    "latest", "recent", "last", "past", "previous", "today", "yesterday", "week",
+    "tell", "give", "show", "list", "draft", "write", "prepare", "create", "make",
+    "explain", "elaborate", "clarify", "expand", "rewrite", "shorter", "concise", "bullet", "bullets",
+    "table", "tabular", "everything", "anything", "something", "nothing", "only", "mine", "myself",
+    "first", "second", "third", "above", "below", "that", "this", "those", "these", "them", "they",
+}
+
+_BROAD_DELIVERABLE_INTENTS: frozenset = frozenset({
+    QueryIntent.SUMMARY,
+    QueryIntent.FOLLOW_UP_EMAIL,
+    QueryIntent.CUSTOMER_NOTES,
+    QueryIntent.MULTI_MEETING_RECAP,
+    QueryIntent.COMPARE_MEETINGS,
+})
+
+_FOLLOWUP_REFERENCE_RE = re.compile(
+    r"\b(?:make\s+it|shorter|longer|concise|brief|elaborate|expand\s+on|explain\s+more|"
+    r"rewrite|rephrase|turn\s+(?:that|this|it)\s+into|put\s+(?:that|this|it)\s+in|"
+    r"format\s+(?:that|this|it)|who\s+owns?\s+(?:that|this|those|these|them|the\s+(?:first|second|third))|"
+    r"what\s+about\s+(?:that|this|those|these|the\s+(?:first|second|third))|"
+    r"more\s+details?\s+(?:on|about)\s+(?:that|this|it|those)|"
+    r"draft\s+(?:a|an)?\s*(?:email|slack|message|update)\s+(?:about|for)\s+(?:that|this|it|those))\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_entity_tokens(tokens: Optional[List[str]]) -> List[str]:
+    """Return specific subject/entity tokens (names, clients, projects, systems) excluding intent words."""
+    out: List[str] = []
+    seen: Set[str] = set()
+    for raw in (tokens or []):
+        tok = str(raw or "").strip().lower()
+        if len(tok) < 3 or tok in STOPWORDS or tok in _ASK_INTENT_FILLER_TOKENS or tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+    return out
+
+
+def _token_matches_text(tok: str, text_lower: str) -> bool:
+    """Word-boundary & simple plural/singular stem matcher (e.g. 'skims' <-> 'skim')."""
+    if not tok or not text_lower:
+        return False
+    if len(tok) >= 4 and tok.endswith("s") and not tok.endswith("ss"):
+        stem = re.escape(tok[:-1])
+        return bool(re.search(rf"(?<!\w){stem}s?(?!\w)", text_lower))
+    if len(tok) >= 4:
+        return bool(re.search(rf"(?<!\w){re.escape(tok)}s?(?!\w)", text_lower))
+    return bool(re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", text_lower))
+
+
+def _is_followup_reference(question: str, conversation_history: Optional[List[Any]]) -> bool:
+    """Detect conversational follow-ups referencing a prior turn ('who owns those?', 'make it shorter')."""
+    if not conversation_history:
+        return False
+    q = str(question or "").strip()
+    if not q:
+        return False
+    if _FOLLOWUP_REFERENCE_RE.search(q):
+        return True
+    words = re.findall(r"[a-z0-9]+", q.lower())
+    if len(words) <= 6 and any(w in ("it", "that", "those", "these", "them", "this") for w in words):
+        return True
+    return False
+
+
+def _extract_prior_turn_entity_tokens(conversation_history: Optional[List[Any]]) -> List[str]:
+    """Pull entity tokens from the most recent user turn so pronoun follow-ups keep retrieving the right topic."""
+    if not conversation_history:
+        return []
+    for entry in reversed(list(conversation_history)[-3:]):
+        hq = ""
+        if isinstance(entry, dict):
+            hq = str(entry.get("question") or entry.get("q") or "").strip()
+        elif isinstance(entry, (tuple, list)) and len(entry) >= 1:
+            hq = str(entry[0] or "").strip()
+        if not hq:
+            continue
+        raw_words = re.findall(r"[A-Za-z0-9_\-]+", hq.lower())
+        ents = _extract_entity_tokens(raw_words)
+        if ents:
+            return ents
+    return []
+
 
 def _extract_first_name(full_name: str) -> str:
     parts = [p.strip() for p in str(full_name or "").split() if p.strip()]
@@ -734,10 +832,20 @@ class MeetingIntelligenceEngine:
                             scoped_meeting = m
                             break
 
-            # 3. Retrieve Search Results from Database
-            citations = self._retrieve_citations(
-                question=cleaned_q,
-                tokens=tokens,
+            # 3. Retrieve Search Results from Database (augment tokens on multi-turn pronoun follow-ups)
+            is_followup_turn = _is_followup_reference(cleaned_q, conversation_history)
+            entity_tokens = _extract_entity_tokens(tokens)
+            retrieval_q = cleaned_q
+            retrieval_tokens = list(tokens)
+            if is_followup_turn and not entity_tokens:
+                prior_ents = _extract_prior_turn_entity_tokens(conversation_history)
+                if prior_ents:
+                    retrieval_tokens = list(dict.fromkeys(retrieval_tokens + prior_ents))
+                    retrieval_q = f"{cleaned_q} {' '.join(prior_ents)}"
+
+            citations, local_retrieved_knowledge = self._retrieve_citations_with_knowledge(
+                question=retrieval_q,
+                tokens=retrieval_tokens,
                 intent=intent,
                 target_meeting_id=target_meeting_id,
                 all_meetings=all_meetings,
@@ -748,7 +856,7 @@ class MeetingIntelligenceEngine:
             answer_md, suggestions = self._synthesize_answer(
                 question=cleaned_q,
                 intent=intent,
-                tokens=tokens,
+                tokens=retrieval_tokens,
                 target_meeting_id=target_meeting_id,
                 citations=citations,
                 all_meetings=all_meetings,
@@ -758,6 +866,8 @@ class MeetingIntelligenceEngine:
                 allowed_ids=allowed_ids,
                 local_user_name=local_user_name,
                 self_only=self_only,
+                retrieved_knowledge=local_retrieved_knowledge,
+                is_followup_turn=is_followup_turn,
             )
 
             title_map = _build_meeting_title_map(all_meetings, scoped_meeting)
@@ -774,16 +884,18 @@ class MeetingIntelligenceEngine:
 
         except Exception as exc:
             logger.error("Error during meeting intelligence synthesis: %s", exc, exc_info=True)
+            friendly_err = (
+                "I ran into an unexpected issue while analyzing your meeting notes. "
+                "Please try asking again or rephrasing your question."
+            )
             return {
                 "question": question,
-                "answer": (
-                    f"### ⚠️ An Error Occurred During Analysis\n\n"
-                    f"Could not complete meeting memory analysis: `{str(exc)}`\n\n"
-                    f"Please try rephrasing your question or selecting a specific meeting from the Reports tab."
-                ),
+                "answer": friendly_err,
+                "error": True,
+                "error_message": friendly_err,
                 "citations": [],
                 "intent": "error",
-                "suggestions": ["Summarize recent meetings", "List all action items"]
+                "suggestions": ["Summarize this meeting", "List open action items"]
             }
 
     def _verify_ask_answer_grounding(
@@ -941,10 +1053,20 @@ class MeetingIntelligenceEngine:
                             scoped_meeting = m
                             break
 
-            # 3. Retrieve Search Results from Database
-            citations = self._retrieve_citations(
-                question=cleaned_q,
-                tokens=tokens,
+            # 3. Retrieve Search Results from Database (augment tokens on multi-turn pronoun follow-ups)
+            is_followup_turn = _is_followup_reference(cleaned_q, conversation_history)
+            entity_tokens = _extract_entity_tokens(tokens)
+            retrieval_q = cleaned_q
+            retrieval_tokens = list(tokens)
+            if is_followup_turn and not entity_tokens:
+                prior_ents = _extract_prior_turn_entity_tokens(conversation_history)
+                if prior_ents:
+                    retrieval_tokens = list(dict.fromkeys(retrieval_tokens + prior_ents))
+                    retrieval_q = f"{cleaned_q} {' '.join(prior_ents)}"
+
+            citations, local_retrieved_knowledge = self._retrieve_citations_with_knowledge(
+                question=retrieval_q,
+                tokens=retrieval_tokens,
                 intent=intent,
                 target_meeting_id=target_meeting_id,
                 all_meetings=all_meetings,
@@ -968,9 +1090,6 @@ class MeetingIntelligenceEngine:
                     "cancelled": True,
                 }
 
-            # Snapshot retrieved knowledge into a request-local variable (eliminates concurrent Ask VOX race!)
-            local_retrieved_knowledge = list(self._last_retrieved_knowledge)
-
             # 4. Stream via Local LLM Engine (if available and has citations or structured context)
             accumulated_answer: List[str] = []
             has_llm_streamed = False
@@ -981,49 +1100,59 @@ class MeetingIntelligenceEngine:
                 allowed_ids=allowed_ids,
                 local_user_name=local_user_name,
                 self_only=self_only,
+                intent=intent,
+                entity_tokens=entity_tokens,
             )
 
             _emit_status("generating")
-            # Absent-fact refusal guard: if specific query tokens have zero grounding in citations,
-            # knowledge memory, or structured intelligence, refuse cleanly instead of letting LLM hallucinate.
-            specific_q_tokens = [
-                t for t in (tokens or [])
-                if len(t) >= 4
-                and t.lower() not in {
-                    "meeting", "meetings", "summary", "summarize", "decisions", "decision",
-                    "action", "actions", "items", "item", "tasks", "task", "risks", "blockers",
-                    "questions", "follow", "email", "notes", "discussed", "discussion",
-                    "topic", "topics", "highlights", "overview", "recap", "compare",
-                    "comparison", "timeline", "owner", "owners", "deadline", "deadlines",
-                    "latest", "recent", "last", "today", "yesterday", "week", "tell", "give",
-                    "show", "list", "draft", "write", "explain", "everything", "anything",
-                }
-            ]
-            has_grounding_match = bool(citations or local_retrieved_knowledge)
+            # Absent-fact refusal guard (uses real QueryIntent enum members + verified DB transcript check):
+            # Never falsely refuse a real topic in the meeting, and never let the LLM invent facts for absent entities.
             if (
-                specific_q_tokens
-                and intent not in (QueryIntent.SUMMARY, QueryIntent.EMAIL, QueryIntent.ACTION_ITEMS, QueryIntent.DECISIONS, QueryIntent.RISKS)
-                and not citations
-                and not local_retrieved_knowledge
+                entity_tokens
+                and not is_followup_turn
+                and intent not in _BROAD_DELIVERABLE_INTENTS
             ):
-                ctx_low = (structured_ctx or "").lower()
-                if not any(re.search(rf"\b{re.escape(tok.lower())}\b", ctx_low) for tok in specific_q_tokens):
-                    has_grounding_match = False
-                    structured_ctx = ""
-
-            if not has_grounding_match and not structured_ctx:
-                refusal_msg = (
-                    f"No matching transcript evidence or structured records were found in {effective_scope_label} "
-                    "to answer this question accurately."
+                entity_present = self._check_entity_presence_in_scope(
+                    entity_tokens=entity_tokens,
+                    citations=citations,
+                    knowledge_items=local_retrieved_knowledge,
+                    structured_ctx=structured_ctx,
+                    target_meeting_id=target_meeting_id,
+                    scoped_meeting=scoped_meeting,
+                    all_meetings=all_meetings,
+                    allowed_ids=allowed_ids,
                 )
-                if on_token:
+                if not entity_present:
+                    refusal_msg = (
+                        f"I checked **{effective_scope_label}**, and it doesn't look like **\"{cleaned_q}\"** was discussed in the recording.\n\n"
+                        "Try asking with a slightly broader term, switching scope to **All Meetings**, or I can give you a quick summary of what was covered."
+                    )
+                    if on_token and not (cancel_check and cancel_check()):
+                        on_token(refusal_msg)
+                    return {
+                        "question": question,
+                        "answer": refusal_msg,
+                        "citations": [],
+                        "intent": intent.value,
+                        "suggestions": ["Summarize this meeting", "List open action items", "What decisions were made?"],
+                        "effective_scope_label": effective_scope_label,
+                        "validation": {"grounded": True, "absent_fact_refusal": True},
+                        "cancelled": False,
+                    }
+
+            if not citations and not local_retrieved_knowledge and not structured_ctx:
+                refusal_msg = (
+                    f"I checked **{effective_scope_label}**, and no matching notes or transcript excerpts were found for **\"{cleaned_q}\"**.\n\n"
+                    "Try rephrasing your question or expanding the scope to **All Meetings**."
+                )
+                if on_token and not (cancel_check and cancel_check()):
                     on_token(refusal_msg)
                 return {
                     "question": question,
                     "answer": refusal_msg,
                     "citations": [],
                     "intent": intent.value,
-                    "suggestions": ["Summarize this meeting", "List all action items"],
+                    "suggestions": ["Summarize this meeting", "List open action items"],
                     "effective_scope_label": effective_scope_label,
                     "validation": {"grounded": True, "absent_fact_refusal": True},
                     "cancelled": False,
@@ -1098,7 +1227,7 @@ class MeetingIntelligenceEngine:
                 answer_md, suggestions = self._synthesize_answer(
                     question=cleaned_q,
                     intent=intent,
-                    tokens=tokens,
+                    tokens=retrieval_tokens,
                     target_meeting_id=target_meeting_id,
                     citations=citations,
                     all_meetings=all_meetings,
@@ -1108,6 +1237,9 @@ class MeetingIntelligenceEngine:
                     allowed_ids=allowed_ids,
                     local_user_name=local_user_name,
                     self_only=self_only,
+                    retrieved_knowledge=local_retrieved_knowledge,
+                    is_followup_turn=is_followup_turn,
+                    skip_llm=True,
                 )
                 if answer_md:
                     accumulated_answer.append(answer_md)
@@ -1148,19 +1280,18 @@ class MeetingIntelligenceEngine:
 
         except Exception as exc:
             logger.error("Error during meeting intelligence stream: %s", exc, exc_info=True)
-            err_msg = (
-                f"### ⚠️ An Error Occurred During Analysis\n\n"
-                f"Could not complete meeting memory analysis: `{str(exc)}`\n\n"
-                f"Please try rephrasing your question or selecting a specific meeting from the Reports tab."
+            friendly_err = (
+                "I couldn't finish analyzing your meeting right now. "
+                "Please click Retry or try rephrasing your question."
             )
-            if on_token:
-                on_token(err_msg)
             return {
                 "question": question,
-                "answer": err_msg,
+                "answer": friendly_err,
+                "error": True,
+                "error_message": friendly_err,
                 "citations": [],
                 "intent": "error",
-                "suggestions": ["Summarize recent meetings", "List all action items"]
+                "suggestions": [],
             }
 
 
@@ -2080,8 +2211,10 @@ class MeetingIntelligenceEngine:
         allowed_ids: Optional[Set[int]] = None,
         local_user_name: str = "",
         self_only: bool = False,
+        intent: Optional[QueryIntent] = None,
+        entity_tokens: Optional[List[str]] = None,
     ) -> str:
-        """Assemble grounded structured DB records (summary, decisions, actions, risks, open questions) for LLM Ask VOX."""
+        """Assemble grounded structured DB records ordered by intent so key sections are never truncated."""
         meetings_to_pack: List[Dict[str, Any]] = []
         if scoped_meeting is not None:
             meetings_to_pack = [scoped_meeting]
@@ -2097,6 +2230,14 @@ class MeetingIntelligenceEngine:
         if not meetings_to_pack:
             return ""
 
+        ent_toks = list(entity_tokens or [])
+
+        def _ent_rank(text_val: str) -> int:
+            if not ent_toks:
+                return 0
+            low = str(text_val or "").lower()
+            return sum(1 for tok in ent_toks if _token_matches_text(tok, low))
+
         user_tokens = [tok.lower() for tok in re.split(r"[\s._-]+", local_user_name or "") if len(tok) >= 3]
         blocks: List[str] = []
         for m in meetings_to_pack:
@@ -2107,26 +2248,30 @@ class MeetingIntelligenceEngine:
             m_date_raw = str(m.get("started_at") or m.get("created_at") or "").strip()
             m_date = _format_human_meeting_date(m_date_raw, include_year=True) or "Date unknown"
             m_dur = format_seconds_hms(float(m.get("duration_sec") or 0.0))
-            parts: List[str] = [f"### {m_title} ({m_date} · {m_dur})"]
+            header_line = f"### {m_title} ({m_date} · {m_dur})"
 
             mom = self._load_mom_dict(m)
+            sec_map: Dict[str, str] = {}
+
             brief = str(mom.get("brief_summary") or m.get("summary") or "").strip()
             if brief:
-                parts.append(f"Brief Summary: {brief[:700]}")
+                sec_map["brief"] = f"Brief Summary: {brief[:750]}"
             detailed = str(mom.get("detailed_summary") or "").strip()
             if detailed and detailed != brief:
-                parts.append(f"Detailed Summary: {detailed[:1200]}")
+                sec_map["detailed"] = f"Detailed Summary: {detailed[:1400]}"
 
-            decisions = self.db.list_decisions(mid, limit=40) if hasattr(self.db, "list_decisions") else []
+            decisions = list(self.db.list_decisions(mid, limit=40) or []) if hasattr(self.db, "list_decisions") else []
             if decisions:
+                if ent_toks:
+                    decisions.sort(key=lambda d: -_ent_rank(f"{d.get('decision', '')} {d.get('rationale', '')}"))
                 dec_lines = []
-                for d in decisions[:12]:
+                for d in decisions[:14]:
                     dstate = str(d.get("decision_state") or d.get("status") or "confirmed").strip()
                     ts = format_seconds_hms(float(d.get("timestamp_sec") or 0.0))
                     dec_lines.append(f"  - [{dstate}] ({ts}) {str(d.get('decision') or '').strip()}")
-                parts.append("Decisions:\n" + "\n".join(dec_lines))
+                sec_map["decisions"] = "Decisions:\n" + "\n".join(dec_lines)
 
-            actions = self.db.list_action_items(mid, limit=60) if hasattr(self.db, "list_action_items") else []
+            actions = list(self.db.list_action_items(mid, limit=60) or []) if hasattr(self.db, "list_action_items") else []
             if self_only and actions:
                 filtered_actions = []
                 for a in actions:
@@ -2141,40 +2286,70 @@ class MeetingIntelligenceEngine:
                         filtered_actions.append(a)
                 actions = filtered_actions
             if actions:
+                if ent_toks:
+                    actions.sort(key=lambda a: -_ent_rank(f"{a.get('description', '')} {a.get('owner', '')}"))
                 act_lines = []
-                for a in actions[:15]:
+                for a in actions[:20]:
                     own = str(a.get("owner") or "").strip() or "Owner needed"
                     due = str(a.get("due_date") or "").strip()
                     stat = str(a.get("status") or "pending").strip()
                     due_txt = f" | Due: {due}" if due else ""
                     act_lines.append(f"  - Owner: {own}{due_txt} | Status: {stat} | Task: {str(a.get('description') or '').strip()}")
-                parts.append(("User-Scoped Action Items" if self_only else "Action Items") + ":\n" + "\n".join(act_lines))
+                sec_map["actions"] = ("User-Scoped Action Items" if self_only else "Action Items") + ":\n" + "\n".join(act_lines)
+
+            follow_ups = [f for f in (mom.get("follow_ups") or []) if isinstance(f, dict) and str(f.get("item") or "").strip()]
+            if follow_ups:
+                if ent_toks:
+                    follow_ups.sort(key=lambda f: -_ent_rank(f"{f.get('item', '')} {f.get('owner', '')}"))
+                fu_lines = []
+                for f in follow_ups[:10]:
+                    fown = str(f.get("owner") or "").strip() or "Owner needed"
+                    fu_lines.append(f"  - Owner: {fown} | Follow-Up: {str(f.get('item') or '').strip()}")
+                sec_map["follow_ups"] = "Follow-Ups:\n" + "\n".join(fu_lines)
 
             risks = mom.get("risks_and_blockers") or mom.get("risks") or []
             if isinstance(risks, list) and risks:
+                r_dicts = [r for r in risks if isinstance(r, dict)]
+                if ent_toks:
+                    r_dicts.sort(key=lambda r: -_ent_rank(f"{r.get('description', '')} {r.get('risk', '')}"))
                 r_lines = []
-                for r in risks[:10]:
-                    if isinstance(r, dict):
-                        itype = str(r.get("item_type") or r.get("type") or "risk").upper()
-                        sev = str(r.get("impact") or r.get("severity") or "Medium").strip()
-                        desc = str(r.get("description") or r.get("risk") or "").strip()
-                        mit = str(r.get("mitigation_or_resolution") or r.get("mitigation") or "").strip()
-                        r_lines.append(f"  - [{itype} | Impact: {sev}] ({format_seconds_hms(float(r.get('timestamp_sec') if r.get('timestamp_sec') is not None else (r.get('source_timestamp_sec') or 0.0)))}) {desc}" + (f" (Mitigation: {mit})" if mit and mit.lower() != "none" else ""))
+                for r in r_dicts[:10]:
+                    itype = str(r.get("item_type") or r.get("type") or "risk").upper()
+                    sev = str(r.get("impact") or r.get("severity") or "Medium").strip()
+                    desc = str(r.get("description") or r.get("risk") or "").strip()
+                    mit = str(r.get("mitigation_or_resolution") or r.get("mitigation") or "").strip()
+                    r_lines.append(f"  - [{itype} | Impact: {sev}] ({format_seconds_hms(float(r.get('timestamp_sec') if r.get('timestamp_sec') is not None else (r.get('source_timestamp_sec') or 0.0)))}) {desc}" + (f" (Mitigation: {mit})" if mit and mit.lower() != "none" else ""))
                 if r_lines:
-                    parts.append("Risks & Blockers:\n" + "\n".join(r_lines))
+                    sec_map["risks"] = "Risks & Blockers:\n" + "\n".join(r_lines)
 
             oqs = mom.get("open_questions") or []
             if isinstance(oqs, list) and oqs:
+                oq_dicts = [q for q in oqs if isinstance(q, dict) and str(q.get("question") or "").strip()]
+                if ent_toks:
+                    oq_dicts.sort(key=lambda q: -_ent_rank(str(q.get("question") or "")))
                 oq_lines = []
-                for q in oqs[:10]:
-                    if isinstance(q, dict):
-                        cat = str(q.get("category") or "Open Question").strip()
-                        qtxt = str(q.get("question") or "").strip()
-                        by = str(q.get("asked_by") or "Speaker").strip()
-                        if qtxt:
-                            oq_lines.append(f"  - [{cat}] ({by}) {qtxt}")
+                for q in oq_dicts[:10]:
+                    cat = str(q.get("category") or "Open Question").strip()
+                    qtxt = str(q.get("question") or "").strip()
+                    by = str(q.get("asked_by") or "Speaker").strip()
+                    oq_lines.append(f"  - [{cat}] ({by}) {qtxt}")
                 if oq_lines:
-                    parts.append("Open Questions & Pending Confirmations:\n" + "\n".join(oq_lines))
+                    sec_map["open_questions"] = "Open Questions & Pending Confirmations:\n" + "\n".join(oq_lines)
+
+            # Order sections by intent so the highest-priority intelligence can never be clipped
+            if intent == QueryIntent.ACTION_ITEMS:
+                order = ("brief", "actions", "follow_ups", "detailed", "decisions", "risks", "open_questions")
+            elif intent == QueryIntent.DECISIONS:
+                order = ("brief", "decisions", "detailed", "actions", "follow_ups", "risks", "open_questions")
+            elif intent == QueryIntent.RISKS_AND_OPEN_ITEMS:
+                order = ("brief", "risks", "open_questions", "actions", "decisions", "detailed", "follow_ups")
+            else:
+                order = ("brief", "detailed", "actions", "decisions", "follow_ups", "risks", "open_questions")
+
+            parts: List[str] = [header_line]
+            for sec_k in order:
+                if sec_k in sec_map:
+                    parts.append(sec_map[sec_k])
 
             blocks.append("\n".join(parts))
 
@@ -2196,7 +2371,12 @@ class MeetingIntelligenceEngine:
             match_in = re.search(r"in (?:the )?([A-Za-z0-9_\- ]+?)(?: meeting|\?|$)", query, re.IGNORECASE)
             if match_in:
                 candidate = match_in.group(1).strip()
-                if candidate.lower() not in ("all", "any", "this", "recent", "past", "last", "latest", "last 3", "last 5", "past 3", "past 5"):
+                if candidate.lower() not in (
+                    "all", "any", "this", "recent", "past", "last", "latest",
+                    "last 3", "last 5", "past 3", "past 5",
+                    "detail", "details", "brief", "short", "general", "summary",
+                    "sandbox", "production", "english", "hindi", "bullet", "bullets", "table",
+                ):
                     scoped_title = candidate
 
         multi_n, _ = self._extract_scope_modifiers(query)
@@ -2215,7 +2395,14 @@ class MeetingIntelligenceEngine:
         elif any(cue in q_lower for cue in DECISION_CUES):
             intent = QueryIntent.DECISIONS
         elif any(cue in q_lower for cue in SUMMARY_CUES):
-            intent = QueryIntent.SUMMARY
+            # "Tell me about <specific entity>" is a focused Topic QA, whereas "Tell me about this meeting" is Summary.
+            raw_sum_words = re.findall(r"[A-Za-z0-9_\-]+", q_lower)
+            sum_entities = _extract_entity_tokens(raw_sum_words)
+            only_tell_me = (
+                "tell me about" in q_lower
+                and not any(c in q_lower for c in SUMMARY_CUES if c != "tell me about")
+            )
+            intent = QueryIntent.TOPIC_QA if (only_tell_me and sum_entities) else QueryIntent.SUMMARY
         elif any(w in q_lower for w in ("who said", "who spoke", "speaker", "speakers", "what did i say", "did amar say", "said about")):
             intent = QueryIntent.SPEAKER_QA
         elif any(w in q_lower for w in ("when", "timeline", "timestamp", "time", "date")):
@@ -2231,6 +2418,90 @@ class MeetingIntelligenceEngine:
 
         return intent, content_tokens, scoped_title
 
+    def _check_entity_presence_in_scope(
+        self,
+        *,
+        entity_tokens: List[str],
+        citations: List[Dict[str, Any]],
+        knowledge_items: List[Dict[str, Any]],
+        structured_ctx: str,
+        target_meeting_id: Optional[int],
+        scoped_meeting: Optional[Dict[str, Any]],
+        all_meetings: List[Dict[str, Any]],
+        allowed_ids: Optional[Set[int]] = None,
+    ) -> bool:
+        """Verify whether at least one specific entity token actually appears in the scoped meeting(s)."""
+        if not entity_tokens:
+            return True
+        cit_blob = " ".join(
+            f"{c.get('text') or ''} {c.get('speaker') or ''} {c.get('meeting_title') or ''}".lower()
+            for c in (citations or [])
+        )
+        know_blob = " ".join(
+            f"{k.get('title') or ''} {k.get('content') or ''}".lower()
+            for k in (knowledge_items or [])
+        )
+        combined = f"{cit_blob}\n{(structured_ctx or '').lower()}\n{know_blob}"
+        if any(_token_matches_text(tok, combined) for tok in entity_tokens):
+            return True
+
+        # Ground-truth fallback check against the scoped meeting(s)' raw transcript & summaries
+        # so an entity that WAS discussed in the recording is never falsely refused due to retrieval limits.
+        mids_to_check: List[int] = []
+        if target_meeting_id is not None:
+            mids_to_check = [int(target_meeting_id)]
+        elif scoped_meeting and scoped_meeting.get("id") is not None:
+            mids_to_check = [int(scoped_meeting["id"])]
+        elif allowed_ids is not None:
+            mids_to_check = sorted(int(x) for x in allowed_ids)[:12]
+        else:
+            mids_to_check = [int(m["id"]) for m in (all_meetings or [])[:12] if m.get("id") is not None]
+
+        get_segs = getattr(self.db, "get_meeting_segments", None)
+        for mid in mids_to_check:
+            m_obj = scoped_meeting if (scoped_meeting and scoped_meeting.get("id") == mid) else next(
+                (m for m in (all_meetings or []) if m.get("id") == mid), None
+            )
+            if m_obj:
+                meta_txt = " ".join(
+                    str(m_obj.get(f) or "")
+                    for f in ("title", "summary", "brief_summary", "detailed_summary", "topics")
+                ).lower()
+                if any(_token_matches_text(tok, meta_txt) for tok in entity_tokens):
+                    return True
+            if callable(get_segs):
+                try:
+                    segs = get_segs(mid) or []
+                    if segs:
+                        seg_blob = " ".join(
+                            f"{s.get('speaker') or ''} {s.get('text') or ''}" for s in segs
+                        ).lower()
+                        if any(_token_matches_text(tok, seg_blob) for tok in entity_tokens):
+                            return True
+                except Exception:
+                    pass
+        return False
+
+    def _retrieve_citations_with_knowledge(
+        self,
+        question: str,
+        tokens: List[str],
+        intent: QueryIntent,
+        target_meeting_id: Optional[int],
+        all_meetings: List[Dict[str, Any]],
+        meeting_ids: Optional[List[int]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Thread-safe wrapper returning (citations, retrieved_knowledge) for a single Ask VOX request."""
+        cits = self._retrieve_citations(
+            question=question,
+            tokens=tokens,
+            intent=intent,
+            target_meeting_id=target_meeting_id,
+            all_meetings=all_meetings,
+            meeting_ids=meeting_ids,
+        )
+        return cits, list(self._last_retrieved_knowledge)
+
     def _retrieve_citations(
         self,
         question: str,
@@ -2240,14 +2511,17 @@ class MeetingIntelligenceEngine:
         all_meetings: List[Dict[str, Any]],
         meeting_ids: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
-        """Multi-stage hybrid RAG + structured records retrieval across transcripts, decisions, actions, and knowledge."""
-        self._last_retrieved_knowledge = []
+        """Multi-stage hybrid RAG + entity-aware transcript context + structured records retrieval."""
+        local_knowledge: List[Dict[str, Any]] = []
+        self._last_retrieved_knowledge = local_knowledge
         raw_results: List[Dict[str, Any]] = []
         allowed_ids: Optional[set[int]] = (
             {int(x) for x in meeting_ids} if (target_meeting_id is None and meeting_ids is not None) else None
         )
         if allowed_ids is not None and not allowed_ids:
             return []
+
+        entity_tokens = _extract_entity_tokens(tokens)
 
         # 0. Hybrid FTS5 + BGE-Small-EN Vector RRF Search (when knowledge_store is attached)
         if self.knowledge_store is not None and hasattr(self.knowledge_store, "hybrid_search"):
@@ -2257,29 +2531,41 @@ class MeetingIntelligenceEngine:
                         question,
                         meeting_id=target_meeting_id,
                         meeting_ids=list(allowed_ids) if allowed_ids is not None else None,
-                        top_k=12,
+                        top_k=14,
                     )
                 except TypeError:
                     rag_hits, k_items = self.knowledge_store.hybrid_search(
                         question,
                         meeting_id=target_meeting_id,
-                        top_k=12,
+                        top_k=14,
                     )
-                self._last_retrieved_knowledge = list(k_items or [])
+                local_knowledge = list(k_items or [])
+                self._last_retrieved_knowledge = local_knowledge
                 for rh in rag_hits:
+                    ent_h = int(rh.get("entity_hits", 0) or 0)
+                    is_adj = bool(rh.get("is_adjacent_context", False))
+                    base_rel = 12.0 + float(rh.get("lexical_hits", 0)) * 3.0 + max(0.0, float(rh.get("semantic_sim", 0.0))) * 6.0
+                    if ent_h > 0:
+                        base_rel += 18.0 * ent_h
+                    elif is_adj:
+                        base_rel += 14.0
                     raw_results.append({
                         "meeting_id": rh.get("meeting_id"),
                         "meeting_title": rh.get("meeting_title", "Meeting"),
                         "meeting_date": rh.get("meeting_date", ""),
                         "start_time": rh.get("timestamp_sec", 0.0),
                         "timestamp_sec": rh.get("timestamp_sec", 0.0),
+                        "end_time_sec": rh.get("end_time_sec", 0.0),
                         "timestamp_formatted": rh.get("timestamp_formatted", ""),
                         "speaker": rh.get("speaker", "Meeting"),
                         "text": rh.get("text", ""),
                         "quote": rh.get("quote", rh.get("text", "")),
                         "source_type": "hybrid_rag",
                         "semantic_sim": float(rh.get("semantic_sim", 0.0)),
-                        "_relevance": 12.0 + float(rh.get("lexical_hits", 0)) * 3.0 + max(0.0, float(rh.get("semantic_sim", 0.0))) * 6.0,
+                        "lexical_hits": int(rh.get("lexical_hits", 0) or 0),
+                        "entity_hits": ent_h,
+                        "is_adjacent_context": is_adj,
+                        "_relevance": base_rel,
                     })
             except Exception as ks_exc:
                 logger.debug("Hybrid RAG search fallback to DB scan: %s", ks_exc)
@@ -2305,7 +2591,10 @@ class MeetingIntelligenceEngine:
         elif allowed_ids is not None:
             raw_results = [r for r in raw_results if r.get("meeting_id") in allowed_ids]
 
-        # 1. Intent-specific structured records retrieval
+        # 1. Intent-specific structured records retrieval.
+        # CRITICAL: When the user asks about a specific entity (e.g. 'action items for Skims'),
+        # only include action_items/decisions that match the entity so unrelated rows never crowd out
+        # real transcript evidence about that entity (all general items remain in structured_ctx).
         if intent == QueryIntent.ACTION_ITEMS:
             try:
                 db_actions = self.db.list_action_items(
@@ -2315,15 +2604,20 @@ class MeetingIntelligenceEngine:
             except TypeError:
                 db_actions = self.db.list_action_items(target_meeting_id)
             for act in db_actions:
+                act_txt = str(act.get("description") or "")
+                act_hay = f"{act_txt} {act.get('owner') or ''}".lower()
+                ent_match = (not entity_tokens) or any(_token_matches_text(t, act_hay) for t in entity_tokens)
+                if not ent_match:
+                    continue
                 raw_results.append({
                     "meeting_id": act.get("meeting_id"),
                     "meeting_title": act.get("meeting_title", "Meeting"),
                     "meeting_date": act.get("created_at", ""),
                     "start_time": act.get("timestamp_sec", 0.0),
                     "speaker": f"Action Item ({act.get('owner', 'Unassigned')})",
-                    "text": act.get("description", ""),
+                    "text": act_txt,
                     "source_type": "action_item",
-                    "_relevance": 10.0,
+                    "_relevance": 14.0 if entity_tokens else 10.0,
                 })
 
         if intent == QueryIntent.DECISIONS:
@@ -2335,55 +2629,91 @@ class MeetingIntelligenceEngine:
             except TypeError:
                 db_decisions = self.db.list_decisions(target_meeting_id)
             for dec in db_decisions:
+                dec_txt = str(dec.get("decision") or "")
+                dec_hay = f"{dec_txt} {dec.get('rationale') or ''}".lower()
+                ent_match = (not entity_tokens) or any(_token_matches_text(t, dec_hay) for t in entity_tokens)
+                if not ent_match:
+                    continue
                 raw_results.append({
                     "meeting_id": dec.get("meeting_id"),
                     "meeting_title": dec.get("meeting_title", "Meeting"),
                     "meeting_date": dec.get("created_at", ""),
                     "start_time": dec.get("timestamp_sec", 0.0),
                     "speaker": "Decision",
-                    "text": dec.get("decision", ""),
+                    "text": dec_txt,
                     "source_type": "decision",
-                    "_relevance": 10.0,
+                    "_relevance": 14.0 if entity_tokens else 10.0,
                 })
 
-        # 2. If specific tokens didn't return enough results, check segments for token overlap
-        if len(raw_results) < 3 and tokens:
+        # 2. Entity-aware direct transcript scan WITH adjacent follow-through window:
+        # Runs whenever entity_tokens lack >= 3 direct matches OR overall raw_results < 3,
+        # ensuring unindexed meetings & pronoun-continued discussions are ALWAYS captured!
+        entity_raw_hits = (
+            sum(
+                1 for r in raw_results
+                if any(_token_matches_text(t, str(r.get("text") or "").lower()) for t in entity_tokens)
+            )
+            if entity_tokens
+            else len(raw_results)
+        )
+        if (entity_tokens and entity_raw_hits < 3) or (len(raw_results) < 3 and tokens):
             meetings_to_scan = (
                 [m for m in all_meetings if m.get("id") == target_meeting_id]
-                if target_meeting_id
-                else all_meetings[:100]
+                if target_meeting_id is not None
+                else all_meetings[:50]
             )
+            scan_toks = entity_tokens if entity_tokens else tokens
             for m in meetings_to_scan:
                 m_id = m.get("id")
-                m_title = m.get("title", "Meeting")
+                m_title = _safe_human_meeting_title(m)
                 m_date = m.get("created_at", "")
-                segments = getattr(self.db, "get_meeting_segments", lambda mid: [])(m_id)
-                for s in segments:
-                    s_text = s.get("text", "")
+                segments = list(getattr(self.db, "get_meeting_segments", lambda mid: [])(m_id) or [])
+                matched_indices: List[int] = []
+                for idx_s, s in enumerate(segments):
+                    s_text = str(s.get("text") or "")
                     s_lower = s_text.lower()
-                    # Check token overlap
-                    score = sum(1 for t in tokens if t in s_lower)
+                    score = sum(1 for t in scan_toks if _token_matches_text(t, s_lower))
                     if score > 0:
+                        matched_indices.append(idx_s)
+                        # Pack surrounding ±1..+3 segments as a cohesive contextual window so follow-up commitments stay intact
+                        win_start = max(0, idx_s - 1)
+                        win_end = min(len(segments), idx_s + 4)
+                        win_lines = []
+                        win_spks: List[str] = []
+                        for ws in segments[win_start:win_end]:
+                            wt = str(ws.get("text") or "").strip()
+                            if not wt:
+                                continue
+                            wsp = str(ws.get("speaker") or "Speaker").strip()
+                            if wsp and wsp not in win_spks:
+                                win_spks.append(wsp)
+                            w_sec = int(float(ws.get("start_time") or 0.0))
+                            win_lines.append(f"[{w_sec // 60:02d}:{w_sec % 60:02d}|{wsp}] {wt}")
+                        packed_txt = "\n".join(win_lines) if win_lines else s_text
                         raw_results.append({
                             "meeting_id": m_id,
                             "meeting_title": m_title,
                             "meeting_date": m_date,
                             "start_time": s.get("start_time", 0.0),
-                            "speaker": s.get("speaker", "Speaker"),
-                            "text": s_text,
+                            "speaker": " / ".join(win_spks[:4]) or s.get("speaker", "Speaker"),
+                            "speakers": win_spks[:4],
+                            "text": packed_txt,
+                            "quote": packed_txt,
                             "source_type": "transcript",
-                            "_relevance": score,
+                            "entity_hits": score if entity_tokens else 0,
+                            "_relevance": 12.0 + float(score) * 8.0,
                         })
 
-        # 3. If still empty and meeting was explicitly scoped, pull top transcript segments
-        if len(raw_results) < 3 and target_meeting_id:
+        # 3. If still empty and meeting was explicitly scoped on a broad/non-entity query, pull top transcript segments
+        allow_generic_opening_fallback = (not entity_tokens) or (intent in _BROAD_DELIVERABLE_INTENTS)
+        if len(raw_results) < 3 and target_meeting_id is not None and allow_generic_opening_fallback:
             target_m = next((m for m in all_meetings if m.get("id") == target_meeting_id), None)
             if target_m:
                 m_id = target_m.get("id")
-                m_title = target_m.get("title", "Meeting")
+                m_title = _safe_human_meeting_title(target_m)
                 m_date = target_m.get("created_at", "")
                 segments = getattr(self.db, "get_meeting_segments", lambda mid: [])(m_id)
-                for s in segments[:8]:
+                for s in (segments or [])[:8]:
                     raw_results.append({
                         "meeting_id": m_id,
                         "meeting_title": m_title,
@@ -2395,40 +2725,68 @@ class MeetingIntelligenceEngine:
                         "_relevance": 5.0,
                     })
 
-        # Rank and deduplicate
+        # Rank and deduplicate (dropping redundant raw transcript segments already covered by a hybrid_rag chunk)
+        rag_windows: List[Tuple[Any, float, float]] = []
+        for r in raw_results:
+            if r.get("source_type") == "hybrid_rag":
+                st_r = float(r.get("timestamp_sec") or r.get("start_time") or 0.0)
+                et_r = float(r.get("end_time_sec") or (st_r + 75.0))
+                rag_windows.append((r.get("meeting_id"), st_r, et_r))
+
         scored: List[Tuple[float, Dict[str, Any]]] = []
         seen = set()
-        q_lower = question.lower()
 
         for r in raw_results:
-            key = (r.get("meeting_id"), round(float(r.get("start_time", 0.0)), 1), r.get("text", "")[:35])
+            txt_clean = str(r.get("text") or "")
+            st_val = float(r.get("timestamp_sec") or r.get("start_time") or 0.0)
+            if r.get("source_type") == "transcript" and rag_windows:
+                rmid = r.get("meeting_id")
+                if any(wmid == rmid and (wst - 1.0) <= st_val <= (wet + 1.0) for wmid, wst, wet in rag_windows):
+                    continue
+            key = (r.get("meeting_id"), round(st_val, 1), txt_clean[:35])
             if key in seen:
                 continue
             seen.add(key)
 
-            text = r.get("text", "")
-            t_lower = text.lower()
+            t_lower = txt_clean.lower()
             score = float(r.get("_relevance") or 0.0) * 0.4 + max(0.0, float(r.get("semantic_sim") or 0.0)) * 8.0
 
             # Exact phrase match boost
             if len(tokens) > 1 and " ".join(tokens) in t_lower:
                 score += 12.0
 
-            # Token overlap score
+            # Strong entity token boost so specific subjects ('Skims') always rank first
+            ent_matches = sum(1 for t in entity_tokens if _token_matches_text(t, t_lower)) if entity_tokens else 0
+            if ent_matches > 0:
+                score += 16.0 * ent_matches
+            elif r.get("is_adjacent_context"):
+                score += 13.5
+
+            # General token overlap score
             for t in tokens:
-                if t in t_lower:
-                    score += 3.0
+                if t not in entity_tokens and t in t_lower:
+                    score += 1.5
 
-            # Source type intent boost
+            # Source type intent boost (only boost action_item/decision when entity matches or query has no entity filter)
             stype = r.get("source_type", "transcript")
-            if intent == QueryIntent.DECISIONS and stype == "decision":
+            if intent == QueryIntent.DECISIONS and stype == "decision" and (not entity_tokens or ent_matches > 0):
                 score += 8.0
-            elif intent == QueryIntent.ACTION_ITEMS and stype == "action_item":
+            elif intent == QueryIntent.ACTION_ITEMS and stype == "action_item" and (not entity_tokens or ent_matches > 0):
                 score += 8.0
 
-            # Question overlap
-            if any(cue in t_lower for cue in ("agreed", "decided", "will", "need to", "action", "check")):
-                score += 2.0
+            # Commitment / resolution cue boost (helps action-item & decision follow-through chunks rank at the top!)
+            commit_cues = (
+                "agreed", "decided", "will ", "need to", "have to", "action",
+                "reconfig", "redoing", "should be done", "follow up", "email",
+                "emailed", "today", "tomorrow", "priority", "working on it",
+                "date from", "asked him", "attributes", "next step",
+            )
+            cue_hits = sum(1 for cue in commit_cues if cue in t_lower)
+            if cue_hits > 0:
+                if intent in (QueryIntent.ACTION_ITEMS, QueryIntent.DECISIONS, QueryIntent.RISKS_AND_OPEN_ITEMS):
+                    score += min(12.0, cue_hits * 2.5)
+                else:
+                    score += min(4.0, cue_hits * 1.0)
 
             scored.append((score, r))
 
@@ -2438,8 +2796,31 @@ class MeetingIntelligenceEngine:
         elif allowed_ids is not None:
             scored = [item for item in scored if item[1].get("meeting_id") in allowed_ids]
 
+        # Keep strict relevance order here! Chronological sorting happens AFTER max_citations slicing in llm_engine.
+        # Also deduplicate heavily overlapping adjacent RAG windows (>50% time overlap) so higher-signal chunks win slots.
         scored.sort(key=lambda x: x[0], reverse=True)
-        top_cits = [dict(item) for _, item in scored[:12]]
+        top_cits: List[Dict[str, Any]] = []
+        picked_windows: List[Tuple[Any, float, float]] = []
+        for _, item in scored:
+            if len(top_cits) >= 12:
+                break
+            if item.get("source_type") == "hybrid_rag":
+                imid = item.get("meeting_id")
+                ist = float(item.get("timestamp_sec") or item.get("start_time") or 0.0)
+                iet = float(item.get("end_time_sec") or (ist + 60.0))
+                idur = max(1.0, iet - ist)
+                is_heavy_dup = False
+                for pmid, pst, pet in picked_windows:
+                    if pmid == imid:
+                        ov = min(iet, pet) - max(ist, pst)
+                        if ov > 0 and (ov / idur) >= 0.50:
+                            is_heavy_dup = True
+                            break
+                if is_heavy_dup:
+                    continue
+                picked_windows.append((imid, ist, iet))
+            top_cits.append(dict(item))
+
         alias_cache: Dict[int, Dict[str, str]] = {}
         for cit in top_cits:
             cmid = cit.get("meeting_id")
@@ -2479,6 +2860,9 @@ class MeetingIntelligenceEngine:
         allowed_ids: Optional[Set[int]] = None,
         local_user_name: str = "",
         self_only: bool = False,
+        retrieved_knowledge: Optional[List[Dict[str, Any]]] = None,
+        is_followup_turn: bool = False,
+        skip_llm: bool = False,
     ) -> Tuple[str, List[str]]:
         """Synthesize rich, structured markdown answer based on intent and retrieved evidence."""
         # Find scoped meeting details if explicitly targeted
@@ -2490,6 +2874,9 @@ class MeetingIntelligenceEngine:
             if scoped_meeting is None:
                 scoped_meeting = self.db.get_meeting(target_meeting_id)
 
+        entity_tokens = _extract_entity_tokens(tokens)
+        k_items = list(retrieved_knowledge) if retrieved_knowledge is not None else list(self._last_retrieved_knowledge or [])
+
         structured_ctx = self._build_structured_context_for_scope(
             target_meeting_id=target_meeting_id,
             scoped_meeting=scoped_meeting,
@@ -2497,6 +2884,8 @@ class MeetingIntelligenceEngine:
             allowed_ids=allowed_ids,
             local_user_name=local_user_name,
             self_only=self_only,
+            intent=intent,
+            entity_tokens=entity_tokens,
         )
 
         # Strict Negative-Trap guard for specific factual/topic queries with zero lexical/semantic overlap
@@ -2513,7 +2902,7 @@ class MeetingIntelligenceEngine:
             if scoped_meeting or target_meeting_id is not None:
                 target_title = _safe_human_meeting_title(scoped_meeting)
                 ans = (
-                    f"I checked **{target_title}**, and it doesn't look like **\"{question}\"** came up in the recording.\n\n"
+                    f"I checked **{target_title}**, and **\"{question}\"** was not discussed in the recording.\n\n"
                     "Try asking with a broader keyword, or I can give you a quick summary of what was covered."
                 )
                 return ans, [
@@ -2523,7 +2912,7 @@ class MeetingIntelligenceEngine:
                 ]
 
             ans = (
-                f"I searched your scoped meetings, and I didn't find any mention of **\"{question}\"**.\n\n"
+                f"I searched your scoped meetings, and **\"{question}\"** was not discussed.\n\n"
                 "Try a broader keyword or ask me to recap your recent calls."
             )
             return ans, [
@@ -2532,55 +2921,43 @@ class MeetingIntelligenceEngine:
                 "Summarize key decisions",
             ]
 
-        generic_intent_tokens = {
-            "decision", "decisions", "decide", "decided", "action", "actions", "item", "items",
-            "summary", "summarize", "recap", "overview", "risk", "risks", "blocker", "blockers",
-            "question", "questions", "meeting", "meetings", "last", "recent", "only", "mine",
-            "notes", "note", "email", "follow", "customer", "share", "list", "show", "give",
-            "discussed", "pending", "unresolved", "open",
-        }
-        entity_tokens = [t for t in tokens if t not in generic_intent_tokens]
-        broad_only_intents = {
-            QueryIntent.SUMMARY,
-            QueryIntent.CUSTOMER_NOTES,
-            QueryIntent.FOLLOW_UP_EMAIL,
-            QueryIntent.MULTI_MEETING_RECAP,
-        }
-        if entity_tokens and intent not in broad_only_intents:
-            cit_blob = " ".join((c.get("text") or "").lower() for c in citations)
-            ctx_l = structured_ctx.lower()
-            know_blob = " ".join(
-                f"{k.get('title', '')} {k.get('content', '')}".lower()
-                for k in (self._last_retrieved_knowledge or [])
+        if entity_tokens and not is_followup_turn and intent not in _BROAD_DELIVERABLE_INTENTS:
+            entity_present = self._check_entity_presence_in_scope(
+                entity_tokens=entity_tokens,
+                citations=citations,
+                knowledge_items=k_items,
+                structured_ctx=structured_ctx,
+                target_meeting_id=target_meeting_id,
+                scoped_meeting=scoped_meeting,
+                all_meetings=all_meetings,
+                allowed_ids=allowed_ids,
             )
-            combined_blob = f"{cit_blob} {ctx_l} {know_blob}"
-            entity_hits = sum(1 for t in entity_tokens if t in combined_blob)
-            if entity_hits == 0:
+            if not entity_present:
                 return (
-                    f"It doesn't look like **\"{question}\"** was discussed in the selected meeting(s).\n\n"
+                    f"I checked the selected meeting(s), and **\"{question}\"** was not discussed.\n\n"
                     "Try asking with a slightly broader term, or ask me for a quick summary of what was covered."
                 ), [
                     "Summarize key decisions",
                     "List open action items",
                 ]
 
-        if tokens and intent not in structured_intents:
+        if tokens and not is_followup_turn and intent not in structured_intents:
             top_lex = max((int(c.get("lexical_hits", 0)) for c in citations), default=0) if (citations and "lexical_hits" in citations[0]) else (
-                sum(1 for t in tokens if any(t in (c.get("text") or "").lower() for c in citations))
+                sum(1 for t in tokens if any(_token_matches_text(t, (c.get("text") or "").lower()) for c in citations))
             )
             top_sim = max((float(c.get("semantic_sim", 0.0)) for c in citations), default=0.0)
             ctx_l = structured_ctx.lower()
-            struct_hits = sum(1 for t in tokens if t in ctx_l)
-            if top_lex == 0 and struct_hits == 0 and top_sim < 0.25 and not self._last_retrieved_knowledge:
+            struct_hits = sum(1 for t in tokens if _token_matches_text(t, ctx_l))
+            if top_lex == 0 and struct_hits == 0 and top_sim < 0.25 and not k_items:
                 return (
-                    f"I didn't see **\"{question}\"** mentioned in the selected meeting(s).\n\n"
+                    f"I didn't see **\"{question}\"** discussed in the selected meeting(s).\n\n"
                     "Would you like a recap of the main topics or open action items instead?"
                 ), [
                     "Summarize key decisions",
                     "List open action items",
                 ]
 
-        if self.llm_engine and getattr(self.llm_engine, "is_available", lambda: False)() and (citations or self._last_retrieved_knowledge or structured_ctx):
+        if not skip_llm and self.llm_engine and getattr(self.llm_engine, "is_available", lambda: False)() and (citations or k_items or structured_ctx):
             try:
                 scoped_title = scoped_meeting.get("title") if scoped_meeting else None
                 try:
@@ -2588,7 +2965,7 @@ class MeetingIntelligenceEngine:
                         question=question,
                         citations=citations,
                         context_meeting_title=scoped_title,
-                        knowledge_items=self._last_retrieved_knowledge,
+                        knowledge_items=k_items,
                         conversation_history=conversation_history,
                         answer_depth=answer_depth,
                         structured_context=structured_ctx,
@@ -2601,7 +2978,7 @@ class MeetingIntelligenceEngine:
                             question=question,
                             citations=citations,
                             context_meeting_title=scoped_title,
-                            knowledge_items=self._last_retrieved_knowledge,
+                            knowledge_items=k_items,
                             conversation_history=conversation_history,
                             answer_depth=answer_depth,
                         )
@@ -2649,13 +3026,20 @@ class MeetingIntelligenceEngine:
                 target_meeting_id=target_meeting_id,
                 self_only=self_only,
                 local_user_name=local_user_name,
+                entity_tokens=entity_tokens,
             )
 
         # -------------------------------------------------------------
         # INTENT: DECISIONS
         # -------------------------------------------------------------
         if intent == QueryIntent.DECISIONS:
-            return self._synthesize_decisions(citations, scoped_meeting, all_meetings, target_meeting_id=target_meeting_id)
+            return self._synthesize_decisions(
+                citations,
+                scoped_meeting,
+                all_meetings,
+                target_meeting_id=target_meeting_id,
+                entity_tokens=entity_tokens,
+            )
 
         # -------------------------------------------------------------
         # INTENT: SUMMARY & OVERVIEW
@@ -2866,7 +3250,7 @@ class MeetingIntelligenceEngine:
         collected_actions: List[Tuple[str, Dict[str, Any]]] = []
         for m in all_meetings:
             mid = m.get("id")
-            title = str(m.get("title") or f"Meeting #{mid}").strip()
+            title = _safe_human_meeting_title(m)
             date_s = str(m.get("created_at") or "").split()[0] or "Recent"
             dur = format_seconds_hms(float(m.get("duration_sec") or 0.0))
             brief = str(m.get("summary") or "").strip().splitlines()[0] if m.get("summary") else ""
@@ -2911,11 +3295,18 @@ class MeetingIntelligenceEngine:
         target_meeting_id: Optional[int] = None,
         self_only: bool = False,
         local_user_name: str = "",
+        entity_tokens: Optional[List[str]] = None,
     ) -> Tuple[str, List[str]]:
-        """Synthesize action items from structured table and transcript obligation cues."""
+        """Synthesize action items from structured table and transcript obligation cues (entity-aware)."""
         lines = []
-        meeting_name = scoped_meeting.get("title", f"Meeting #{target_meeting_id}") if (scoped_meeting or target_meeting_id) else "Across Meetings"
-        lines.append(f"### Action Items & Next Steps ({meeting_name})\n")
+        ent_toks = list(entity_tokens or [])
+        meeting_name = (
+            _safe_human_meeting_title(scoped_meeting)
+            if scoped_meeting
+            else (_safe_human_meeting_title(self.db.get_meeting(target_meeting_id)) if target_meeting_id is not None else "Across Meetings")
+        )
+        topic_hdr = f" — {' '.join(t.title() for t in ent_toks[:3])}" if ent_toks else ""
+        lines.append(f"### Action Items & Next Steps ({meeting_name}{topic_hdr})\n")
 
         # 1. Look for explicit action items from DB
         explicit_actions = []
@@ -2938,6 +3329,12 @@ class MeetingIntelligenceEngine:
                 )
             ]
 
+        if ent_toks and explicit_actions:
+            explicit_actions = [
+                a for a in explicit_actions
+                if any(_token_matches_text(t, f"{a.get('description', '')} {a.get('owner', '')}".lower()) for t in ent_toks)
+            ]
+
         if explicit_actions:
             lines.append("**Explicit Action Items:**\n")
             for act in explicit_actions:
@@ -2948,29 +3345,34 @@ class MeetingIntelligenceEngine:
                 lines.append(f"- [ ] **{owner}**: {desc}{due_str}")
             lines.append("")
         else:
-            # 2. Extract implicit action items from spoken cues ("need to", "let me check", "will", "must")
+            # 2. Extract implicit action items & spoken next steps from matched transcript excerpts
             spoken_tasks = []
+            commit_cues = (
+                "let me", "need to", "have to", "check", "will", "going to", "redoing",
+                "reconfig", "should be done", "follow up", "email", "update", "restore", "send", "add",
+            )
             for c in citations:
-                txt = c.get("text", "")
+                txt = str(c.get("text") or "").strip()
                 txt_lower = txt.lower()
-                if any(cue in txt_lower for cue in ("let me", "need to", "have to", "check", "will", "going to", "practice")):
+                if any(cue in txt_lower for cue in commit_cues):
                     spk = c.get("speaker", "Speaker")
-                    t_str = format_seconds_hms(float(c.get("start_time", 0.0)))
+                    t_str = format_seconds_hms(float(c.get("start_time", 0.0) or 0.0))
                     m_title = c.get("meeting_title", "Meeting")
                     spoken_tasks.append((spk, txt, t_str, m_title))
 
             if spoken_tasks:
-                lines.append("**Extracted Commitments & Next Steps:**\n")
+                lines.append("**Commitments & Next Steps Mentioned in Discussion:**\n")
                 for spk, txt, _t_str, m_title in spoken_tasks[:5]:
-                    lines.append(f"- [ ] **{spk}** (*{m_title}*): \"{txt}\"")
+                    snippet = txt if len(txt) <= 320 else txt[:317].rstrip() + "..."
+                    lines.append(f"- [ ] **{spk}** (*{m_title}*): {snippet}")
                 lines.append("")
             else:
-                lines.append("No explicit pending action items or tasks were detected in these recorded sessions.\n")
+                lines.append("No explicit pending action items or tasks were detected for this scope.\n")
 
         suggestions = [
             f"What decisions were made in {meeting_name}?",
             f"Summarize key discussions in {meeting_name}",
-            "Who were the active speakers?"
+            "Were there any risks or blockers mentioned?",
         ]
         return "\n".join(lines), suggestions
 
@@ -2980,11 +3382,17 @@ class MeetingIntelligenceEngine:
         scoped_meeting: Optional[Dict[str, Any]],
         all_meetings: List[Dict[str, Any]],
         target_meeting_id: Optional[int] = None,
+        entity_tokens: Optional[List[str]] = None,
     ) -> Tuple[str, List[str]]:
         """Synthesize decisions from structured table and transcript agreement cues."""
         lines = []
-        meeting_name = scoped_meeting.get("title", f"Meeting #{target_meeting_id}") if (scoped_meeting or target_meeting_id) else "Across Meetings"
-        lines.append(f"### ⚖️ Key Decisions & Agreed Outcomes ({meeting_name})\n")
+        ent_toks = list(entity_tokens or [])
+        meeting_name = (
+            _safe_human_meeting_title(scoped_meeting)
+            if scoped_meeting
+            else (_safe_human_meeting_title(self.db.get_meeting(target_meeting_id)) if target_meeting_id is not None else "Across Meetings")
+        )
+        lines.append(f"### Key Decisions & Agreed Outcomes ({meeting_name})\n")
 
         # 1. Check explicit decisions in DB
         explicit_decisions = []
@@ -2995,6 +3403,14 @@ class MeetingIntelligenceEngine:
         else:
             for m in all_meetings[:3]:
                 explicit_decisions.extend(self.db.list_decisions(m.get("id")))
+
+        if ent_toks and explicit_decisions:
+            matched_decs = [
+                d for d in explicit_decisions
+                if any(_token_matches_text(t, f"{d.get('decision', '')} {d.get('rationale', '')}".lower()) for t in ent_toks)
+            ]
+            if matched_decs:
+                explicit_decisions = matched_decs
 
         if explicit_decisions:
             lines.append("**Documented Decisions:**\n")

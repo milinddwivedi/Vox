@@ -453,12 +453,26 @@ class LocalKnowledgeStore:
             "what", "when", "where", "which", "about", "were", "with", "from", "that", "this",
             "have", "does", "did", "said", "talked", "the", "and", "for", "are", "was", "our",
             "you", "your", "can", "all", "not", "but", "how", "why", "who", "any", "has", "had",
+            "been", "being", "will", "would", "could", "should", "there", "their", "they", "them",
+            "into", "over", "under", "then", "also", "just", "please", "tell", "give", "show",
+            "list", "meeting", "meetings",
+        }
+        _intent_generic = {
+            "action", "actions", "item", "items", "task", "tasks", "todo", "todos",
+            "decision", "decisions", "decide", "decided", "summary", "summarize", "recap",
+            "overview", "highlights", "brief", "notes", "note", "next", "step", "steps",
+            "risk", "risks", "blocker", "blockers", "open", "question", "questions",
+            "email", "draft", "write", "follow", "followup", "owner", "owners", "assigned",
+            "deadline", "deadlines", "timeline", "recent", "latest", "last", "past",
+            "discussed", "discussion", "explain", "compare", "pending", "unresolved",
         }
         q_tokens = {
             w.lower()
             for w in re.findall(r"[^\W_]{2,}", q, re.UNICODE)
             if w.lower() not in _query_stopwords
         }
+        entity_tokens = {w for w in q_tokens if w not in _intent_generic}
+        generic_q_tokens = q_tokens - entity_tokens
 
         # 1. BM25 / FTS5 lexical candidates (push allowed_ids straight into SQL when supported)
         allowed_list = list(allowed_ids) if allowed_ids is not None else None
@@ -516,13 +530,56 @@ class LocalKnowledgeStore:
         for rank, (cid, sim) in enumerate(vec_hits, 1):
             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (50.0 + rank)) + max(0.0, sim) * 0.02
 
-        # Include lexical exact token overlap (word-boundary safe) if FTS yielded few hits
-        tok_pats = [re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)") for tok in q_tokens]
+        # Include lexical exact token overlap (entity tokens heavily weighted so rare subjects beat generic words)
+        def _build_tok_pat(tok: str) -> re.Pattern:
+            # Allow simple plural/singular variation (e.g. skim <-> skims) for entity words >= 4 chars
+            if len(tok) >= 4 and tok.endswith("s") and not tok.endswith("ss"):
+                stem = re.escape(tok[:-1])
+                return re.compile(rf"(?<!\w){stem}s?(?!\w)")
+            return re.compile(rf"(?<!\w){re.escape(tok)}s?(?!\w)" if len(tok) >= 4 else rf"(?<!\w){re.escape(tok)}(?!\w)")
+
+        entity_pats = [_build_tok_pat(tok) for tok in entity_tokens]
+        gen_pats = [re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)") for tok in generic_q_tokens]
+        tok_pats = entity_pats + gen_pats
+        entity_matched_cids: List[int] = []
         for cid, row in chunk_by_id.items():
             txt_low = str(row.get("text") or "").lower()
-            ov = sum(1 for pat in tok_pats if pat.search(txt_low)) if tok_pats else 0
-            if ov > 0:
-                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 0.015 * ov
+            ent_ov = sum(1 for pat in entity_pats if pat.search(txt_low)) if entity_pats else 0
+            gen_ov = sum(1 for pat in gen_pats if pat.search(txt_low)) if gen_pats else 0
+            if ent_ov > 0:
+                entity_matched_cids.append(cid)
+                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 0.055 * ent_ov + 0.008 * gen_ov
+            elif gen_ov > 0:
+                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 0.010 * gen_ov
+
+        # Adjacent Conversation Context Window Expansion:
+        # In real meetings, speakers name an entity ('Skims') in chunk N and then assign action items /
+        # next steps in chunks N+1 / N+2 using pronouns ('it', 'him', 'Robert'). Boost immediately
+        # following chronological chunks in the same meeting so follow-through commitments are never lost!
+        adjacent_boost_cids: set[int] = set()
+        if entity_matched_cids and all_chunks:
+            chunks_by_meeting: Dict[int, List[Dict[str, Any]]] = {}
+            for row in all_chunks:
+                chunks_by_meeting.setdefault(int(row.get("meeting_id") or 0), []).append(row)
+            for mid_k, m_rows in chunks_by_meeting.items():
+                m_rows.sort(key=lambda r: (float(r.get("start_time") or 0.0), int(r.get("id") or 0)))
+                idx_by_cid = {int(r["id"]): idx for idx, r in enumerate(m_rows)}
+                for m_cid in entity_matched_cids:
+                    pos = idx_by_cid.get(m_cid)
+                    if pos is None:
+                        continue
+                    parent_score = rrf_scores.get(m_cid, 0.04)
+                    # Include next 1-2 chronological chunks (e.g. +90-180s follow-up discussion)
+                    for offset, weight in ((1, 0.78), (2, 0.52)):
+                        nxt_pos = pos + offset
+                        if 0 <= nxt_pos < len(m_rows):
+                            nxt_row = m_rows[nxt_pos]
+                            nxt_cid = int(nxt_row["id"])
+                            if nxt_cid not in entity_matched_cids:
+                                gap_s = float(nxt_row.get("start_time") or 0.0) - float(m_rows[pos].get("end_time") or m_rows[pos].get("start_time") or 0.0)
+                                if gap_s <= 210.0:
+                                    adjacent_boost_cids.add(nxt_cid)
+                                    rrf_scores[nxt_cid] = max(rrf_scores.get(nxt_cid, 0.0), parent_score * weight)
 
         ranked_cids = sorted(rrf_scores.keys(), key=lambda cid: -rrf_scores[cid])
 
@@ -553,6 +610,7 @@ class LocalKnowledgeStore:
             txt = str(row.get("text") or "")
             txt, spks = self._apply_aliases_to_chunk_text(txt, [str(s) for s in spks], aliases)
             txt_low = txt.lower()
+            ent_hits = sum(1 for pat in entity_pats if pat.search(txt_low)) if entity_pats else 0
             lex_hits = sum(1 for pat in tok_pats if pat.search(txt_low)) if tok_pats else 0
             sim_val = float(vec_sim_map.get(cid, 0.0))
 
@@ -572,6 +630,8 @@ class LocalKnowledgeStore:
                     "rrf_score": round(rrf_scores[cid], 5),
                     "semantic_sim": round(sim_val, 4),
                     "lexical_hits": lex_hits,
+                    "entity_hits": ent_hits,
+                    "is_adjacent_context": cid in adjacent_boost_cids,
                     "source": "hybrid_rag",
                 }
             )
@@ -597,8 +657,10 @@ class LocalKnowledgeStore:
             scored_k: List[Tuple[float, Dict[str, Any]]] = []
             for ki in all_k:
                 hay = f"{ki.get('title', '')} {ki.get('content', '')}".lower()
-                hits = sum(1 for tok in q_tokens if tok in hay)
-                if hits > 0:
+                ent_h = sum(1 for pat in entity_pats if pat.search(hay)) if entity_pats else 0
+                gen_h = sum(1 for tok in q_tokens if tok in hay)
+                score_k = float(ent_h) * 3.0 + float(gen_h)
+                if score_k > 0:
                     ki_copy = dict(ki)
                     for src in ki_copy.get("sources") or []:
                         smid = src.get("meeting_id")
@@ -608,7 +670,7 @@ class LocalKnowledgeStore:
                             sp = str(src.get("speaker") or "")
                             if sp in alias_cache[int(smid)]:
                                 src["speaker"] = alias_cache[int(smid)][sp]
-                    scored_k.append((float(hits), ki_copy))
+                    scored_k.append((score_k, ki_copy))
             scored_k.sort(key=lambda kv: -kv[0])
             matched_knowledge = [kv[1] for kv in scored_k[:8]]
 

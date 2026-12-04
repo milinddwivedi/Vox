@@ -2986,9 +2986,21 @@ class LocalDatabase:
             "so", "than", "too", "very", "say", "said", "saying", "says", "tell", "discuss",
             "discussed", "regarding", "meeting", "meetings", "we", "i", "you", "they", "he", "she"
         }
+        intent_fillers = {
+            "action", "actions", "item", "items", "task", "tasks", "todo", "todos",
+            "decision", "decisions", "decide", "decided", "summary", "summarize",
+            "recap", "overview", "highlights", "brief", "briefing", "notes", "note",
+            "list", "show", "give", "please", "draft", "write", "email", "follow",
+            "followup", "next", "step", "steps", "risk", "risks", "blocker", "blockers",
+            "open", "question", "questions", "pending", "owner", "owners", "assigned",
+            "deadline", "deadlines", "timeline", "explain", "recent", "latest", "last",
+        }
         all_tokens = [t.strip().lower() for t in re.split(r"[^\w\-]+", query.strip()) if len(t.strip()) > 1]
         content_tokens = [t for t in all_tokens if t not in stopwords]
-        tokens = content_tokens if content_tokens else all_tokens
+        entity_tokens = [t for t in content_tokens if t not in intent_fillers]
+        # Prioritize rare/specific entity tokens first so generic words ('action','items') never crowd out subjects ('skims')
+        tokens = (entity_tokens + [t for t in content_tokens if t not in entity_tokens]) if entity_tokens else (content_tokens or all_tokens)
+        search_tokens = entity_tokens if entity_tokens else tokens
 
         results: List[Dict[str, Any]] = []
         with self._read_connect() as conn:
@@ -2998,7 +3010,7 @@ class LocalDatabase:
             mtg_scope, mtg_params = _scope_sql("m.id")
 
             # 1. Search transcript segments for direct spoken quotes
-            for token in tokens[:6]:
+            for token in search_tokens[:6]:
                 pattern = f"%{token}%"
                 rows = conn.execute(
                     f"""
@@ -3007,7 +3019,7 @@ class LocalDatabase:
                     FROM transcript_segments s
                     JOIN meetings m ON s.meeting_id = m.id
                     WHERE s.text LIKE ?{seg_scope}
-                    ORDER BY s.id DESC LIMIT ?
+                    ORDER BY s.start_time ASC LIMIT ?
                     """,
                     tuple([pattern, *seg_params, limit]),
                 ).fetchall()
@@ -3017,7 +3029,7 @@ class LocalDatabase:
                     results.append(item)
 
             # 2. Search decisions
-            for token in tokens[:4]:
+            for token in search_tokens[:4]:
                 pattern = f"%{token}%"
                 d_rows = conn.execute(
                     f"""
@@ -3036,7 +3048,7 @@ class LocalDatabase:
                     results.append(item)
 
             # 3. Search action items
-            for token in tokens[:4]:
+            for token in search_tokens[:4]:
                 pattern = f"%{token}%"
                 a_rows = conn.execute(
                     f"""
@@ -3055,18 +3067,25 @@ class LocalDatabase:
                     item["source_type"] = "action_item"
                     results.append(item)
 
-            # 4. Search meeting summaries & titles
-            for token in tokens[:3]:
+            # 4. Search meeting summaries (including brief & detailed summaries) and titles
+            for token in search_tokens[:3]:
                 pattern = f"%{token}%"
                 m_rows = conn.execute(
                     f"""
                     SELECT m.id AS meeting_id, 0.0 AS start_time, 'Meeting Overview' AS speaker,
-                           m.summary AS text, m.title AS meeting_title, m.created_at AS meeting_date
+                           COALESCE(NULLIF(m.detailed_summary, ''), NULLIF(m.brief_summary, ''), m.summary) AS text,
+                           m.title AS meeting_title, m.created_at AS meeting_date
                     FROM meetings m
-                    WHERE (m.title LIKE ? OR m.summary LIKE ? OR m.topics LIKE ?){mtg_scope}
+                    WHERE (
+                        m.title LIKE ?
+                        OR m.summary LIKE ?
+                        OR m.brief_summary LIKE ?
+                        OR m.detailed_summary LIKE ?
+                        OR m.topics LIKE ?
+                    ){mtg_scope}
                     LIMIT ?
                     """,
-                    tuple([pattern, pattern, pattern, *mtg_params, limit]),
+                    tuple([pattern, pattern, pattern, pattern, pattern, *mtg_params, limit]),
                 ).fetchall()
                 for r in m_rows:
                     item = dict(r)
@@ -5014,10 +5033,32 @@ class LocalDatabase:
         meeting_ids: Optional[List[int]] = None,
         limit: int = 40,
     ) -> List[Dict[str, Any]]:
-        tokens = [w for w in re.findall(r"[^\W_]{2,}", str(query or ""), re.UNICODE) if len(w) >= 2]
-        if not tokens:
+        raw_tokens = [w for w in re.findall(r"[^\W_]{2,}", str(query or ""), re.UNICODE) if len(w) >= 2]
+        if not raw_tokens:
             return []
-        fts_query = " OR ".join('"{}"'.format(t.replace('"', '""')) for t in tokens[:10])
+        _fts_stop = {
+            "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+            "was", "were", "is", "are", "be", "been", "being", "have", "has", "had",
+            "do", "does", "did", "can", "could", "would", "should", "shall", "will",
+            "the", "an", "and", "but", "or", "for", "with", "about", "from", "into",
+            "that", "this", "these", "those", "their", "there", "here", "then", "than",
+            "our", "your", "you", "we", "they", "them", "his", "her", "its", "all",
+            "any", "not", "some", "more", "most", "very", "just", "also", "said",
+            "tell", "give", "show", "list", "please", "meeting", "meetings",
+        }
+        _fts_intent = {
+            "action", "actions", "item", "items", "task", "tasks", "todo",
+            "decision", "decisions", "decide", "decided", "summary", "summarize",
+            "recap", "overview", "notes", "note", "next", "steps", "step",
+            "risk", "risks", "blocker", "blockers", "open", "questions", "question",
+            "email", "draft", "follow", "owner", "owners", "deadline", "deadlines",
+        }
+        dedup_raw = list(dict.fromkeys(raw_tokens))
+        content_toks = [t for t in dedup_raw if t.lower() not in _fts_stop]
+        entity_toks = [t for t in content_toks if t.lower() not in _fts_intent]
+        # Put specific entity tokens first so long questions never drop the subject beyond token limit
+        ordered_toks = (entity_toks + [t for t in content_toks if t not in entity_toks]) if entity_toks else (content_toks or dedup_raw)
+        fts_query = " OR ".join('"{}"'.format(t.replace('"', '""')) for t in ordered_toks[:12])
         with self._read_connect() as conn:
             try:
                 if meeting_id is not None:

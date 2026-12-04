@@ -632,7 +632,7 @@ class VoxAssistantMessageWidget(QFrame):
             self.btn_copy.setVisible(has_text)
             self.btn_retry.setVisible(bool(self.message.question_for_retry))
 
-        self.action_row_widget.setVisible(self.btn_copy.isVisible() or self.btn_retry.isVisible())
+        self.action_row_widget.setVisible((not self.btn_copy.isHidden()) or (not self.btn_retry.isHidden()))
         self._rebuild_follow_up_chips()
         self._refresh_action_icons()
 

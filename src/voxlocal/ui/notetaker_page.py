@@ -4744,8 +4744,23 @@ class NotetakerPage(QWidget):
         if hasattr(self, "studio") and hasattr(self.studio, "set_ask_rail_loading"):
             self.studio.set_ask_rail_loading(query)
 
-        hist_src = self._overall_ask_thread if target_key == "overall" else self._meeting_ask_threads.get(int(persist_mid or 0), [])
-        conv_history = [(str(e["q"]), str(e["a"])) for e in hist_src[-4:] if e.get("q") and e.get("a")]
+        # Build multi-turn conversation history from completed turns in this scope (works even after app restart
+        # when messages were reloaded from SQLite, and never feeds failed/error messages back into the LLM).
+        conv_history: List[Tuple[str, str]] = []
+        prior_msgs = list(msgs[:-2])  # exclude the optimistic user + pending assistant pair just appended
+        pending_u: Optional[str] = None
+        for pm in prior_msgs:
+            if pm.role == "user" and str(pm.content or "").strip():
+                pending_u = str(pm.content).strip()
+            elif pm.role == "assistant":
+                if pm.state == AskMessageState.COMPLETED and str(pm.content or "").strip() and pending_u:
+                    conv_history.append((pending_u, str(pm.content).strip()))
+                pending_u = None
+        if not conv_history:
+            hist_src = self._overall_ask_thread if target_key == "overall" else self._meeting_ask_threads.get(int(persist_mid or 0), [])
+            conv_history = [(str(e["q"]), str(e["a"])) for e in hist_src[-4:] if e.get("q") and e.get("a")]
+        else:
+            conv_history = conv_history[-5:]
 
         # 2. Dispatch real streaming on controller if supported (and not a non-streaming test mock)
         qmem_fn = getattr(self.controller, "query_meeting_memory", None)
@@ -4900,7 +4915,7 @@ class NotetakerPage(QWidget):
         cits = list(res_dict.get("citations") or info["asst_msg"].citations or [])
         suggs = [str(s).strip() for s in (res_dict.get("suggestions") or []) if str(s).strip()][:3]
         err_msg = ""
-        if res_dict.get("error"):
+        if res_dict.get("error") or str(res_dict.get("intent") or "").lower() == "error":
             err_msg = str(res_dict.get("error_message") or ans or "Couldn't generate a response right now.")
         self._finalize_ask_entry(info["target_key"], int(query_id), q, ans, cits, err_msg, suggestions=suggs)
 
@@ -4972,18 +4987,17 @@ class NotetakerPage(QWidget):
         entry = {"id": asst_msg.id, "q": question, "a": clean_ans, "citations": citations}
         persist_mid = info.get("meeting_id") if info else None
 
-        if target_key == "overall":
-            self._overall_ask_thread.append(entry)
-        elif target_key.startswith("m:"):
-            try:
-                mid = int(target_key.split(":", 1)[1])
-            except Exception:
-                mid = -1
-            if mid > 0:
-                persist_mid = mid
-                self._meeting_ask_threads.setdefault(mid, []).append(entry)
-
         if not error_message:
+            if target_key == "overall":
+                self._overall_ask_thread.append(entry)
+            elif target_key.startswith("m:"):
+                try:
+                    mid = int(target_key.split(":", 1)[1])
+                except Exception:
+                    mid = -1
+                if mid > 0:
+                    persist_mid = mid
+                    self._meeting_ask_threads.setdefault(mid, []).append(entry)
             self._persist_message(asst_msg, persist_mid)
 
         if target_key == self._active_ask_key() and hasattr(self, "ask_panel"):

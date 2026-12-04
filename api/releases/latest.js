@@ -12,8 +12,8 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.10.1",
-    "build_number": 2101,
+    "version": "2.10.2",
+    "build_number": 2102,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
@@ -21,8 +21,8 @@ module.exports = async function handler(req, res) {
     "product_name": "VOX \u2014 Local AI Voice Assistant",
     "release_date": "2026-12-05",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 229295065,
-    "sha256": "3443766b1efa046e34818228fff97a0f7793a566c582b4d2a90fce2742b6685c",
+    "installer_size_bytes": 229344104,
+    "sha256": "e06356dd037a5a2068f2b614f3c4eb0a45cbfeda4f213dced14758913f19bd44",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,6 +35,7 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
+      "Ask VOX Reliability, Entity-Scoped Accuracy & UI Hotfix (v2.10.2): Fixed the P0 QueryIntent.EMAIL / QueryIntent.RISKS crash in streaming Ask VOX queries (with an automated codebase-wide AST enum integrity guard so invalid enum members can never ship again); upgraded Ask VOX end-to-end across FTS5 stopword stripping, entity-first memory search (including brief & detailed summaries), adjacent conversation context-window expansion so pronoun-continued action items & follow-ups stay intact, preventing unrelated action items from crowding out entity transcript chunks, rank-first -> slice -> chronological ordering with intent-prioritized structured context, multi-turn pronoun follow-ups persisted across restarts, honest absent-entity refusal, clean error handling (zero raw exceptions, zero stale Reports tab wording, zero weekly quota charged on errors), and restored Copy & Retry button visibility on every Ask VOX turn.",
       "Floating Pill Safe Auto-Dismiss & Smart Material 3 Upcoming Meetings Popover (v2.10.1): Eliminated unintended meeting auto-joins on inactivity (including the caret-menu/hover-leave loophole and mid-call stop re-prompt loop) and enforced strict Settings gating so auto-join runs only when explicitly enabled; added a subtle thin 5-second Material 3 countdown progress line along the bottom of the floating meeting prompt card (pausing smoothly on hover/menu open and auto-dismissing cleanly on expiry) plus a direct circular X Dismiss button; fixed the floating pill Upcoming Meetings arrow popover showing 45-day-old cached events and rebuilt it in Google Material 3 Light & Dark themes with intelligent filtering (excluding past, cancelled, declined, all-day banners, free/OOF placeholders, and duplicates), active Display Time Zone pill (PST/IST), live ongoing highlighting, exact UTC countdowns, overlap badges, valid join-URL detection (Join & notes vs Start notes), graceful disconnected/sync-error states, zero hidden polling, and 150x faster DST timezone caching eliminating periodic 1.7-2.5s Calendar UI stalls.",
       "Global Multi-Timezone Calendar & 66-Bug Deep System Audit Release (v2.10.0): Switch VOX's global Display Time Zone from Settings -> General or the Calendar Time Zone Switcher popover (35 curated global business zones with pure-Python DST accuracy and zero external tzdata dependency) to instantly update all 7 Calendar views (Today, Tomorrow, This Week, Upcoming, Day, Week, Month), Mini-Month, Spotlight, Details Inspector world-time conversions, Home Upcoming Schedule, Notetaker timestamps, Exports (PDF/MD/HTML/TXT/JSON), and Intelligence relative deadline resolution; add up to 3 parallel side-by-side time zone columns in Week & Day views with exact UTC-instant half-hour/45-minute alignment (such as IST UTC+5:30 aligned cleanly on Pacific half-hour lines), +1d/-1d day-rollover badges, synchronized live time pills, and 1-click Secondary Column Header promotion to Primary; plus 66 verified system audit fixes across Core/Audio/Capture/ASR/LLM/SQLite/Security/UI/API (SQLite nested transaction safety, FK cascade deletes, 4 performance indexes, Desktop SSO CSRF/POST & avatar crash fix, fail-closed Win32 DPAPI, strict RFC 8032 Ed25519 checks, fail-closed MCP Bearer auth, mute-guard & browser capture hardening, worker-thread Qt signal safety, and -63.6% faster cold import via lazy scipy loading).",
       "2027 Google Material 3 Calendar, Hardened RFC 5545 ICS Sync & Meeting-First Home Hub (v2.9.0): Redesigned VOX Calendar with 7 distinct Google Material 3 views (Today, Tomorrow, This Week with 7-day workload distribution bar, paginated Upcoming agenda, proportional 24-hour Day View with overlap column packing & live current-time line, 5/7-day Week Time-Grid with custom-painted elided event cards & pinned All-Day strip, and responsive Month Matrix) plus Mini-Month navigator and keyboard shortcuts (T, Left/Right, D, W, M, A, R); hardened published .ics sync with zero-dependency DST-aware VTIMEZONE & ~110 Windows CLDR timezone rules, DST-safe RRULE expansion (DAILY fast-forward, WEEKLY+WKST, MONTHLY BYDAY/BYSETPOS, YEARLY), EXDATE & RECURRENCE-ID overrides, STATUS:CANCELLED & Outlook Canceled: exclusion, true VALUE=DATE All-Day SQLite persistence, Teams/Zoom/Meet footer boilerplate removal, full -45d..+120d + dynamic range browsing, and honest sync status (never reporting Healthy on offline or failed refreshes); added bidirectional Calendar <-> Recorded VOX Meeting linking (exact ID, recurring-safe Join URL, and time+title match) surfacing Summary, Transcript, Ask VOX, and Past Sessions in This Series; and elevated Home into a Meeting-First Executive Hub while keeping Voice Dictations cleanly integrated.",
