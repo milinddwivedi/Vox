@@ -954,15 +954,21 @@ class CalendarPage(QWidget):
         self._search_debounce_timer.setInterval(200)
         self._search_debounce_timer.timeout.connect(self._refresh_meetings_only)
 
+        self._dirty_refresh: bool = False
+        self._refresh_coalesce_timer = QTimer(self)
+        self._refresh_coalesce_timer.setSingleShot(True)
+        self._refresh_coalesce_timer.setInterval(60)
+        self._refresh_coalesce_timer.timeout.connect(self._run_coalesced_refresh)
+
         self._build_ui()
         self.apply_theme(self._theme)
 
         if hasattr(controller, "calendar_upcoming_changed"):
-            controller.calendar_upcoming_changed.connect(lambda *_: self.refresh())
+            controller.calendar_upcoming_changed.connect(lambda *_: self._schedule_background_refresh())
         if hasattr(controller, "calendar_accounts_changed"):
-            controller.calendar_accounts_changed.connect(lambda *_: self.refresh())
+            controller.calendar_accounts_changed.connect(lambda *_: self._schedule_background_refresh())
         if hasattr(controller, "meetings_updated"):
-            controller.meetings_updated.connect(lambda *_: self.refresh())
+            controller.meetings_updated.connect(lambda *_: self._schedule_background_refresh())
         if hasattr(controller, "timezone_changed"):
             controller.timezone_changed.connect(self._on_timezone_changed)
         engine = getattr(controller, "calendar_engine", None)
@@ -970,26 +976,44 @@ class CalendarPage(QWidget):
             if hasattr(engine, "sync_started"):
                 engine.sync_started.connect(self._on_sync_started_signal)
             if hasattr(engine, "sync_finished"):
-                engine.sync_finished.connect(lambda *_: self.refresh())
+                engine.sync_finished.connect(lambda *_: self._schedule_background_refresh())
 
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(60000)
-        self._tick_timer.timeout.connect(self.refresh)
+        self._tick_timer.timeout.connect(self._schedule_background_refresh)
         if self.isVisible():
             self._tick_timer.start()
+
+    def _schedule_background_refresh(self) -> None:
+        if not self.isVisible():
+            self._dirty_refresh = True
+            return
+        self._refresh_coalesce_timer.start()
+
+    def _run_coalesced_refresh(self) -> None:
+        if not self.isVisible():
+            self._dirty_refresh = True
+            return
+        self._dirty_refresh = False
+        self.refresh()
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         if hasattr(self, "_tick_timer") and not self._tick_timer.isActive():
             self._tick_timer.start()
+        if getattr(self, "_dirty_refresh", False):
+            self._dirty_refresh = False
+            self.refresh()
 
     def hideEvent(self, event: Any) -> None:
         if hasattr(self, "_tick_timer") and self._tick_timer.isActive():
             self._tick_timer.stop()
+        if hasattr(self, "_refresh_coalesce_timer") and self._refresh_coalesce_timer.isActive():
+            self._refresh_coalesce_timer.stop()
         super().hideEvent(event)
 
     def closeEvent(self, event: Any) -> None:
-        for tmr_attr in ("_tick_timer", "_search_debounce_timer"):
+        for tmr_attr in ("_tick_timer", "_search_debounce_timer", "_refresh_coalesce_timer"):
             tmr = getattr(self, tmr_attr, None)
             if tmr is not None and tmr.isActive():
                 tmr.stop()

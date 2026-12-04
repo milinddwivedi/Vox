@@ -525,14 +525,15 @@ class TestTier2Boundary08AutoStartBoundaries:
     """Immediate 0s delay, clamped progress [0..1], disabled auto-record config, last-millisecond click race."""
 
     def test_01_auto_start_with_zero_delay(self, offscreen_widgets: Dict[str, Any]) -> None:
-        """Verify 0s auto-start delay configuration is handled safely without hanging."""
+        """Verify CARD_NOTIFICATION never auto-joins on inactivity even when legacy auto_start_delay=0 is passed."""
         pill: DualTierFloatingPill = offscreen_widgets["pill"]()
         if pill.controller and hasattr(pill.controller, "config"):
             pill.controller.config.auto_record_calls = True
         pill.show()
         pill.set_pill_state("CARD_NOTIFICATION", metadata={"auto_start_delay": 0}, animated=False)
         assert not pill._auto_start_timer.isActive()
-        assert pill.pill_state == PillState.ACTIVE_RECORDING
+        assert pill.pill_state == PillState.CARD_NOTIFICATION
+        assert pill._auto_dismiss_timer.isActive()
 
     def test_02_auto_start_progress_clamped_0_to_1(self, offscreen_widgets: Dict[str, Any]) -> None:
         """Verify progress values outside [0, 1] are clamped safely on live widget and join button."""
@@ -577,18 +578,19 @@ class TestTier2Boundary08AutoStartBoundaries:
         assert pill.pill_state == PillState.ACTIVE_RECORDING
 
     def test_05_caret_popup_open_prevents_auto_start_trigger(self, offscreen_widgets: Dict[str, Any]) -> None:
-        """Verify active caret dropdown menu pauses or suppresses auto-start trigger."""
+        """Verify active caret dropdown menu pauses auto-dismiss and never triggers auto-start."""
         pill: DualTierFloatingPill = offscreen_widgets["pill"]()
         if pill.controller and hasattr(pill.controller, "config"):
             pill.controller.config.auto_record_calls = True
         pill.show()
-        pill.set_pill_state("CARD_NOTIFICATION", metadata={"auto_start_delay": 5000}, animated=False)
-        assert pill._auto_start_timer.isActive()
-        pill._auto_start_timer.stop()
-        pill._auto_start_paused = True
-        elapsed_before = pill._auto_start_elapsed_ms
-        pill._on_auto_start_tick()
-        assert pill._auto_start_elapsed_ms == elapsed_before
+        pill.set_pill_state("CARD_NOTIFICATION", metadata={"auto_dismiss_delay": 5000}, animated=False)
+        assert pill._auto_dismiss_timer.isActive()
+        assert not pill._auto_start_timer.isActive()
+        pill._auto_dismiss_timer.stop()
+        pill._auto_dismiss_paused = True
+        elapsed_before = pill._auto_dismiss_elapsed_ms
+        pill._on_auto_dismiss_tick()
+        assert pill._auto_dismiss_elapsed_ms == elapsed_before
         assert not pill._auto_start_timer.isActive()
 
 

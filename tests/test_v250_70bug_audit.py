@@ -126,12 +126,15 @@ def _make_stub_ctrl(db: LocalDatabase, config: AppConfig | None = None):
 
 
 def test_1_pill_respects_prompt_on_call_vs_auto_join():
+    from voxlocal.core.config import is_auto_start_calls_enabled
+
     _ensure_qapp()
     ctrl_prompt = SimpleNamespace(
         config=AppConfig(show_floating_icon=False, prompt_on_call=True, auto_record_calls=True),
         is_pro=lambda: True,
         entitlement=None,
     )
+    assert is_auto_start_calls_enabled(ctrl_prompt.config) is False
     pill1 = DualTierFloatingPill(controller=ctrl_prompt, theme="light")
     try:
         pill1.set_pill_state(
@@ -140,7 +143,9 @@ def test_1_pill_respects_prompt_on_call_vs_auto_join():
             animated=False,
         )
         assert "Auto-joining" not in pill1.lbl_card_subtitle.text()
-        assert "Record" in pill1.btn_join.text()
+        assert pill1.btn_join.text() == "Join"
+        assert pill1._auto_dismiss_timer.isActive()
+        assert not pill1._auto_start_timer.isActive()
     finally:
         pill1.close()
 
@@ -149,6 +154,7 @@ def test_1_pill_respects_prompt_on_call_vs_auto_join():
         is_pro=lambda: True,
         entitlement=None,
     )
+    assert is_auto_start_calls_enabled(ctrl_auto.config) is True
     pill2 = DualTierFloatingPill(controller=ctrl_auto, theme="light")
     try:
         pill2.set_pill_state(
@@ -156,7 +162,10 @@ def test_1_pill_respects_prompt_on_call_vs_auto_join():
             metadata={"platform": "Zoom", "title": "Design Review"},
             animated=False,
         )
-        assert "Auto-joining" in pill2.lbl_card_subtitle.text()
+        # Even when CARD_NOTIFICATION is shown, inactivity MUST NEVER auto-join
+        assert "Auto-joining" not in pill2.lbl_card_subtitle.text()
+        assert not pill2._auto_start_timer.isActive()
+        assert pill2._auto_dismiss_timer.isActive()
     finally:
         pill2.close()
 

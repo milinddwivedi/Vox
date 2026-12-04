@@ -945,8 +945,11 @@ class VoxNotetakerDrawer(QWidget):
         # 3. Prep card (upcoming meeting within 30 mins or next today)
         upcoming = []
         try:
+            from voxlocal.calendar.unified_engine import UnifiedCalendarEngine
             cal = getattr(self.controller, "calendar_engine", None) or getattr(self.controller, "calendar_manager", None)
-            if cal and hasattr(cal, "get_upcoming_meetings"):
+            if isinstance(cal, UnifiedCalendarEngine):
+                upcoming = list(cal.get_next_upcoming_meetings(limit=3) or [])
+            elif cal and hasattr(cal, "get_upcoming_meetings"):
                 upcoming = list(cal.get_upcoming_meetings(limit=3) or [])
         except Exception:
             upcoming = []
@@ -993,13 +996,18 @@ class VoxNotetakerDrawer(QWidget):
                     or getattr(self.controller, "active_meeting_id", None) is not None
                 )
                 try:
+                    from voxlocal.calendar.unified_engine import UnifiedCalendarEngine
                     cal = getattr(self.controller, "calendar_engine", None) or getattr(self.controller, "calendar_manager", None)
-                    if cal and hasattr(cal, "get_upcoming_meetings"):
+                    if isinstance(cal, UnifiedCalendarEngine):
+                        ups = list(cal.get_next_upcoming_meetings(limit=1) or [])
+                    elif cal and hasattr(cal, "get_upcoming_meetings"):
                         ups = list(cal.get_upcoming_meetings(limit=1) or [])
-                        if ups:
-                            mins = int(getattr(ups[0], "minutes_until_start", 999) or 999)
-                            if -10 <= mins <= 30:
-                                imminent_call = True
+                    else:
+                        ups = []
+                    if ups:
+                        mins = int(getattr(ups[0], "minutes_until_start", 999) or 999)
+                        if -10 <= mins <= 30:
+                            imminent_call = True
                 except Exception:
                     pass
             if is_active_call:

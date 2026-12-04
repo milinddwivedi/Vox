@@ -422,3 +422,14 @@ class AppConfig:
         cfg = cls()
         cfg.save()
         return cfg
+
+
+def is_auto_start_calls_enabled(cfg: Any) -> bool:
+    """
+    Canonical auto-join / auto-record predicate.
+    Returns True ONLY when the user explicitly enabled automatic call recording
+    without confirmation (`auto_record_calls=True` AND `prompt_on_call=False`).
+    """
+    if cfg is None:
+        return False
+    return bool(getattr(cfg, "auto_record_calls", False)) and not bool(getattr(cfg, "prompt_on_call", True))

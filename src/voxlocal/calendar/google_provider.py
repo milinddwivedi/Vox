@@ -748,9 +748,13 @@ class GoogleCalendarProvider(BaseCalendarProvider):
         )
 
         attendees: List[str] = []
+        resp_status = ""
         for att in item.get("attendees", []):
             a_name = str(att.get("displayName") or "").strip()
             a_email = str(att.get("email") or "").strip()
+            if att.get("self") is True:
+                rs = str(att.get("responseStatus") or "").strip().lower()
+                resp_status = "not_responded" if rs == "needsaction" else rs
             if a_name:
                 attendees.append(f"{a_name} ({a_email})" if (a_email and a_name != a_email) else a_name)
             elif a_email:
@@ -781,6 +785,8 @@ class GoogleCalendarProvider(BaseCalendarProvider):
 
         rec_id = str(item.get("recurringEventId") or "")
         is_mod = bool(item.get("originalStartTime") and rec_id)
+        is_all_day = bool(st_obj.get("date") and not st_obj.get("dateTime"))
+        show_as = "free" if str(item.get("transparency") or "").strip().lower() == "transparent" else "busy"
         meeting = CalendarMeeting(
             id=m_id,
             title=title,
@@ -792,6 +798,7 @@ class GoogleCalendarProvider(BaseCalendarProvider):
             organizer=eff_org,
             is_online=bool(join_url or "meet" in location.lower() or "zoom" in location.lower()),
             is_cancelled=False,
+            is_all_day=is_all_day,
             platform=platform,
             provider_type=CalendarProviderType.GOOGLE.value,
             provider_account=self._account_email or "",
@@ -805,6 +812,8 @@ class GoogleCalendarProvider(BaseCalendarProvider):
             is_modified_occurrence=is_mod,
             timezone_name=str(st_obj.get("timeZone") or ""),
             conference_id=conf_id,
+            response_status=resp_status,
+            show_as=show_as,
         )
         return meeting, False, m_id
 

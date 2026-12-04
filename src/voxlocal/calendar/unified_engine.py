@@ -85,6 +85,208 @@ def _to_utc_timestamp(dt: datetime) -> float:
     return dt.timestamp()
 
 
+def _extract_meeting_utc_bounds(mtg: Any) -> Tuple[Optional[datetime], Optional[datetime]]:
+    """Safely extract timezone-aware UTC (start, end) datetimes from any CalendarMeeting or mock."""
+    st = getattr(mtg, "start_time", None) or getattr(mtg, "local_start_time", None)
+    et = getattr(mtg, "end_time", None) or getattr(mtg, "local_end_time", None)
+    if st is None:
+        return None, None
+    try:
+        if isinstance(st, str):
+            st = datetime.fromisoformat(st.replace("Z", "+00:00"))
+        if st.tzinfo is None:
+            st = st.replace(tzinfo=timezone.utc)
+        else:
+            st = st.astimezone(timezone.utc)
+    except Exception:
+        return None, None
+    if et is None:
+        et = st + timedelta(minutes=30)
+    else:
+        try:
+            if isinstance(et, str):
+                et = datetime.fromisoformat(et.replace("Z", "+00:00"))
+            if et.tzinfo is None:
+                et = et.replace(tzinfo=timezone.utc)
+            else:
+                et = et.astimezone(timezone.utc)
+        except Exception:
+            et = st + timedelta(minutes=30)
+    if et < st:
+        et = st + timedelta(minutes=5)
+    return st, et
+
+
+def _has_valid_join_link(mtg: Any) -> bool:
+    from voxlocal.calendar.base import is_valid_meeting_join_url
+    url = getattr(mtg, "join_url", None) or getattr(mtg, "meeting_url", None)
+    return is_valid_meeting_join_url(url)
+
+
+def select_upcoming_meetings(
+    meetings: List[Any],
+    *,
+    now_utc: Optional[datetime] = None,
+    limit: Optional[int] = 5,
+    horizon_hours: float = 168.0,
+    include_ongoing: bool = True,
+    include_all_day: bool = False,
+    exclude_declined: bool = True,
+    exclude_free_non_online: bool = True,
+    max_ongoing_non_online_hours: float = 6.0,
+) -> List[Any]:
+    """
+    Intelligent selector for genuinely upcoming & ongoing meetings (used by Floating Pill
+    Upcoming Popover, Contextual Panel, Notetaker Drawer Prep, and Mini-Meeting Pill).
+
+    Rules:
+    1. Excludes cancelled (`is_cancelled` or `Canceled:`/`Cancelled:` prefix) and declined
+       (`response_status == 'declined'` or `Declined:` prefix) events.
+    2. Excludes past / ended meetings (`end_utc <= now_utc`) using exact UTC instant comparison
+       (immune to display timezone or DST shifts).
+    3. Excludes meetings starting beyond `horizon_hours` (default 7 days).
+    4. Excludes all-day banners (`is_all_day` or >=23h without a valid join URL) by default,
+       plus non-online `free`/`oof`/`working_elsewhere` placeholders and marathon (>6h)
+       non-online ongoing blocks so real meetings stay front and center.
+    5. Deduplicates identical occurrences (by iCalUID / join ID / normalized title + start minute),
+       preferring entries with a valid join URL.
+    6. Sorts ongoing meetings first (joinable first, most recently started first), followed by
+       future meetings in strict chronological order (tie-breaking overlaps cleanly).
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+    now_ts = now.timestamp()
+    horizon_ts = (now + timedelta(hours=max(1.0, float(horizon_hours)))).timestamp()
+
+    candidates: List[Tuple[bool, float, float, bool, str, Any]] = []
+    seen_keys: Dict[str, int] = {}
+
+    for m in meetings or []:
+        if m is None:
+            continue
+        title = str(getattr(m, "title", "") or "").strip()
+        tl = title.lower()
+        if bool(getattr(m, "is_cancelled", False)) or tl.startswith(("canceled:", "cancelled:")):
+            continue
+        if exclude_declined and (
+            bool(getattr(m, "is_declined", False))
+            or str(getattr(m, "response_status", "") or "").strip().lower() == "declined"
+            or tl.startswith("declined:")
+        ):
+            continue
+
+        st_utc, et_utc = _extract_meeting_utc_bounds(m)
+        if st_utc is None or et_utc is None:
+            continue
+        st_ts = st_utc.timestamp()
+        et_ts = et_utc.timestamp()
+
+        # Strictly exclude already-ended / past meetings
+        if et_ts <= now_ts:
+            continue
+        # Exclude events starting beyond horizon
+        if st_ts > horizon_ts:
+            continue
+
+        dur_hours = max(0.0, (et_ts - st_ts) / 3600.0)
+        has_join = _has_valid_join_link(m)
+        is_online = bool(getattr(m, "is_online", False)) or has_join
+        is_all_day = bool(getattr(m, "is_all_day", False)) or (dur_hours >= 23.0 and not has_join)
+        if not include_all_day and is_all_day:
+            continue
+
+        show_as = str(getattr(m, "show_as", "") or "").strip().lower()
+        if exclude_free_non_online and show_as in ("free", "oof", "working_elsewhere") and not is_online:
+            continue
+
+        is_ongoing = st_ts <= now_ts < et_ts
+        if is_ongoing:
+            if not include_ongoing:
+                continue
+            # Drop meetings ending in < 60s so UI never shows "0m left"
+            if (et_ts - now_ts) < 60.0 and st_ts < now_ts - 60.0:
+                continue
+            # Don't let an 8-hour non-online "Working from Office" block hijack LIVE NOW
+            if not is_online and dur_hours > max_ongoing_non_online_hours:
+                continue
+
+        # Lightweight deduplication across cached or multi-account mirrors
+        start_bucket = int(round(st_ts / 300.0))
+        ical_uid = str(getattr(m, "ical_uid", "") or "").strip()
+        join_id = normalize_meeting_join_id(getattr(m, "join_url", None))
+        norm_t = normalize_title(title)
+        dedup_keys: List[str] = []
+        if ical_uid:
+            dedup_keys.append(f"uid:{ical_uid}:{start_bucket}")
+        if join_id:
+            dedup_keys.append(f"join:{join_id}:{start_bucket}")
+        if norm_t:
+            dedup_keys.append(f"t:{norm_t}:{start_bucket}")
+        else:
+            dedup_keys.append(f"id:{getattr(m, 'id', id(m))}:{start_bucket}")
+
+        existing_idx: Optional[int] = None
+        for dk in dedup_keys:
+            if dk in seen_keys:
+                existing_idx = seen_keys[dk]
+                break
+
+        entry = (is_ongoing, st_ts, et_ts, has_join, tl, m)
+        if existing_idx is not None:
+            prev = candidates[existing_idx]
+            # Prefer richer entry with a valid join link or non-generic platform
+            prev_has_join = prev[3]
+            prev_plat = str(getattr(prev[5], "platform", "generic") or "generic").lower()
+            cur_plat = str(getattr(m, "platform", "generic") or "generic").lower()
+            if (has_join and not prev_has_join) or (
+                has_join == prev_has_join and prev_plat in ("generic", "in_person", "") and cur_plat not in ("generic", "in_person", "")
+            ):
+                candidates[existing_idx] = entry
+            for dk in dedup_keys:
+                seen_keys[dk] = existing_idx
+        else:
+            idx = len(candidates)
+            candidates.append(entry)
+            for dk in dedup_keys:
+                seen_keys[dk] = idx
+
+    # Sort: ongoing first (joinable first, most recently started first), then future chronologically
+    candidates.sort(
+        key=lambda row: (
+            0 if row[0] else 1,
+            (0 if row[3] else 1) if row[0] else row[1],
+            -row[1] if row[0] else (0 if row[3] else 1),
+            row[2],
+            row[4],
+        )
+    )
+    ordered = [row[5] for row in candidates]
+    if limit is not None and limit > 0:
+        return ordered[:limit]
+    return ordered
+
+
+def detect_overlapping_meeting_indices(meetings: List[Any]) -> set[int]:
+    """Return the set of indices in `meetings` that overlap in time with at least one other item."""
+    bounds: List[Tuple[int, float, float]] = []
+    for idx, m in enumerate(meetings or []):
+        st, et = _extract_meeting_utc_bounds(m)
+        if st is not None and et is not None:
+            bounds.append((idx, st.timestamp(), et.timestamp()))
+    overlaps: set[int] = set()
+    for i in range(len(bounds)):
+        idx_a, sa, ea = bounds[i]
+        for j in range(i + 1, len(bounds)):
+            idx_b, sb, eb = bounds[j]
+            if sa < eb and sb < ea:
+                overlaps.add(idx_a)
+                overlaps.add(idx_b)
+    return overlaps
+
+
 class UnifiedCalendarEngine(QObject):
     """
     Central Multi-Provider & Multi-Account Calendar Engine for VOX.
@@ -894,12 +1096,43 @@ class UnifiedCalendarEngine(QObject):
         return merged_list
 
     def get_upcoming_meetings(self, limit: Optional[int] = None, *args: Any, **kwargs: Any) -> List[CalendarMeeting]:
-        """Return cached synchronized meetings, optionally sliced by limit."""
+        """
+        Return synchronized meetings.
+        - When `limit is None`: returns the full cached set (used by CalendarPage / Month / History views).
+        - When `limit > 0`: filters to genuinely ongoing & upcoming non-cancelled, non-declined meetings
+          (never returning 45-day-old historical events!).
+        """
         with self._lock:
             meetings = list(self._cached_meetings)
-            if limit is not None and limit > 0:
-                return meetings[:limit]
-            return meetings
+        if limit is not None and limit > 0:
+            return select_upcoming_meetings(
+                meetings,
+                limit=limit,
+                horizon_hours=24.0 * 120.0,
+                include_ongoing=True,
+                include_all_day=False,
+            )
+        return meetings
+
+    def get_next_upcoming_meetings(
+        self,
+        limit: int = 5,
+        horizon_hours: float = 168.0,
+        include_ongoing: bool = True,
+        include_all_day: bool = False,
+        now_utc: Optional[datetime] = None,
+    ) -> List[CalendarMeeting]:
+        """Return intelligently filtered ongoing & upcoming meetings within `horizon_hours`."""
+        with self._lock:
+            meetings = list(self._cached_meetings)
+        return select_upcoming_meetings(
+            meetings,
+            now_utc=now_utc,
+            limit=limit,
+            horizon_hours=horizon_hours,
+            include_ongoing=include_ongoing,
+            include_all_day=include_all_day,
+        )
 
     def get_meetings_in_range(self, start_dt: datetime, end_dt: datetime) -> List[CalendarMeeting]:
         """

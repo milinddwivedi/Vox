@@ -690,6 +690,20 @@ def parse_ics_events(
         elif prop_name == "X-MICROSOFT-CDO-ALLDAYEVENT":
             if raw_val.strip().upper() == "TRUE":
                 cur["is_all_day"] = True
+        elif prop_name == "X-MICROSOFT-CDO-BUSYSTATUS":
+            bs = raw_val.strip().upper()
+            bs_map = {
+                "FREE": "free",
+                "TENTATIVE": "tentative",
+                "BUSY": "busy",
+                "OOF": "oof",
+                "WORKINGELSEWHERE": "working_elsewhere",
+            }
+            if bs in bs_map:
+                cur["show_as"] = bs_map[bs]
+        elif prop_name == "TRANSP":
+            if raw_val.strip().upper() == "TRANSPARENT" and not cur.get("show_as"):
+                cur["show_as"] = "free"
         elif prop_name in ("X-MICROSOFT-SKYPETEAMSMEETINGURL", "X-GOOGLE-CONFERENCE", "URL"):
             if not cur.get("join_url"):
                 cur["join_url"] = raw_val.strip()
@@ -749,10 +763,14 @@ def parse_ics_events(
             org = params.get("CN") or raw_val.replace("mailto:", "").replace("MAILTO:", "")
             cur["organizer"] = _unescape_ics_text(org)
         elif prop_name == "ATTENDEE":
-            att = params.get("CN") or raw_val.replace("mailto:", "").replace("MAILTO:", "")
+            raw_addr = raw_val.replace("mailto:", "").replace("MAILTO:", "").strip()
+            att = params.get("CN") or raw_addr
             att_clean = _unescape_ics_text(att)
             if att_clean and att_clean not in attendees:
                 attendees.append(att_clean)
+            partstat = (params.get("PARTSTAT") or "").strip().upper()
+            if partstat:
+                cur.setdefault("attendee_partstats", []).append((raw_addr.lower(), partstat))
 
     meetings: List[CalendarMeeting] = []
     for ev in raw_events:
@@ -818,6 +836,23 @@ def parse_ics_events(
         rrule_str = str(ev.get("rrule") or "")
         cleaned_desc = clean_ics_description(raw_desc, max_len=2000)
 
+        # Detect declined status via explicit Outlook "Declined:" summary prefix or owner PARTSTAT=DECLINED
+        resp_status = ""
+        if raw_summary.lower().startswith("declined:"):
+            resp_status = "declined"
+        else:
+            pstats = list(ev.get("attendee_partstats") or [])
+            acct_low = (provider_account or "").strip().lower()
+            if pstats:
+                if acct_low and "@" in acct_low:
+                    for addr, ps in pstats:
+                        if addr == acct_low:
+                            resp_status = ps.lower()
+                            break
+                elif len(pstats) == 1 and pstats[0][1] == "DECLINED":
+                    resp_status = "declined"
+        show_as = str(ev.get("show_as") or "")
+
         for idx, occ_s in enumerate(occ_starts):
             occ_e = occ_s + ev_dur
             if occ_e < search_start or occ_s > window_end:
@@ -851,6 +886,8 @@ def parse_ics_events(
                     series_master_id=uid if (rrule_str or is_override) else "",
                     is_modified_occurrence=is_override,
                     timezone_name=str(ev.get("tzid") or "UTC"),
+                    response_status=resp_status,
+                    show_as=show_as,
                 )
             )
 

@@ -1723,9 +1723,9 @@ class SettingsWorkspaceWidget(QWidget):
             sw.blockSignals(False)
 
         if hasattr(self, "sw_auto_start_call"):
+            from voxlocal.core.config import is_auto_start_calls_enabled
             self.sw_auto_start_call.blockSignals(True)
-            is_auto_on = bool(getattr(cfg, "auto_record_calls", True)) and not bool(getattr(cfg, "prompt_on_call", True))
-            self.sw_auto_start_call.setChecked(is_auto_on)
+            self.sw_auto_start_call.setChecked(is_auto_start_calls_enabled(cfg))
             self.sw_auto_start_call.blockSignals(False)
         set_reduced_motion_preference(True if bool(getattr(cfg, "reduced_motion", False)) else None)
 
@@ -1936,12 +1936,13 @@ class SettingsWorkspaceWidget(QWidget):
         self.controller.config.prompt_on_call = bool(checked)
         if checked:
             # Explicit consent mode disables silent auto-start
+            self.controller.config.auto_record_calls = False
             if hasattr(self, "sw_auto_start_call"):
                 self.sw_auto_start_call.blockSignals(True)
                 self.sw_auto_start_call.setChecked(False)
                 self.sw_auto_start_call.blockSignals(False)
         else:
-            # If detection card prompt is turned off without auto-start checked, keep both consistent
+            # If detection card prompt is turned off without auto-start checked, keep both off
             auto_checked = bool(getattr(self, "sw_auto_start_call", None) and self.sw_auto_start_call.isChecked())
             self.controller.config.auto_record_calls = auto_checked
         self.controller.config.save()
@@ -1951,6 +1952,7 @@ class SettingsWorkspaceWidget(QWidget):
             self.controller.config.auto_record_calls = True
             self.controller.config.prompt_on_call = False
         else:
+            self.controller.config.auto_record_calls = False
             self.controller.config.prompt_on_call = True
         self.controller.config.save()
         if hasattr(self, "sw_prompt_call"):

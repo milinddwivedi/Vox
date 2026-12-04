@@ -1160,6 +1160,18 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
         series_master_id = str(item.get("seriesMasterId") or "")
         is_recurring = bool(series_master_id or ev_type in ("occurrence", "exception", "seriesMaster"))
         is_modified = ev_type == "exception"
+        resp_raw = str((item.get("responseStatus") or {}).get("response") or "").strip().lower()
+        resp_map = {
+            "accepted": "accepted",
+            "tentativelyaccepted": "tentative",
+            "declined": "declined",
+            "notresponded": "not_responded",
+            "organizer": "organizer",
+        }
+        resp_status = resp_map.get(resp_raw, resp_raw)
+        show_as_raw = str(item.get("showAs") or "").strip().lower()
+        show_as = "working_elsewhere" if show_as_raw == "workingelsewhere" else show_as_raw
+        is_all_day = bool(item.get("isAllDay", False))
 
         meeting = CalendarMeeting(
             id=m_id,
@@ -1172,6 +1184,7 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
             organizer=eff_organizer,
             is_online=bool(join_url or "teams" in location_name.lower() or "zoom" in location_name.lower() or "meet" in location_name.lower()),
             is_cancelled=False,
+            is_all_day=is_all_day,
             sensitivity=str(item.get("sensitivity") or "normal"),
             platform=platform,
             is_recurring=is_recurring,
@@ -1186,6 +1199,8 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
             is_modified_occurrence=is_modified,
             timezone_name=str(st_obj.get("timeZone") or "UTC"),
             conference_id=str(online_mtg.get("conferenceId") or ""),
+            response_status=resp_status,
+            show_as=show_as,
         )
         return meeting, False, m_id
 
@@ -1227,7 +1242,7 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
                 url = (
                     f"{self.GRAPH_BASE_URL}{base_path}"
                     f"?startDateTime={start_iso}&endDateTime={end_iso}"
-                    f"&$select=id,subject,start,end,location,organizer,attendees,onlineMeeting,isCancelled,sensitivity,body,iCalUId,seriesMasterId,type"
+                    f"&$select=id,subject,start,end,location,organizer,attendees,onlineMeeting,isCancelled,isAllDay,responseStatus,showAs,sensitivity,body,iCalUId,seriesMasterId,type"
                     f"&$top=100"
                 )
 
@@ -1245,7 +1260,7 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
                     url = (
                         f"{self.GRAPH_BASE_URL}{base_path}"
                         f"?startDateTime={start_iso}&endDateTime={end_iso}"
-                        f"&$select=id,subject,start,end,location,organizer,attendees,onlineMeeting,isCancelled,sensitivity,body,iCalUId,seriesMasterId,type"
+                        f"&$select=id,subject,start,end,location,organizer,attendees,onlineMeeting,isCancelled,isAllDay,responseStatus,showAs,sensitivity,body,iCalUId,seriesMasterId,type"
                         f"&$top=100"
                     )
                     continue

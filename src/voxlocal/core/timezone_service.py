@@ -73,6 +73,7 @@ class RuleTimezone(tzinfo):
         self._dst_abbr = dst_abbr
         self._dst_start = dst_start
         self._dst_end = dst_end
+        self._year_bounds: Dict[int, Tuple[datetime, datetime]] = {}
 
     @staticmethod
     def _nth_weekday_date(year: int, month: int, pos: int, weekday: int) -> date:
@@ -88,15 +89,25 @@ class RuleTimezone(tzinfo):
             return matches[min(pos - 1, len(matches) - 1)]
         return matches[max(len(matches) + pos, 0)]
 
+    def _get_year_bounds(self, year: int) -> Tuple[datetime, datetime]:
+        cached = self._year_bounds.get(year)
+        if cached is not None:
+            return cached
+        sm, spos, swd, sh = self._dst_start  # type: ignore[misc]
+        em, epos, ewd, eh = self._dst_end  # type: ignore[misc]
+        s_d = self._nth_weekday_date(year, sm, spos, swd)
+        e_d = self._nth_weekday_date(year, em, epos, ewd)
+        bounds = (
+            datetime(s_d.year, s_d.month, s_d.day, sh, 0, 0),
+            datetime(e_d.year, e_d.month, e_d.day, eh, 0, 0),
+        )
+        self._year_bounds[year] = bounds
+        return bounds
+
     def _is_dst(self, dt: Optional[datetime]) -> bool:
         if dt is None or self._dst == self._std or not self._dst_start or not self._dst_end:
             return False
-        sm, spos, swd, sh = self._dst_start
-        em, epos, ewd, eh = self._dst_end
-        s_d = self._nth_weekday_date(dt.year, sm, spos, swd)
-        e_d = self._nth_weekday_date(dt.year, em, epos, ewd)
-        s_dt = datetime(s_d.year, s_d.month, s_d.day, sh, 0, 0)
-        e_dt = datetime(e_d.year, e_d.month, e_d.day, eh, 0, 0)
+        s_dt, e_dt = self._get_year_bounds(dt.year)
         cur = datetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
         if s_dt < e_dt:
             return s_dt <= cur < e_dt

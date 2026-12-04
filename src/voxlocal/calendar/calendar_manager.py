@@ -11,6 +11,7 @@ Coordinates:
 from __future__ import annotations
 
 import re
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
@@ -43,7 +44,10 @@ class CalendarAlertEvaluator:
         triggered_alerts: List[Dict[str, Any]] = []
 
         for m in meetings:
-            if m.is_cancelled:
+            if m.is_cancelled or getattr(m, "is_all_day", False) or getattr(m, "is_declined", False):
+                continue
+            show_as = str(getattr(m, "show_as", "") or "").lower()
+            if show_as in ("free", "oof", "working_elsewhere") and not getattr(m, "join_url", None) and not getattr(m, "is_online", False):
                 continue
 
             # Ensure start_time has timezone
@@ -129,6 +133,7 @@ class CalendarManager(QObject):
         self._provider: BaseCalendarProvider = provider or MockCalendarProvider()
         self._evaluator = CalendarAlertEvaluator()
         self._cached_upcoming: List[CalendarMeeting] = []
+        self._lock = threading.Lock()
 
         # Polling daemon timer
         self._timer = QTimer(self)
@@ -190,12 +195,13 @@ class CalendarManager(QObject):
             return []
 
     def get_upcoming_meetings(self, limit: Optional[int] = None, *args: Any, **kwargs: Any) -> List[CalendarMeeting]:
-        """Return the most recently polled upcoming meetings, optionally sliced by limit."""
+        """Return the most recently polled upcoming meetings; when limit is set, filter to genuinely ongoing/upcoming."""
         with self._lock:
             meetings = list(self._cached_upcoming)
-            if limit is not None and limit > 0:
-                return meetings[:limit]
-            return meetings
+        if limit is not None and limit > 0:
+            from voxlocal.calendar.unified_engine import select_upcoming_meetings
+            return select_upcoming_meetings(meetings, limit=limit, horizon_hours=24 * 120)
+        return meetings
 
     def trigger_capture(self, meeting: CalendarMeeting) -> None:
         """User clicked 1-click capture on meeting alert prompt."""

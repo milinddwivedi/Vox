@@ -121,7 +121,8 @@ def test_left_panel_refreshes_with_cancel_ask_vox_and_resets_filters_on_save():
 
             # Fallback created_at date must render in subtitle when started_at is empty
             sub0 = page.meetings_list.item(0).data(VoxMeetingListDelegate.ROLE_META)["sub"]
-            assert sub0[:4].isdigit()
+            _month_prefixes = ("Jan ", "Feb ", "Mar ", "Apr ", "May ", "Jun ", "Jul ", "Aug ", "Sep ", "Oct ", "Nov ", "Dec ")
+            assert sub0[:4].isdigit() or sub0.startswith(_month_prefixes), f"Unexpected subtitle without date: {sub0!r}"
 
             # 2. _shutting_down=True SHOULD short-circuit refresh
             ctrl._shutting_down = True

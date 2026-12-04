@@ -102,7 +102,7 @@ def test_upcoming_popover_close_escape_auto_dismiss_and_tooltip_suppression(qapp
     pop.refresh_and_position(anchor, "bottom")
     assert pop.isVisible() is True
     assert "Product Sync" in pop.lbl_title.text()
-    assert pop.btn_start.text() == "Join & notes"
+    assert pop.btn_start.text().replace("&&", "&") == "Join & notes"
 
     # Tooltip must not overlap open popover
     bar = VoxFlowBar(controller=mock_ctrl)

@@ -169,7 +169,7 @@ EMERALD_RGB = (16, 185, 129)
 
 
 def resolve_platform_badge(platform_name: str) -> str:
-    """Resolve normalized platform badge key for Teams, Zoom, Meet, or generic."""
+    """Resolve normalized platform badge key for Teams, Zoom, Meet, Webex, or generic."""
     p = (platform_name or "").lower().strip()
     if p in ("generic_meeting", "generic") or not p:
         return "generic_meeting"
@@ -177,6 +177,8 @@ def resolve_platform_badge(platform_name: str) -> str:
         return "teams"
     elif "zoom" in p:
         return "zoom"
+    elif "webex" in p:
+        return "webex"
     elif "meet" in p and not p.endswith("meeting"):
         return "meet"
     return "generic_meeting"
@@ -574,6 +576,10 @@ class PlatformBadgeWidget(QWidget):
             bg = QColor("#00AC47")  # Meet green
             fg = QColor("#FFFFFF")
             letter = "M"
+        elif self._platform == "webex":
+            bg = QColor("#0284C7")  # Webex sky blue
+            fg = QColor("#FFFFFF")
+            letter = "W"
         else:
             bg = QColor("#30302F")
             fg = QColor("#FCFCFB")
@@ -610,15 +616,62 @@ class EmeraldDotWidget(QWidget):
         painter.drawEllipse(QRectF(0, 0, s, s))
 
 
+class _AutoDismissProgressLine(QWidget):
+    """
+    Subtle, thin 2.5px Material 3 countdown progress line anchored at the bottom edge
+    of the floating meeting notification card. Shrinks smoothly from 1.0 -> 0.0 over
+    the auto-dismiss window (default 5s) to signal that the card will auto-dismiss
+    without joining the meeting.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._remaining: float = 1.0
+        self._paused: bool = False
+        self.setFixedHeight(3)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_progress(self, remaining: float, paused: bool = False) -> None:
+        self._remaining = max(0.0, min(1.0, float(remaining)))
+        self._paused = bool(paused)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 2.0 or h <= 0.0:
+            return
+        bar_h = 2.5
+        y = max(0.0, h - bar_h)
+        # Subtle muted track inset cleanly inside rounded card corners
+        inset = 12.0
+        track_w = max(0.0, w - inset * 2.0)
+        if track_w <= 0.0:
+            return
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 24))
+        painter.drawRoundedRect(QRectF(inset, y, track_w, bar_h), 1.25, 1.25)
+
+        if self._remaining > 0.002:
+            fill_w = max(3.0, track_w * self._remaining)
+            # Calm Google Material 3 Blue 200 on dark obsidian pill; softer muted tint while hovered/paused
+            fill_col = QColor(138, 180, 248, 130) if self._paused else QColor(138, 180, 248, 225)
+            painter.setBrush(fill_col)
+            painter.drawRoundedRect(QRectF(inset, y, fill_w, bar_h), 1.25, 1.25)
+
+
 class JoinButton(QPushButton):
     """
-    Split Join CTA button with animated auto-start progress fill underlay.
+    Meeting Join CTA button on the floating notification card.
     """
 
     def __init__(self, text: str = "Join", parent: Optional[QWidget] = None) -> None:
         super().__init__(text, parent)
         self._progress: float = 0.0
         self.setFixedHeight(32)
+        self.setMinimumWidth(64)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
@@ -633,24 +686,38 @@ class JoinButton(QPushButton):
         w = float(r.width())
         h = float(r.height())
 
-        # Base background
+        # Base background (left rounded corners join seamlessly with caret split button)
         base_color = QColor("#065F46" if not self.underMouse() else "#047857")
         if self.isDown():
             base_color = QColor("#064E3B")
+        rad = 6.0
+        path = QPainterPath()
+        path.moveTo(rad, 0.0)
+        path.lineTo(w, 0.0)
+        path.lineTo(w, h)
+        path.lineTo(rad, h)
+        path.quadTo(0.0, h, 0.0, h - rad)
+        path.lineTo(0.0, rad)
+        path.quadTo(0.0, 0.0, rad, 0.0)
+        path.closeSubpath()
+
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(base_color)
-        painter.drawRoundedRect(QRectF(0, 0, w, h), 6.0, 6.0)
+        painter.drawPath(path)
 
-        # Progress fill underlay
-        if self._progress > 0.0:
-            fill_w = w * self._progress
-            painter.setBrush(QColor(16, 185, 129, 210))  # Emerald #10B981
-            painter.drawRoundedRect(QRectF(0, 0, fill_w, h), 6.0, 6.0)
-
-        # Border
+        # Crisp border on top, left, bottom + subtle inner divider on right
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor("#10B981"), 1.0))
-        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 6.0, 6.0)
+        border_path = QPainterPath()
+        border_path.moveTo(w - 0.5, 0.5)
+        border_path.lineTo(rad, 0.5)
+        border_path.quadTo(0.5, 0.5, 0.5, rad)
+        border_path.lineTo(0.5, h - rad)
+        border_path.quadTo(0.5, h - 0.5, rad, h - 0.5)
+        border_path.lineTo(w - 0.5, h - 0.5)
+        painter.drawPath(border_path)
+        painter.setPen(QPen(QColor(16, 185, 129, 90), 1.0))
+        painter.drawLine(QPointF(w - 0.5, 5.0), QPointF(w - 0.5, h - 5.0))
 
         # Text
         painter.setPen(QColor("#FCFCFB"))
@@ -1647,14 +1714,21 @@ class VoxDictationCancelledToast(QWidget):
 
 class VoxUpcomingNotesPopover(QWidget):
     """
-    Dynamic upcoming meetings popover anchored above/beside the floating pill.
-    Supports light/dark themes, up to 3 upcoming meetings, an explicit close button,
-    and automatic dismissal on cursor leave, outside click, or Escape.
+    Google Material 3 Upcoming Meetings popover anchored above/beside the floating pill.
+    - Intelligently filters out past/ended, cancelled, declined, all-day noise, and duplicates.
+    - Projects all times, dates, and live countdowns accurately in VOX's active Display Time Zone.
+    - Displays live ongoing meetings first, followed by chronological upcoming meetings (up to 4)
+      with essential details only (title, start/end time, duration, overlap indicator, contextual CTA).
+    - Runs live countdown refreshes ONLY while visible (zero background polling when hidden).
+    - Handles disconnected calendars, sync delays/offline cache, and empty states gracefully.
     """
 
     start_notes_clicked = pyqtSignal(object)  # meeting object or None
     open_vox_clicked = pyqtSignal()
+    open_calendar_clicked = pyqtSignal()
     closed = pyqtSignal()
+
+    MAX_VISIBLE_MEETINGS = 4
 
     def __init__(self, controller: Optional[Any] = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(None)
@@ -1663,10 +1737,15 @@ class VoxUpcomingNotesPopover(QWidget):
         self._meetings: List[Any] = []
         self._theme: str = "dark"
         self._anchor_bar_rect: QRect = QRect()
+        self._last_dock_edge: str = "bottom"
         self._opened_monotonic: float = 0.0
         self._cursor_entered_popover: bool = False
         self._outside_ticks: int = 0
         self._extra_row_widgets: List[QWidget] = []
+        self._empty_mode: str = "clear"  # "meetings" | "clear" | "disconnected" | "sync_error"
+        self._primary_is_live: bool = False
+        self._primary_is_imminent: bool = False
+
         self.setWindowFlags(
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
@@ -1677,67 +1756,127 @@ class VoxUpcomingNotesPopover(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFixedWidth(432)
-        self.setFixedHeight(80)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.card = QFrame(self)
         self.card.setObjectName("upcomingPopoverCard")
         card_col = QVBoxLayout(self.card)
-        card_col.setContentsMargins(16, 12, 12, 12)
-        card_col.setSpacing(8)
+        card_col.setContentsMargins(14, 10, 12, 10)
+        card_col.setSpacing(6)
 
-        # Primary row (preserves legacy lbl_title / lbl_time / btn_start / badge attributes)
-        primary_row = QHBoxLayout()
-        primary_row.setContentsMargins(0, 0, 0, 0)
-        primary_row.setSpacing(12)
+        # Compact Material 3 Header: "Upcoming" + Active TZ chip + optional sync alert + Close (×)
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(2, 0, 0, 2)
+        hdr_row.setSpacing(6)
 
-        self.badge = PlatformBadgeWidget(self.card, badge_size=28)
+        self.lbl_header = QLabel("Upcoming", self.card)
+        hf = get_ui_font(11.5, 700)
+        hf.setFamilies(["Segoe UI Variable", "Segoe UI"])
+        hf.setPixelSize(11)
+        self.lbl_header.setFont(hf)
+        hdr_row.addWidget(self.lbl_header)
+
+        self.lbl_tz_badge = QLabel("", self.card)
+        self.lbl_tz_badge.setObjectName("upcomingTzBadge")
+        tf_tz = get_ui_font(10.5, 600)
+        tf_tz.setFamilies(["Segoe UI Variable", "Segoe UI"])
+        tf_tz.setPixelSize(10)
+        self.lbl_tz_badge.setFont(tf_tz)
+        hdr_row.addWidget(self.lbl_tz_badge)
+
+        self.btn_sync_status = QPushButton("", self.card)
+        self.btn_sync_status.setObjectName("upcomingSyncChip")
+        self.btn_sync_status.setFixedHeight(20)
+        self.btn_sync_status.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sync_status.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_sync_status.clicked.connect(self._on_retry_sync_clicked)
+        self.btn_sync_status.hide()
+        hdr_row.addWidget(self.btn_sync_status)
+
+        hdr_row.addStretch(1)
+
+        self.btn_close = QPushButton("×", self.card)
+        self.btn_close.setObjectName("upcomingPopoverCloseBtn")
+        self.btn_close.setFixedSize(24, 24)
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_close.setToolTip("Close")
+        self.btn_close.setAccessibleName("Close upcoming meetings")
+        self.btn_close.clicked.connect(self.dismiss)
+        hdr_row.addWidget(self.btn_close)
+        card_col.addLayout(hdr_row)
+
+        # Primary meeting container (preserves legacy lbl_title / lbl_time / btn_start / badge attributes)
+        self.primary_frame = QFrame(self.card)
+        self.primary_frame.setObjectName("upcomingPrimaryRow")
+        primary_row = QHBoxLayout(self.primary_frame)
+        primary_row.setContentsMargins(8, 8, 8, 8)
+        primary_row.setSpacing(10)
+
+        self.badge = PlatformBadgeWidget(self.primary_frame, badge_size=28)
         primary_row.addWidget(self.badge)
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
-        self.lbl_title = QLabel("Start a New Note", self.card)
+        self.lbl_title = QLabel("Start a New Note", self.primary_frame)
         tf = get_ui_font(13, 600)
         tf.setFamilies(["Segoe UI Variable", "Segoe UI"])
         tf.setPixelSize(13)
         self.lbl_title.setFont(tf)
         text_col.addWidget(self.lbl_title)
 
-        self.lbl_time = QLabel("No upcoming calendar meetings", self.card)
+        self.lbl_time = QLabel("No upcoming calendar meetings", self.primary_frame)
         sf = get_ui_font(11.5, 400)
         sf.setFamilies(["Segoe UI Variable", "Segoe UI"])
-        sf.setPixelSize(12)
+        sf.setPixelSize(11)
         self.lbl_time.setFont(sf)
         text_col.addWidget(self.lbl_time)
         primary_row.addLayout(text_col, 1)
 
-        self.btn_start = QPushButton("Start notes", self.card)
-        self.btn_start.setFixedHeight(34)
+        self.btn_start = QPushButton("Start notes", self.primary_frame)
+        self.btn_start.setObjectName("upcomingPrimaryActionBtn")
+        self.btn_start.setFixedHeight(30)
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_start.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_start.clicked.connect(lambda: (self.dismiss(), self.start_notes_clicked.emit(self._meeting)))
+        self.btn_start.clicked.connect(self._on_primary_action_clicked)
         primary_row.addWidget(self.btn_start)
 
-        self.btn_close = QPushButton("×", self.card)
-        self.btn_close.setObjectName("upcomingPopoverCloseBtn")
-        self.btn_close.setFixedSize(26, 26)
-        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_close.setToolTip("Close")
-        self.btn_close.setAccessibleName("Close upcoming meetings")
-        self.btn_close.clicked.connect(self.dismiss)
-        primary_row.addWidget(self.btn_close, 0, Qt.AlignmentFlag.AlignTop)
+        card_col.addWidget(self.primary_frame)
 
-        card_col.addLayout(primary_row)
-
+        # Extra upcoming meeting rows (rows 2..4)
         self._extra_rows_host = QWidget(self.card)
         self._extra_rows_layout = QVBoxLayout(self._extra_rows_host)
-        self._extra_rows_layout.setContentsMargins(0, 4, 0, 0)
-        self._extra_rows_layout.setSpacing(6)
+        self._extra_rows_layout.setContentsMargins(0, 2, 0, 0)
+        self._extra_rows_layout.setSpacing(2)
         self._extra_rows_host.setVisible(False)
         card_col.addWidget(self._extra_rows_host)
+
+        # Subtle compact footer bar: Open Calendar + Ad-hoc note
+        self._footer_frame = QFrame(self.card)
+        self._footer_frame.setObjectName("upcomingFooter")
+        ftr_lay = QHBoxLayout(self._footer_frame)
+        ftr_lay.setContentsMargins(4, 6, 4, 0)
+        ftr_lay.setSpacing(8)
+
+        self.btn_open_calendar = QPushButton("Open Calendar →", self._footer_frame)
+        self.btn_open_calendar.setObjectName("upcomingFooterLink")
+        self.btn_open_calendar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_calendar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_open_calendar.clicked.connect(self._on_open_calendar_clicked)
+        ftr_lay.addWidget(self.btn_open_calendar)
+
+        ftr_lay.addStretch(1)
+
+        self.btn_adhoc_note = QPushButton("New ad-hoc note", self._footer_frame)
+        self.btn_adhoc_note.setObjectName("upcomingFooterLink")
+        self.btn_adhoc_note.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_adhoc_note.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_adhoc_note.clicked.connect(lambda: (self.dismiss(), self.start_notes_clicked.emit(None)))
+        ftr_lay.addWidget(self.btn_adhoc_note)
+
+        card_col.addWidget(self._footer_frame)
 
         outer.addWidget(self.card)
 
@@ -1750,51 +1889,111 @@ class VoxUpcomingNotesPopover(QWidget):
         self._leave_dismiss_timer.setInterval(380)
         self._leave_dismiss_timer.timeout.connect(self._on_leave_timeout)
 
+        # Live countdown refresh runs ONLY while visible (zero background polling when hidden)
+        self._live_refresh_timer = QTimer(self)
+        self._live_refresh_timer.setInterval(15000)
+        self._live_refresh_timer.timeout.connect(self._refresh_in_place_if_visible)
+
         self.apply_theme("dark")
+
+    def _on_primary_action_clicked(self) -> None:
+        if self._empty_mode == "disconnected":
+            self._on_open_calendar_clicked()
+            return
+        if self._empty_mode == "sync_error":
+            self._on_retry_sync_clicked()
+            return
+        mtg = self._meeting
+        self.dismiss()
+        self.start_notes_clicked.emit(mtg)
+
+    def _on_open_calendar_clicked(self) -> None:
+        self.dismiss()
+        self.open_calendar_clicked.emit()
+
+    def _on_retry_sync_clicked(self) -> None:
+        if self.controller and hasattr(self.controller, "sync_all_calendars"):
+            try:
+                self.controller.sync_all_calendars(force=True)
+            except Exception as exc:
+                logger.debug("Retry calendar sync from popover failed: %s", exc)
+        if hasattr(self, "btn_sync_status"):
+            self.btn_sync_status.setText("Syncing...")
+            self.btn_sync_status.show()
+
+    def _refresh_in_place_if_visible(self) -> None:
+        if self.isVisible() and self._anchor_bar_rect.isValid():
+            self.refresh_and_position(self._anchor_bar_rect, self._last_dock_edge, reposition=False)
 
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
-        if self._theme == "light":
-            bg = "#FFFFFF"
-            border = "rgba(17, 24, 39, 0.14)"
-            fg = "#111827"
-            muted = "#6B7280"
-            btn_bg = "#EEF2FF"
-            btn_hover = "#E0E7FF"
-            btn_fg = "#1E40AF"
-            close_fg = "#6B7280"
-            close_hover = "rgba(17, 24, 39, 0.08)"
-            sep = "rgba(17, 24, 39, 0.08)"
-        else:
-            bg = "#191919"
-            border = "rgba(255, 255, 255, 0.14)"
-            fg = "#FFFFFF"
-            muted = "#9CA3AF"
-            btn_bg = "#2A2A2E"
-            btn_hover = "#3A3A40"
-            btn_fg = "#FFFFFF"
-            close_fg = "#9CA3AF"
-            close_hover = "rgba(255, 255, 255, 0.12)"
-            sep = "rgba(255, 255, 255, 0.09)"
+        t = get_theme_tokens(self._theme)
+        bg = t["surface"]
+        border = t["border"] if self._theme == "dark" else t["outline_variant"]
+        fg = t["text_primary"]
+        muted = t["text_muted"]
+        sec = t["text_secondary"]
+        sep = t["outline_variant"]
+        chip_bg = t["surface_container"]
+        primary_row_bg = (
+            t["accent_emerald_tint"]
+            if self._primary_is_live
+            else (t["accent_dawn_tint"] if self._primary_is_imminent else t["surface_container_low"])
+        )
+        primary_row_border = (
+            t["accent_emerald"]
+            if self._primary_is_live
+            else (t["dawn_btn_border"] if self._primary_is_imminent else "transparent")
+        )
+        btn_bg = t["primary_btn_bg"] if (self._primary_is_live or self._primary_is_imminent) else t["accent_dawn"]
+        btn_hover = t["primary_btn_hover"] if (self._primary_is_live or self._primary_is_imminent) else t["accent_dawn_hover"]
+        btn_fg = t["primary_btn_text"] if (self._primary_is_live or self._primary_is_imminent) else t["accent_dawn_text"]
+        time_col = t["accent_emerald"] if self._primary_is_live else (t["accent"] if self._primary_is_imminent else muted)
 
         self.card.setStyleSheet(
-            f"QFrame#upcomingPopoverCard {{ background-color: {bg}; border: 1px solid {border}; border-radius: 18px; }}"
+            f"QFrame#upcomingPopoverCard {{ background-color: {bg}; border: 1px solid {border}; border-radius: 16px; }}"
+        )
+        self.lbl_header.setStyleSheet(
+            f"color: {muted}; background: transparent; border: none; letter-spacing: 0.4px;"
+        )
+        self.lbl_tz_badge.setStyleSheet(
+            f"QLabel#upcomingTzBadge {{ background-color: {chip_bg}; color: {sec}; border: 1px solid {sep}; "
+            f"border-radius: 7px; padding: 1px 6px; }}"
+        )
+        self.btn_sync_status.setStyleSheet(
+            f"QPushButton#upcomingSyncChip {{ background-color: {t['status_warning_bg']}; color: {t['status_warning_text']}; "
+            f"border: 1px solid {t['status_warning']}; border-radius: 10px; padding: 0px 8px; font-size: 10px; font-weight: 600; }}"
+            f"QPushButton#upcomingSyncChip:hover {{ opacity: 0.9; }}"
+        )
+        self.primary_frame.setStyleSheet(
+            f"QFrame#upcomingPrimaryRow {{ background-color: {primary_row_bg}; "
+            f"border: 1px solid {primary_row_border}; border-radius: 12px; }}"
         )
         self.lbl_title.setStyleSheet(f"color: {fg}; background: transparent; border: none;")
-        self.lbl_time.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+        self.lbl_time.setStyleSheet(f"color: {time_col}; background: transparent; border: none;")
         self.btn_start.setStyleSheet(
-            f"QPushButton {{ background-color: {btn_bg}; color: {btn_fg}; border: none; "
-            f"border-radius: 10px; padding: 0px 14px; font-size: 12px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background-color: {btn_hover}; }}"
+            f"QPushButton#upcomingPrimaryActionBtn {{ background-color: {btn_bg}; color: {btn_fg}; border: none; "
+            f"border-radius: 15px; padding: 0px 13px; font-size: 11.5px; font-weight: 600; }}"
+            f"QPushButton#upcomingPrimaryActionBtn:hover {{ background-color: {btn_hover}; }}"
         )
         self.btn_close.setStyleSheet(
-            f"QPushButton#upcomingPopoverCloseBtn {{ background: transparent; color: {close_fg}; border: none; "
-            f"border-radius: 13px; font-size: 15px; font-weight: 600; padding: 0px; }}"
-            f"QPushButton#upcomingPopoverCloseBtn:hover {{ background: {close_hover}; color: {fg}; }}"
+            f"QPushButton#upcomingPopoverCloseBtn {{ background: transparent; color: {muted}; border: none; "
+            f"border-radius: 12px; font-size: 15px; font-weight: 600; padding: 0px; }}"
+            f"QPushButton#upcomingPopoverCloseBtn:hover {{ background: {t['surface_hover']}; color: {fg}; }}"
         )
+        self._footer_frame.setStyleSheet(
+            f"QFrame#upcomingFooter {{ background: transparent; border: none; border-top: 1px solid {sep}; }}"
+        )
+        footer_btn_qss = (
+            f"QPushButton#upcomingFooterLink {{ background: transparent; color: {sec}; border: none; "
+            f"border-radius: 6px; padding: 2px 6px; font-size: 11px; font-weight: 600; }}"
+            f"QPushButton#upcomingFooterLink:hover {{ background: {t['surface_hover']}; color: {t['accent']}; }}"
+        )
+        self.btn_open_calendar.setStyleSheet(footer_btn_qss)
+        self.btn_adhoc_note.setStyleSheet(footer_btn_qss)
         for row_w in self._extra_row_widgets:
             row_w.setStyleSheet(
-                f"QFrame#upcomingExtraRow {{ background: transparent; border-top: 1px solid {sep}; padding-top: 6px; }}"
+                f"QFrame#upcomingExtraRow {{ background: transparent; border: none; border-top: 1px solid {sep}; }}"
             )
 
     set_theme = apply_theme
@@ -1802,6 +2001,7 @@ class VoxUpcomingNotesPopover(QWidget):
     def dismiss(self) -> None:
         self._dismiss_poll_timer.stop()
         self._leave_dismiss_timer.stop()
+        self._live_refresh_timer.stop()
         if self.isVisible():
             self.hide()
         self.closed.emit()
@@ -1817,18 +2017,95 @@ class VoxUpcomingNotesPopover(QWidget):
             item = self._extra_rows_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._extra_row_widgets.clear()
         self._extra_rows_host.setVisible(False)
 
     @staticmethod
-    def _format_meeting_time_label(mtg: Any) -> str:
-        st = getattr(mtg, "local_start_time", None) or getattr(mtg, "start_time", None)
-        et = getattr(mtg, "local_end_time", None) or getattr(mtg, "end_time", None)
-        if st and et:
-            return f"{st.strftime('%I:%M %p').lstrip('0').lower()} - {et.strftime('%I:%M %p').lstrip('0').lower()}"
-        mins = int(getattr(mtg, "minutes_until_start", 0) or 0)
-        return "Starting now" if mins <= 0 else f"Starts in {mins} min"
+    def _format_duration_compact(st_dt: Any, et_dt: Any) -> str:
+        try:
+            mins = max(0, int(round((et_dt - st_dt).total_seconds() / 60.0)))
+        except Exception:
+            return ""
+        if mins <= 0:
+            return ""
+        h, m = divmod(mins, 60)
+        if h and m:
+            return f"{h}h {m}m"
+        if h:
+            return f"{h}h"
+        return f"{m}m"
+
+    @classmethod
+    def _format_meeting_time_label(
+        cls,
+        mtg: Any,
+        *,
+        now_utc: Optional[Any] = None,
+        overlaps: bool = False,
+    ) -> Tuple[str, bool, bool]:
+        """
+        Return (formatted_subtitle, is_live_now, is_starting_soon) projected cleanly
+        into VOX's active Display Time Zone.
+        """
+        from datetime import datetime, timedelta, timezone as _tz
+        from voxlocal.calendar.unified_engine import _extract_meeting_utc_bounds
+        from voxlocal.core.timezone_service import (
+            convert_to_display_tz,
+            today_in_display_tz,
+        )
+
+        ref_utc = now_utc or datetime.now(_tz.utc)
+        if ref_utc.tzinfo is None:
+            ref_utc = ref_utc.replace(tzinfo=_tz.utc)
+        else:
+            ref_utc = ref_utc.astimezone(_tz.utc)
+
+        st_utc, et_utc = _extract_meeting_utc_bounds(mtg)
+        if st_utc is None or et_utc is None:
+            mins = int(getattr(mtg, "minutes_until_start", 0) or 0)
+            txt = "Starting now" if mins <= 0 else f"In {mins}m"
+            return txt, mins <= 0, 0 <= mins <= 15
+
+        st_disp = convert_to_display_tz(st_utc)
+        et_disp = convert_to_display_tz(et_utc)
+        today_d = today_in_display_tz()
+        tom_d = today_d + timedelta(days=1)
+
+        start_str = st_disp.strftime("%I:%M %p").lstrip("0")
+        end_str = et_disp.strftime("%I:%M %p").lstrip("0")
+        if st_disp.strftime("%p") == et_disp.strftime("%p"):
+            time_range = f"{st_disp.strftime('%I:%M').lstrip('0')}–{end_str}"
+        else:
+            time_range = f"{start_str}–{end_str}"
+
+        dur_str = cls._format_duration_compact(st_utc, et_utc)
+        dur_suffix = f" · {dur_str}" if dur_str else ""
+        ov_suffix = " · Overlaps" if overlaps else ""
+
+        secs_until = (st_utc - ref_utc).total_seconds()
+        secs_left = (et_utc - ref_utc).total_seconds()
+
+        if secs_until <= 0 < secs_left:
+            mins_left = max(1, int(round(secs_left / 60.0)))
+            left_lbl = f"{mins_left}m left" if mins_left < 60 else f"{mins_left // 60}h {mins_left % 60}m left"
+            return f"● Live · {left_lbl} · {time_range}{ov_suffix}", True, False
+
+        if 0 < secs_until <= 3600:
+            mins_until = max(1, int((secs_until + 59) // 60))
+            lead_lbl = "Starting now" if mins_until <= 1 else f"In {mins_until}m"
+            return f"{lead_lbl} · {time_range}{dur_suffix}{ov_suffix}", False, mins_until <= 15
+
+        ev_date = st_disp.date()
+        if ev_date == today_d:
+            day_lbl = "Today"
+        elif ev_date == tom_d:
+            day_lbl = "Tomorrow"
+        else:
+            day_lbl = st_disp.strftime("%a, %b %d").replace(" 0", " ")
+        return f"{day_lbl} · {time_range}{dur_suffix}{ov_suffix}", False, False
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -1838,10 +2115,12 @@ class VoxUpcomingNotesPopover(QWidget):
         self._outside_ticks = 0
         if not self._is_offscreen_platform():
             self._dismiss_poll_timer.start()
+            self._live_refresh_timer.start()
 
     def hideEvent(self, event) -> None:
         self._dismiss_poll_timer.stop()
         self._leave_dismiss_timer.stop()
+        self._live_refresh_timer.stop()
         super().hideEvent(event)
 
     def enterEvent(self, event) -> None:
@@ -1920,105 +2199,228 @@ class VoxUpcomingNotesPopover(QWidget):
         except Exception:
             pass
 
-    def refresh_and_position(self, bar_rect: QRect, dock_edge: str = "bottom") -> None:
-        self._anchor_bar_rect = QRect(bar_rect)
-        upcoming: List[Any] = []
-        if self.controller:
-            try:
-                if hasattr(self.controller, "calendar_engine") and hasattr(self.controller.calendar_engine, "get_upcoming_meetings"):
-                    upcoming = list(self.controller.calendar_engine.get_upcoming_meetings(limit=3) or [])
-                elif hasattr(self.controller, "calendar_manager") and hasattr(self.controller.calendar_manager, "get_upcoming_meetings"):
-                    upcoming = list(self.controller.calendar_manager.get_upcoming_meetings(limit=3) or [])
-            except Exception as e:
-                logger.debug("Failed fetching upcoming meeting for popover: %s", e)
-                upcoming = []
+    def _fetch_filtered_upcoming(self) -> Tuple[List[Any], Dict[str, Any]]:
+        """Fetch intelligently filtered upcoming meetings & sync health snapshot."""
+        from voxlocal.calendar.unified_engine import select_upcoming_meetings
 
-        self._meetings = upcoming[:3]
+        health: Dict[str, Any] = {"state": "unknown", "connected_accounts": 0}
+        raw_items: List[Any] = []
+        if not self.controller:
+            return [], health
+
+        engine = getattr(self.controller, "calendar_engine", None)
+        mgr = getattr(self.controller, "calendar_manager", None)
+        cal = engine or mgr
+        if cal is None:
+            return [], health
+
+        if hasattr(cal, "get_sync_health_summary"):
+            try:
+                res_h = cal.get_sync_health_summary()
+                if isinstance(res_h, dict):
+                    health = dict(res_h)
+            except Exception:
+                pass
+        try:
+            from voxlocal.calendar.unified_engine import UnifiedCalendarEngine
+            if isinstance(cal, UnifiedCalendarEngine):
+                raw_items = list(cal.get_next_upcoming_meetings(limit=self.MAX_VISIBLE_MEETINGS, horizon_hours=168.0) or [])
+            elif hasattr(cal, "get_upcoming_meetings"):
+                # Pass through select_upcoming_meetings so mocks & legacy providers are also strictly filtered
+                fetched = list(cal.get_upcoming_meetings() or [])
+                if not fetched:
+                    fetched = list(cal.get_upcoming_meetings(limit=self.MAX_VISIBLE_MEETINGS) or [])
+                raw_items = select_upcoming_meetings(
+                    fetched,
+                    limit=self.MAX_VISIBLE_MEETINGS,
+                    horizon_hours=168.0,
+                    include_ongoing=True,
+                    include_all_day=False,
+                )
+        except Exception as e:
+            logger.debug("Failed fetching upcoming meeting for popover: %s", e)
+            raw_items = []
+        return raw_items[: self.MAX_VISIBLE_MEETINGS], health
+
+    def refresh_and_position(
+        self,
+        bar_rect: QRect,
+        dock_edge: str = "bottom",
+        *,
+        reposition: bool = True,
+    ) -> None:
+        from datetime import datetime, timezone as _tz
+        from voxlocal.calendar.base import is_valid_meeting_join_url
+        from voxlocal.calendar.unified_engine import detect_overlapping_meeting_indices
+        from voxlocal.core.timezone_service import (
+            get_display_timezone_id,
+            get_tz_city_label,
+            get_tz_offset_str,
+            get_tz_short_label,
+            now_in_display_tz,
+        )
+
+        self._anchor_bar_rect = QRect(bar_rect)
+        self._last_dock_edge = dock_edge or "bottom"
+
+        # Update Display Time Zone chip in header
+        tz_id = get_display_timezone_id()
+        now_disp = now_in_display_tz()
+        tz_abbr = get_tz_short_label(tz_id, ref_dt=now_disp)
+        tz_city = get_tz_city_label(tz_id)
+        tz_off = get_tz_offset_str(tz_id, ref_dt=now_disp)
+        self.lbl_tz_badge.setText(tz_abbr)
+        self.lbl_tz_badge.setToolTip(f"Display Time Zone: {tz_city} ({tz_off}) · Change in Calendar or Settings")
+
+        upcoming, health = self._fetch_filtered_upcoming()
+        health_state = str(health.get("state") or "unknown").lower()
+        connected_cnt = int(health.get("connected_accounts", 0) or 0)
+
+        # Show sync badge ONLY when degraded/offline/syncing (silent when healthy)
+        if health_state == "syncing":
+            self.btn_sync_status.setText("Syncing...")
+            self.btn_sync_status.setToolTip("Synchronizing connected calendars")
+            self.btn_sync_status.show()
+        elif health_state in ("offline_cached", "partial"):
+            self.btn_sync_status.setText("Offline · Retry")
+            self.btn_sync_status.setToolTip("Showing cached meetings — click to retry sync")
+            self.btn_sync_status.show()
+        elif health_state == "attention_needed":
+            self.btn_sync_status.setText("Sync error · Retry")
+            self.btn_sync_status.setToolTip("Calendar sync needs attention — click to retry")
+            self.btn_sync_status.show()
+        else:
+            self.btn_sync_status.hide()
+
+        self._meetings = list(upcoming)
         self._clear_extra_rows()
+        now_utc = datetime.now(_tz.utc)
+        overlap_indices = detect_overlapping_meeting_indices(self._meetings)
+        t = get_theme_tokens(self._theme)
 
         if self._meetings:
+            self._empty_mode = "meetings"
             mtg = self._meetings[0]
             self._meeting = mtg
-            title = str(getattr(mtg, "title", "Upcoming Meeting") or "Upcoming Meeting")
-            self.lbl_title.setText(self.lbl_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 200))
-            self.lbl_time.setText(self._format_meeting_time_label(mtg))
+            title = str(getattr(mtg, "title", "Upcoming Meeting") or "Upcoming Meeting").strip()
+            self.lbl_title.setText(self.lbl_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 224))
+            self.lbl_title.setToolTip(title)
+            sub_txt, is_live, is_soon = self._format_meeting_time_label(
+                mtg, now_utc=now_utc, overlaps=(0 in overlap_indices)
+            )
+            self._primary_is_live = is_live
+            self._primary_is_imminent = is_soon
+            self.lbl_time.setText(sub_txt)
             self.badge.set_platform(resolve_platform_badge(str(getattr(mtg, "platform", "generic"))))
-            has_join = bool(getattr(mtg, "join_url", "") or getattr(mtg, "meeting_url", ""))
-            self.btn_start.setText("Join & notes" if has_join else "Start notes")
+            join_url = getattr(mtg, "join_url", None) or getattr(mtg, "meeting_url", None)
+            has_join = is_valid_meeting_join_url(join_url)
+            self.btn_start.setText("Join && notes" if has_join else "Start notes")
+            self.btn_start.setToolTip("Open meeting link & start Notetaker" if has_join else "Start Notetaker for this meeting")
+            self.btn_adhoc_note.show()
 
-            fg = "#111827" if self._theme == "light" else "#FFFFFF"
-            muted = "#6B7280" if self._theme == "light" else "#9CA3AF"
-            btn_bg = "#EEF2FF" if self._theme == "light" else "#2A2A2E"
-            btn_hover = "#E0E7FF" if self._theme == "light" else "#3A3A40"
-            btn_fg = "#1E40AF" if self._theme == "light" else "#FFFFFF"
-            for extra in self._meetings[1:3]:
+            for idx, extra in enumerate(self._meetings[1 : self.MAX_VISIBLE_MEETINGS], start=1):
                 row_f = QFrame(self._extra_rows_host)
                 row_f.setObjectName("upcomingExtraRow")
                 rl = QHBoxLayout(row_f)
-                rl.setContentsMargins(0, 6, 0, 0)
+                rl.setContentsMargins(8, 7, 8, 5)
                 rl.setSpacing(10)
-                ebadge = PlatformBadgeWidget(row_f, badge_size=22)
+                ebadge = PlatformBadgeWidget(row_f, badge_size=24)
                 ebadge.set_platform(resolve_platform_badge(str(getattr(extra, "platform", "generic"))))
                 rl.addWidget(ebadge)
+
                 ecol = QVBoxLayout()
                 ecol.setContentsMargins(0, 0, 0, 0)
                 ecol.setSpacing(1)
-                etitle = str(getattr(extra, "title", "Upcoming Meeting") or "Upcoming Meeting")
-                elbl = QLabel(self.lbl_title.fontMetrics().elidedText(etitle, Qt.TextElideMode.ElideRight, 200), row_f)
-                elbl.setStyleSheet(f"color: {fg}; font-size: 12px; font-weight: 600; background: transparent; border: none;")
-                etime = QLabel(self._format_meeting_time_label(extra), row_f)
-                etime.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent; border: none;")
+                etitle = str(getattr(extra, "title", "Upcoming Meeting") or "Upcoming Meeting").strip()
+                elbl = QLabel(self.lbl_title.fontMetrics().elidedText(etitle, Qt.TextElideMode.ElideRight, 218), row_f)
+                elbl.setToolTip(etitle)
+                elbl.setStyleSheet(
+                    f"color: {t['text_primary']}; font-size: 12px; font-weight: 600; background: transparent; border: none;"
+                )
+                esub, e_live, e_soon = self._format_meeting_time_label(
+                    extra, now_utc=now_utc, overlaps=(idx in overlap_indices)
+                )
+                etime_col = t["accent_emerald"] if e_live else (t["accent"] if e_soon else t["text_muted"])
+                etime = QLabel(esub, row_f)
+                etime.setStyleSheet(
+                    f"color: {etime_col}; font-size: 11px; background: transparent; border: none;"
+                )
                 ecol.addWidget(elbl)
                 ecol.addWidget(etime)
                 rl.addLayout(ecol, 1)
-                ebtn = QPushButton("Start notes", row_f)
-                ebtn.setFixedHeight(28)
+
+                e_url = getattr(extra, "join_url", None) or getattr(extra, "meeting_url", None)
+                e_has_join = is_valid_meeting_join_url(e_url)
+                ebtn = QPushButton("Join && notes" if e_has_join else "Start notes", row_f)
+                ebtn.setFixedHeight(26)
                 ebtn.setCursor(Qt.CursorShape.PointingHandCursor)
                 ebtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                ebtn.setToolTip("Open meeting link & start Notetaker" if e_has_join else "Start Notetaker for this meeting")
                 ebtn.setStyleSheet(
-                    f"QPushButton {{ background-color: {btn_bg}; color: {btn_fg}; border: none; "
-                    f"border-radius: 8px; padding: 0px 10px; font-size: 11.5px; font-weight: 600; }}"
-                    f"QPushButton:hover {{ background-color: {btn_hover}; }}"
+                    f"QPushButton {{ background-color: {t['surface_container']}; color: {t['text_primary']}; "
+                    f"border: 1px solid {t['outline_variant']}; border-radius: 13px; padding: 0px 10px; "
+                    f"font-size: 11px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ background-color: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
+                    f"border-color: {t['dawn_btn_border']}; }}"
                 )
                 ebtn.clicked.connect(lambda _=False, m=extra: (self.dismiss(), self.start_notes_clicked.emit(m)))
                 rl.addWidget(ebtn)
                 self._extra_rows_layout.addWidget(row_f)
                 self._extra_row_widgets.append(row_f)
+
             if self._extra_row_widgets:
                 self._extra_rows_host.setVisible(True)
-                self.setFixedHeight(80 + len(self._extra_row_widgets) * 52)
-            else:
-                self.setFixedHeight(80)
         else:
             self._meeting = None
-            self.lbl_title.setText("No meetings for today")
-            self.lbl_time.setText("No upcoming meetings scheduled")
+            self._primary_is_live = False
+            self._primary_is_imminent = False
             self.badge.set_platform("generic_meeting")
-            self.btn_start.setText("Start notes")
-            self.setFixedHeight(80)
+            if health_state == "not_connected":
+                self._empty_mode = "disconnected"
+                self.lbl_title.setText("No calendar connected")
+                self.lbl_time.setText("Connect Outlook, Google, or .ics to see upcoming calls")
+                self.btn_start.setText("Connect")
+                self.btn_adhoc_note.show()
+            elif health_state in ("attention_needed", "offline_cached") and connected_cnt > 0:
+                self._empty_mode = "sync_error"
+                self.lbl_title.setText("Calendar temporarily unavailable")
+                self.lbl_time.setText("Check connection or retry syncing your schedule")
+                self.btn_start.setText("Retry sync")
+                self.btn_adhoc_note.show()
+            else:
+                self._empty_mode = "clear"
+                self.lbl_title.setText("You're all clear")
+                self.lbl_time.setText("No upcoming meetings in the next 7 days")
+                self.btn_start.setText("Start notes")
+                self.btn_adhoc_note.hide()
 
         self.apply_theme(self._theme)
+        self.card.adjustSize()
+        self.adjustSize()
+        target_h = max(124, self.sizeHint().height())
+        self.setFixedHeight(target_h)
 
-        edge = (dock_edge or "bottom").lower()
-        gap = 8
-        if edge == "right":
-            x = bar_rect.left() - self.width() - gap
-            y = bar_rect.center().y() - self.height() // 2
-        elif edge == "left":
-            x = bar_rect.right() + gap
-            y = bar_rect.center().y() - self.height() // 2
-        else:
-            x = bar_rect.center().x() - self.width() // 2
-            y = bar_rect.top() - self.height() - gap
+        if reposition:
+            edge = (dock_edge or "bottom").lower()
+            gap = 8
+            if edge == "right":
+                x = bar_rect.left() - self.width() - gap
+                y = bar_rect.center().y() - self.height() // 2
+            elif edge == "left":
+                x = bar_rect.right() + gap
+                y = bar_rect.center().y() - self.height() // 2
+            else:
+                x = bar_rect.center().x() - self.width() // 2
+                y = bar_rect.top() - self.height() - gap
 
-        screen = QGuiApplication.screenAt(bar_rect.center()) or QGuiApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            x = max(avail.left() + 8, min(x, avail.right() - self.width() - 8))
-            y = max(avail.top() + 8, min(y, avail.bottom() - self.height() - 8))
-        self.move(x, y)
-        self.show()
-        self.raise_()
+            screen = QGuiApplication.screenAt(bar_rect.center()) or QGuiApplication.primaryScreen()
+            if screen:
+                avail = screen.availableGeometry()
+                x = max(avail.left() + 8, min(x, avail.right() - self.width() - 8))
+                y = max(avail.top() + 8, min(y, avail.bottom() - self.height() - 8))
+            self.move(x, y)
+            self.show()
+            self.raise_()
         self.card.update()
 
 
@@ -2592,30 +2994,41 @@ class VoxContextualMeetingPanel(QWidget):
         self.adjustSize()
 
     def _refresh_upcoming(self) -> None:
-        upcoming_list = []
+        from voxlocal.calendar.unified_engine import UnifiedCalendarEngine, select_upcoming_meetings
+
+        upcoming_list: List[Any] = []
         if self.controller:
-            if hasattr(self.controller, "calendar_engine") and hasattr(self.controller.calendar_engine, "get_upcoming_meetings"):
-                upcoming_list = self.controller.calendar_engine.get_upcoming_meetings(limit=1)
-            elif hasattr(self.controller, "calendar_manager") and hasattr(self.controller.calendar_manager, "get_upcoming_meetings"):
-                upcoming_list = self.controller.calendar_manager.get_upcoming_meetings(limit=1)
+            cal = getattr(self.controller, "calendar_engine", None) or getattr(self.controller, "calendar_manager", None)
+            if cal is not None:
+                try:
+                    if isinstance(cal, UnifiedCalendarEngine):
+                        upcoming_list = list(cal.get_next_upcoming_meetings(limit=1) or [])
+                    elif hasattr(cal, "get_upcoming_meetings"):
+                        fetched = list(cal.get_upcoming_meetings() or [])
+                        if not fetched:
+                            fetched = list(cal.get_upcoming_meetings(limit=1) or [])
+                        upcoming_list = select_upcoming_meetings(fetched, limit=1)
+                except Exception:
+                    upcoming_list = []
 
         if upcoming_list:
             mtg = upcoming_list[0]
             self._upcoming_meeting = mtg
-            self.lbl_up_title.setText(str(getattr(mtg, "title", "Upcoming Meeting"))[:28])
-            mins = int(getattr(mtg, "minutes_until_start", 10))
-            time_txt = "Starting now" if mins <= 0 else f"Starts in {mins} min"
-            self.lbl_up_time.setText(time_txt)
-            plat = str(getattr(mtg, "platform", "teams"))
+            title = str(getattr(mtg, "title", "Upcoming Meeting") or "Upcoming Meeting").strip()
+            self.lbl_up_title.setText(self.lbl_up_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 180))
+            self.lbl_up_title.setToolTip(title)
+            sub_txt, _is_live, _is_soon = VoxUpcomingNotesPopover._format_meeting_time_label(mtg)
+            self.lbl_up_time.setText(sub_txt)
+            plat = str(getattr(mtg, "platform", "generic"))
             self.up_badge.set_platform(resolve_platform_badge(plat))
             self.btn_join_up.setText("Switch" if self._is_active_recording else "Start notes")
             self.btn_join_up.setVisible(True)
         else:
             self._upcoming_meeting = None
-            self.lbl_up_title.setText("No upcoming calendar meetings")
-            self.lbl_up_time.setText("Connect your calendar in Settings")
+            self.lbl_up_title.setText("No upcoming meetings")
+            self.lbl_up_time.setText("Open Calendar to manage schedules")
             self.up_badge.set_platform("generic_meeting")
-            self.btn_join_up.setText("Connect")
+            self.btn_join_up.setText("Calendar")
             self.btn_join_up.setVisible(True)
 
     def update_meeting_timer(self, elapsed_str: str) -> None:
@@ -2815,6 +3228,16 @@ class VoxFlowBar(QWidget):
         self._auto_start_duration_ms: int = 5000
         self._auto_start_elapsed_ms: int = 0
 
+        # Auto-dismiss countdown state for CARD_NOTIFICATION (never auto-joins on inactivity)
+        self._auto_dismiss_duration_ms: int = 5000
+        self._auto_dismiss_elapsed_ms: int = 0
+        self._auto_dismiss_progress: float = 1.0
+        self._auto_dismiss_paused: bool = False
+        self._caret_menu_open: bool = False
+        self._card_action_committed: bool = False
+        self._active_card_key: str = ""
+        self._dismissed_card_keys: set[str] = set()
+
         # Geometry morph animation with cubic spring easing
         self._morph_anim = QVariantAnimation(self)
         self._morph_anim.setDuration(self.morph_duration)
@@ -2829,10 +3252,15 @@ class VoxFlowBar(QWidget):
         self._snap_anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
         self._snap_anim.valueChanged.connect(self._on_snap_pos_step)
 
-        # Auto-start progress timer
+        # Retained for attribute compatibility — NEVER triggers automatic join on inactivity
         self._auto_start_timer = QTimer(self)
         self._auto_start_timer.setInterval(50)
         self._auto_start_timer.timeout.connect(self._on_auto_start_tick)
+
+        # Auto-dismiss countdown timer (40ms smooth sweep; auto-dismisses card on expiry)
+        self._auto_dismiss_timer = QTimer(self)
+        self._auto_dismiss_timer.setInterval(40)
+        self._auto_dismiss_timer.timeout.connect(self._on_auto_dismiss_tick)
 
         # Snooze reminder timer
         self._snooze_timer = QTimer(self)
@@ -2885,6 +3313,9 @@ class VoxFlowBar(QWidget):
         self.upcoming_popover.open_vox_clicked.connect(
             lambda: self.on_open_dashboard(0) if self.on_open_dashboard else None
         )
+        self.upcoming_popover.open_calendar_clicked.connect(
+            lambda: self.on_open_dashboard(8) if self.on_open_dashboard else None
+        )
         self.mistake_card = VoxMistakeSafeguardCard()
         self.mistake_card.discard_clicked.connect(self._on_mistake_discard)
         self.mistake_card.keep_clicked.connect(self._on_mistake_keep)
@@ -2895,7 +3326,7 @@ class VoxFlowBar(QWidget):
         self.contextual_panel.open_scratchpad_requested.connect(self._on_open_scratchpad)
         self.contextual_panel.writing_mode_selected.connect(self._on_panel_mode_selected)
         self.contextual_panel.connect_calendar_requested.connect(
-            lambda: self.on_open_dashboard(7) if self.on_open_dashboard else None
+            lambda: self.on_open_dashboard(8) if self.on_open_dashboard else None
         )
         self.drag_overlay = VoxDragSnapOverlay()
 
@@ -2930,7 +3361,7 @@ class VoxFlowBar(QWidget):
             pass
 
     def hideEvent(self, event) -> None:
-        for attr in ("_prismatic_timer", "_auto_reset_timer", "_auto_start_timer"):
+        for attr in ("_prismatic_timer", "_auto_reset_timer", "_auto_start_timer", "_auto_dismiss_timer"):
             tmr = getattr(self, attr, None)
             if tmr is not None and tmr.isActive():
                 tmr.stop()
@@ -3135,9 +3566,13 @@ class VoxFlowBar(QWidget):
 
         # --- Page 2: Card Notification layCard Layout (416x80) ---
         self.lay_card_widget = QWidget(self.upper_pill)
-        c_lay = QHBoxLayout(self.lay_card_widget)
-        c_lay.setContentsMargins(16, 12, 16, 12)
-        c_lay.setSpacing(12)
+        card_outer = QVBoxLayout(self.lay_card_widget)
+        card_outer.setContentsMargins(0, 0, 0, 0)
+        card_outer.setSpacing(0)
+
+        c_lay = QHBoxLayout()
+        c_lay.setContentsMargins(14, 10, 10, 8)
+        c_lay.setSpacing(10)
         c_lay.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         self.card_badge = PlatformBadgeWidget(self.lay_card_widget, badge_size=32)
@@ -3152,7 +3587,7 @@ class VoxFlowBar(QWidget):
         self.lbl_card_title.setStyleSheet("color: #FCFCFB; background: transparent; border: none;")
         c_text_col.addWidget(self.lbl_card_title)
 
-        self.lbl_card_subtitle = QLabel("Meeting detected • Click Record to start", self.lay_card_widget)
+        self.lbl_card_subtitle = QLabel("Meeting detected • Join or dismiss", self.lay_card_widget)
         self.lbl_card_subtitle.setFont(get_ui_font(11, 400))
         self.lbl_card_subtitle.setStyleSheet("color: #9C9A94; background: transparent; border: none;")
         c_text_col.addWidget(self.lbl_card_subtitle)
@@ -3163,13 +3598,16 @@ class VoxFlowBar(QWidget):
         btn_box.setSpacing(0)
 
         self.btn_join = JoinButton("Join", self)
+        self.btn_join.setAccessibleName("Join meeting and start notetaker")
         self.btn_join.clicked.connect(self._on_join_clicked)
         btn_box.addWidget(self.btn_join)
 
         self.btn_caret = QPushButton("▼", self)
-        self.btn_caret.setFixedSize(26, 32)
+        self.btn_caret.setFixedSize(24, 32)
         self.btn_caret.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_caret.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_caret.setToolTip("More options")
+        self.btn_caret.setAccessibleName("More meeting notification options")
         self.btn_caret.setStyleSheet(
             "QPushButton { background-color: #065F46; color: #FCFCFB; border: 1px solid #10B981; "
             "border-left: none; border-top-right-radius: 6px; border-bottom-right-radius: 6px; font-size: 10px; }"
@@ -3180,6 +3618,28 @@ class VoxFlowBar(QWidget):
         btn_box.addWidget(self.btn_caret)
 
         c_lay.addLayout(btn_box)
+
+        self.btn_card_dismiss = QPushButton("×", self.lay_card_widget)
+        self.btn_card_dismiss.setObjectName("cardDismissBtn")
+        self.btn_card_dismiss.setFixedSize(26, 26)
+        self.btn_card_dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_card_dismiss.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_card_dismiss.setToolTip("Dismiss")
+        self.btn_card_dismiss.setAccessibleName("Dismiss meeting notification")
+        self.btn_card_dismiss.setStyleSheet(
+            "QPushButton#cardDismissBtn { background: rgba(255, 255, 255, 0.06); color: #A1A1AA; "
+            "border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 13px; "
+            "font-size: 15px; font-weight: 600; padding: 0px; }"
+            "QPushButton#cardDismissBtn:hover { background: rgba(255, 255, 255, 0.14); color: #FFFFFF; }"
+            "QPushButton#cardDismissBtn:pressed { background: rgba(255, 255, 255, 0.20); }"
+        )
+        self.btn_card_dismiss.clicked.connect(self.dismiss_notification)
+        c_lay.addWidget(self.btn_card_dismiss)
+
+        card_outer.addLayout(c_lay, 1)
+
+        self.card_dismiss_line = _AutoDismissProgressLine(self.lay_card_widget)
+        card_outer.addWidget(self.card_dismiss_line)
 
         self.pill_stack.addWidget(self.lay_card_widget)
 
@@ -3247,6 +3707,36 @@ class VoxFlowBar(QWidget):
         if hasattr(self, "btn_join") and hasattr(self.btn_join, "set_progress"):
             self.btn_join.set_progress(self._auto_start_progress)
         self.update()
+
+    @property
+    def auto_dismiss_progress(self) -> float:
+        return self._auto_dismiss_progress
+
+    @auto_dismiss_progress.setter
+    def auto_dismiss_progress(self, val: float) -> None:
+        self._auto_dismiss_progress = max(0.0, min(1.0, float(val)))
+        if hasattr(self, "card_dismiss_line") and self.card_dismiss_line is not None:
+            self.card_dismiss_line.set_progress(self._auto_dismiss_progress, paused=self._auto_dismiss_paused)
+        self.update()
+
+    @staticmethod
+    def _compute_card_notification_key(meta: Dict[str, Any], title: str = "", platform: str = "") -> str:
+        sess = meta.get("session")
+        if sess is not None:
+            sid = str(getattr(sess, "session_id", "") or "").strip()
+            hwnd = int(getattr(sess, "window_hwnd", 0) or 0)
+            if hwnd:
+                return f"hwnd:{hwnd}"
+            if sid:
+                return f"sess:{sid}"
+        cal_mtg = meta.get("calendar_meeting")
+        if cal_mtg is not None:
+            cid = str(getattr(cal_mtg, "id", "") or "").strip()
+            if cid:
+                return f"cal:{cid}"
+        p = (platform or str(meta.get("platform") or "")).strip().lower()
+        t = (title or str(meta.get("title") or "")).strip().lower()
+        return f"sig:{p}:{t}" if (p or t) else ""
 
     def set_pill_state(
         self,
@@ -3316,63 +3806,112 @@ class VoxFlowBar(QWidget):
             self._meeting_finishing = False
             self._finishing_fallback_timer.stop()
             self._auto_start_timer.stop()
+            self._auto_dismiss_timer.stop()
+            self._auto_start_paused = False
+            self._auto_dismiss_paused = False
+            self._card_action_committed = False
+            self._active_card_key = ""
             self._countdown_timer.stop()
             self.auto_start_progress = 0.0
+            self.auto_dismiss_progress = 0.0
             self.target_size = QSize(8, 40) if side_edge else QSize(40, 8)
             self.pill_stack.setCurrentIndex(0)
         elif norm_state == PillState.MINI_MEETING:
             self._auto_start_timer.stop()
+            self._auto_dismiss_timer.stop()
+            self._auto_dismiss_paused = False
+            self._card_action_committed = False
+            self.auto_start_progress = 0.0
+            self.auto_dismiss_progress = 0.0
             self.target_size = QSize(416, 48)
             self.pill_stack.setCurrentIndex(1)
             self._update_stack_badge()
             self._countdown_timer.start()
         elif norm_state == PillState.CARD_NOTIFICATION:
             self._countdown_timer.stop()
+            self._auto_start_timer.stop()
+            self._auto_start_paused = False
+            self.auto_start_progress = 0.0
             self.target_size = QSize(416, 80)
             self.pill_stack.setCurrentIndex(2)
             self._update_stack_badge()
-            auto_rec = True
-            if "auto_start" in meta:
-                auto_rec = bool(meta["auto_start"])
-            elif self.controller and getattr(self.controller, "config", None):
-                cfg = self.controller.config
-                auto_rec = bool(getattr(cfg, "auto_record_calls", True))
-                if bool(getattr(cfg, "prompt_on_call", True)) and "auto_start_delay" not in meta:
-                    auto_rec = False
+
+            # CARD_NOTIFICATION NEVER auto-joins on inactivity.
+            # Auto-join happens ONLY inside AppController when explicitly enabled in Settings.
             is_rec_active = bool(
                 prev_state == PillState.ACTIVE_RECORDING
                 or self._meeting_active
                 or (self.controller and getattr(self.controller, "_capture_state", "") in ("recording", "paused"))
             )
             is_calendar = bool(meta.get("alert_type") or meta.get("calendar_meeting") or meta.get("source") == "calendar")
-            plat_label = str(meta.get("platform") or self._meeting_platform or "Meeting").strip()
-            if plat_label.lower() in ("call", "meeting", "generic", "generic_meeting"):
-                plat_label = "Meeting"
+            raw_plat = str(meta.get("platform") or self._meeting_platform or "Meeting").strip()
+            _plat_display_map = {
+                "teams": "Teams",
+                "microsoft teams": "Teams",
+                "ms_teams": "Teams",
+                "zoom": "Zoom",
+                "meet": "Google Meet",
+                "google_meet": "Google Meet",
+                "google meet": "Google Meet",
+                "webex": "Webex",
+                "slack": "Slack",
+                "discord": "Discord",
+                "whatsapp": "WhatsApp",
+                "call": "Meeting",
+                "meeting": "Meeting",
+                "generic": "Meeting",
+                "generic_meeting": "Meeting",
+            }
+            plat_label = _plat_display_map.get(raw_plat.lower(), raw_plat[:1].upper() + raw_plat[1:] if raw_plat else "Meeting")
             if is_rec_active and not is_calendar:
                 self.btn_join.setText("Switch")
-                sub_txt = f"{plat_label} • Auto-switching..." if auto_rec else f"New {plat_label} call • Click Switch to record"
+                sub_txt = f"New {plat_label} call • Switch or dismiss"
             elif is_calendar:
                 mins = int(meta.get("minutes_until_start", 0) or 0)
-                self.btn_join.setText("Start notes")
+                cal_mtg = meta.get("calendar_meeting")
+                has_join = bool(getattr(cal_mtg, "join_url", "") or getattr(cal_mtg, "meeting_url", "")) if cal_mtg else False
+                self.btn_join.setText("Join" if has_join else "Start notes")
                 sub_txt = "Calendar • Starting now" if mins <= 0 else f"Calendar • Starts in {mins}m"
             else:
-                self.btn_join.setText("Join" if auto_rec else "Record")
-                sub_txt = f"{plat_label} • Auto-joining..." if auto_rec else f"{plat_label} detected • Click Record to start"
+                self.btn_join.setText("Join")
+                sub_txt = f"{plat_label} detected • Join or dismiss"
             if hasattr(self, "lbl_card_subtitle"):
                 self.lbl_card_subtitle.setText(sub_txt)
-            if auto_rec and not self._is_hovered:
-                if not (prev_state == PillState.CARD_NOTIFICATION and self._auto_start_timer.isActive()):
-                    self._start_auto_start_countdown(meta.get("auto_start_delay", 5000))
-            else:
-                self._auto_start_timer.stop()
-                self.auto_start_progress = 0.0
+
+            card_key = self._compute_card_notification_key(meta, self._meeting_title, self._meeting_platform)
+            same_running_card = (
+                prev_state == PillState.CARD_NOTIFICATION
+                and card_key
+                and card_key == self._active_card_key
+                and (self._auto_dismiss_timer.isActive() or self._auto_dismiss_paused)
+            )
+            self._active_card_key = card_key
+            self._card_action_committed = False
+
+            if not same_running_card:
+                dismiss_enabled = bool(meta.get("auto_dismiss", True)) and not self._expanded_from_mini
+                delay_ms = meta.get("auto_dismiss_delay", 5000)
+                if dismiss_enabled:
+                    self._start_auto_dismiss_countdown(delay_ms)
+                else:
+                    self._auto_dismiss_timer.stop()
+                    self._auto_dismiss_paused = False
+                    self.auto_dismiss_progress = 0.0
+                    if hasattr(self, "card_dismiss_line"):
+                        self.card_dismiss_line.hide()
         elif norm_state == PillState.ACTIVE_RECORDING:
             self._meeting_active = True
             self._meeting_finishing = False
             self._auto_start_timer.stop()
+            self._auto_dismiss_timer.stop()
+            self._auto_start_paused = False
+            self._auto_dismiss_paused = False
+            self._card_action_committed = False
+            self._active_card_key = ""
             self._snooze_timer.stop()
             self._countdown_timer.stop()
             self.auto_start_progress = 0.0
+            self.auto_dismiss_progress = 0.0
             self.target_size = QSize(30, 72) if side_edge else QSize(72, 30)
             self.pill_stack.setCurrentIndex(0)
             self.waveform_capsule.set_visual_mode("speech")
@@ -3383,11 +3922,15 @@ class VoxFlowBar(QWidget):
             self.btn_stop.show()
         elif norm_state == PillState.L4_PREVIEW:
             self._auto_start_timer.stop()
+            self._auto_dismiss_timer.stop()
+            self._auto_dismiss_paused = False
             self._countdown_timer.stop()
             self.target_size = QSize(416, 322)
             self.pill_stack.setCurrentIndex(3)
         else:
             self._auto_start_timer.stop()
+            self._auto_dismiss_timer.stop()
+            self._auto_dismiss_paused = False
             self._countdown_timer.stop()
             self.pill_stack.setCurrentIndex(0)
             self.set_state(norm_state, meta.get("message", ""))
@@ -3434,44 +3977,96 @@ class VoxFlowBar(QWidget):
         self.dock_to_edge(self._dock_edge)
         self.update()
 
-    def _start_auto_start_countdown(self, delay_ms: int = 5000) -> None:
-        self._auto_start_duration_ms = max(0, int(delay_ms))
-        self._auto_start_elapsed_ms = 0
-        self.auto_start_progress = 0.0
-        self._auto_start_paused = False
-        if self._auto_start_duration_ms == 0:
-            self._on_join_clicked()
+    def _start_auto_dismiss_countdown(self, delay_ms: int = 5000) -> None:
+        """Start the subtle thin countdown bar that auto-dismisses the card without joining."""
+        dur = max(150, int(delay_ms if delay_ms is not None else 5000))
+        self._auto_dismiss_duration_ms = dur
+        self._auto_dismiss_elapsed_ms = 0
+        self._auto_dismiss_paused = bool(self._is_hovered or self._caret_menu_open)
+        if hasattr(self, "card_dismiss_line"):
+            self.card_dismiss_line.show()
+        self.auto_dismiss_progress = 1.0
+        reduced = bool(
+            self.controller
+            and getattr(self.controller, "config", None)
+            and getattr(self.controller.config, "reduced_motion", False)
+        )
+        self._auto_dismiss_timer.setInterval(200 if reduced else 40)
+        if not self._auto_dismiss_paused:
+            self._auto_dismiss_timer.start()
+        else:
+            self._auto_dismiss_timer.stop()
+
+    def _on_auto_dismiss_tick(self) -> None:
+        if self._state != PillState.CARD_NOTIFICATION or self._card_action_committed:
+            self._auto_dismiss_timer.stop()
             return
-        self._auto_start_timer.start(50)
+        if self._auto_dismiss_paused or self._caret_menu_open:
+            return
+        step = max(20, int(self._auto_dismiss_timer.interval() or 40))
+        self._auto_dismiss_elapsed_ms += step
+        remaining = max(0.0, 1.0 - (self._auto_dismiss_elapsed_ms / float(max(1, self._auto_dismiss_duration_ms))))
+        self.auto_dismiss_progress = remaining
+        if remaining <= 0.0:
+            self._auto_dismiss_timer.stop()
+            self._on_auto_dismiss_timeout()
+
+    def _on_auto_dismiss_timeout(self) -> None:
+        """Inactivity expiry handler: ALWAYS dismisses the card cleanly and NEVER joins a meeting."""
+        if self._state != PillState.CARD_NOTIFICATION or self._card_action_committed:
+            return
+        logger.info("Meeting notification card auto-dismissed after inactivity (no auto-join).")
+        self.dismiss_notification()
+
+    def _start_auto_start_countdown(self, delay_ms: int = 5000) -> None:
+        """Deprecated hook retained for compatibility: routes safely to auto-dismiss, NEVER auto-joining."""
+        self._auto_start_timer.stop()
+        self.auto_start_progress = 0.0
+        self._start_auto_dismiss_countdown(delay_ms if delay_ms and int(delay_ms) > 0 else 5000)
 
     def _on_auto_start_tick(self) -> None:
-        if self._auto_start_paused:
-            return
-        self._auto_start_elapsed_ms += 50
-        p = self._auto_start_elapsed_ms / float(max(1, self._auto_start_duration_ms))
-        self.auto_start_progress = p
-        if self.auto_start_progress >= 1.0:
-            self._auto_start_timer.stop()
-            self._on_join_clicked()
+        """Safety invariant: inactivity timers on the floating pill NEVER trigger a meeting join."""
+        self._auto_start_timer.stop()
+        self.auto_start_progress = 0.0
 
     def _notify_prompt_dismissed(self) -> None:
         meta = dict(getattr(self, "_current_metadata", None) or getattr(self, "_snoozed_metadata", None) or {})
         sess = meta.get("session")
+        cal_mtg = meta.get("calendar_meeting")
         sess_id = getattr(sess, "session_id", "") if sess else ""
+        sess_hwnd = int(getattr(sess, "window_hwnd", 0) or 0) if sess else 0
+        cal_id = getattr(cal_mtg, "id", "") if cal_mtg else ""
+        card_key = self._active_card_key or self._compute_card_notification_key(meta, self._meeting_title, self._meeting_platform)
+        if card_key:
+            self._dismissed_card_keys.add(card_key)
+        p_sig = (self._meeting_platform or str(meta.get("platform") or "")).strip().lower()
+        t_sig = (self._meeting_title or str(meta.get("title") or "")).strip().lower()
+        if p_sig or t_sig:
+            self._dismissed_card_keys.add(f"sig:{p_sig}:{t_sig}")
         if self.controller:
             try:
                 cd = getattr(self.controller, "call_detector", None)
                 if cd is not None and sess_id and hasattr(cd, "mark_decision"):
                     cd.mark_decision(sess_id, "dismissed")
+                dismiss_key = sess_id or (f"cal:{cal_id}" if cal_id else None)
                 if hasattr(self.controller, "dismiss_call_prompt"):
-                    self.controller.dismiss_call_prompt(sess_id or None)
+                    try:
+                        self.controller.dismiss_call_prompt(dismiss_key, window_hwnd=sess_hwnd or None)
+                    except TypeError:
+                        self.controller.dismiss_call_prompt(dismiss_key)
             except Exception as exc:
                 logger.debug("dismiss_call_prompt note: %s", exc)
 
     def _on_join_clicked(self) -> None:
+        if self._state == PillState.CARD_NOTIFICATION and self._card_action_committed:
+            return
+        self._card_action_committed = True
         self._auto_start_timer.stop()
+        self._auto_dismiss_timer.stop()
+        self._auto_dismiss_paused = False
         self._snooze_timer.stop()
         self.auto_start_progress = 0.0
+        self.auto_dismiss_progress = 0.0
         meta = dict(getattr(self, "_current_metadata", None) or {})
         sess = meta.get("session")
         cal_mtg = meta.get("calendar_meeting")
@@ -3513,9 +4108,13 @@ class VoxFlowBar(QWidget):
             self.set_pill_state(PillState.RESTING)
 
     def _on_join_without_notetaker(self) -> None:
+        self._card_action_committed = True
         self._auto_start_timer.stop()
+        self._auto_dismiss_timer.stop()
+        self._auto_dismiss_paused = False
         self._snooze_timer.stop()
         self.auto_start_progress = 0.0
+        self.auto_dismiss_progress = 0.0
         self._notify_prompt_dismissed()
         if self.controller and getattr(self.controller, "_capture_state", "") in ("recording", "paused"):
             self.set_pill_state(PillState.ACTIVE_RECORDING)
@@ -3524,7 +4123,11 @@ class VoxFlowBar(QWidget):
 
     def _show_caret_menu(self) -> None:
         self._auto_start_timer.stop()
-        self._auto_start_paused = True
+        self._auto_dismiss_timer.stop()
+        self._auto_dismiss_paused = True
+        self._caret_menu_open = True
+        if hasattr(self, "card_dismiss_line"):
+            self.card_dismiss_line.set_progress(self._auto_dismiss_progress, paused=True)
 
         menu = QMenu(self)
         menu.setStyleSheet(get_floating_pill_stylesheet(self._theme))
@@ -3537,12 +4140,32 @@ class VoxFlowBar(QWidget):
         act_snooze.triggered.connect(lambda: self.snooze_notification(5))
 
         btn_geo = self.btn_caret.mapToGlobal(QPoint(0, self.btn_caret.height()))
-        menu.exec(btn_geo)
+        try:
+            menu.exec(btn_geo)
+        finally:
+            self._caret_menu_open = False
+            if self._state == PillState.CARD_NOTIFICATION and not self._card_action_committed:
+                try:
+                    still_inside = self.geometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos())
+                except Exception:
+                    still_inside = False
+                if not still_inside:
+                    self._is_hovered = False
+                    self._auto_dismiss_paused = False
+                    if hasattr(self, "card_dismiss_line"):
+                        self.card_dismiss_line.set_progress(self._auto_dismiss_progress, paused=False)
+                    if self._auto_dismiss_progress > 0.0 and not self._expanded_from_mini:
+                        self._auto_dismiss_timer.start()
 
     def dismiss_notification(self) -> None:
+        self._card_action_committed = True
         self._auto_start_timer.stop()
+        self._auto_dismiss_timer.stop()
+        self._auto_start_paused = False
+        self._auto_dismiss_paused = False
         self._snooze_timer.stop()
         self.auto_start_progress = 0.0
+        self.auto_dismiss_progress = 0.0
         self._notify_prompt_dismissed()
         if self.controller and getattr(self.controller, "_capture_state", "") in ("recording", "paused"):
             self.set_pill_state(PillState.ACTIVE_RECORDING)
@@ -3550,8 +4173,13 @@ class VoxFlowBar(QWidget):
             self.set_pill_state(PillState.RESTING)
 
     def snooze_notification(self, minutes: int = 5) -> None:
+        self._card_action_committed = True
         self._auto_start_timer.stop()
+        self._auto_dismiss_timer.stop()
+        self._auto_start_paused = False
+        self._auto_dismiss_paused = False
         self.auto_start_progress = 0.0
+        self.auto_dismiss_progress = 0.0
         self._snoozed_metadata = dict(self._current_metadata or {})
         self._snooze_timer.setInterval(max(1, int(minutes)) * 60 * 1000)
         self._snooze_timer.start()
@@ -3562,10 +4190,15 @@ class VoxFlowBar(QWidget):
 
     def _on_snooze_timeout(self) -> None:
         meta = dict(getattr(self, "_snoozed_metadata", None) or self._current_metadata or {})
+        card_key = self._compute_card_notification_key(meta, str(meta.get("title") or ""), str(meta.get("platform") or ""))
+        if card_key:
+            self._dismissed_card_keys.discard(card_key)
+        meta["auto_start"] = False
         self.show_meeting_reminder(meta)
 
     def show_meeting_reminder(self, reminder_data: Optional[Dict[str, Any]] = None) -> None:
-        data = reminder_data or {}
+        data = dict(reminder_data or {})
+        data["auto_start"] = False
         self.set_pill_state(PillState.CARD_NOTIFICATION, metadata=data)
 
     def get_active_meeting_count(self) -> int:
@@ -3621,13 +4254,24 @@ class VoxFlowBar(QWidget):
             self._state != PillState.ACTIVE_RECORDING or not self._meeting_active or is_different_call
         )
         if can_prompt:
+            cand_meta: Dict[str, Any] = {"platform": platform, "title": title, "auto_start": False}
+            if self.controller:
+                cd = getattr(self.controller, "call_detector", None)
+                s_info = getattr(cd, "active_session", None) if cd else None
+                if s_info is not None:
+                    cand_meta["session"] = s_info
+            card_key = self._compute_card_notification_key(cand_meta, title, platform)
+            sig_key = f"sig:{(platform or '').strip().lower()}:{(title or '').strip().lower()}"
+            if (card_key and card_key in self._dismissed_card_keys) or (sig_key != "sig::" and sig_key in self._dismissed_card_keys):
+                return
             if self._state == PillState.CARD_NOTIFICATION:
-                if self._auto_start_timer.isActive():
-                    return
                 merged_meta = dict(self._current_metadata or {})
                 merged_meta["platform"] = platform
+                merged_meta["auto_start"] = False
                 if title:
                     merged_meta["title"] = title
+                if "session" in cand_meta and "session" not in merged_meta:
+                    merged_meta["session"] = cand_meta["session"]
                 self.set_pill_state(PillState.CARD_NOTIFICATION, metadata=merged_meta, animated=False)
                 return
             self._meeting_finishing = False
@@ -3635,11 +4279,27 @@ class VoxFlowBar(QWidget):
             self.active_recording_capsule.set_finishing(False)
             self.set_pill_state(
                 PillState.CARD_NOTIFICATION,
-                metadata={"platform": platform, "title": title},
+                metadata=cand_meta,
             )
 
     def _on_controller_call_ended(self, platform: str) -> None:
         self._snooze_timer.stop()
+        self._auto_dismiss_timer.stop()
+        # Clear dismissed key for ended session so a fresh future call can notify normally
+        meta = dict(self._current_metadata or {})
+        key = self._active_card_key or self._compute_card_notification_key(meta, self._meeting_title, self._meeting_platform)
+        if key:
+            self._dismissed_card_keys.discard(key)
+        p_sig = (self._meeting_platform or str(meta.get("platform") or "")).strip().lower()
+        t_sig = (self._meeting_title or str(meta.get("title") or "")).strip().lower()
+        if p_sig or t_sig:
+            self._dismissed_card_keys.discard(f"sig:{p_sig}:{t_sig}")
+        if self.controller and getattr(self.controller, "call_detector", None):
+            ended_s = getattr(self.controller.call_detector, "last_ended_session", None)
+            if ended_s is not None:
+                e_key = self._compute_card_notification_key({"session": ended_s})
+                if e_key:
+                    self._dismissed_card_keys.discard(e_key)
         if self._state in (PillState.CARD_NOTIFICATION, PillState.MINI_MEETING, PillState.ACTIVE_RECORDING):
             if self._meeting_finishing:
                 return
@@ -3717,14 +4377,14 @@ class VoxFlowBar(QWidget):
                 self.hover_tooltip.hide()
                 self._finishing_fallback_timer.start()
                 self._sync_geometry()
-        elif lc in ("meeting_detected", "awaiting_confirmation"):
+        elif lc == "awaiting_confirmation":
             can_prompt = self._state != PillState.LISTENING and (
                 self._state != PillState.ACTIVE_RECORDING or not self._meeting_active
             )
             if can_prompt:
                 title = self._meeting_title or "Meeting"
                 plat = self._meeting_platform or "generic_meeting"
-                meta: Dict[str, Any] = {}
+                meta: Dict[str, Any] = {"auto_start": False}
                 if self.controller:
                     cd = getattr(self.controller, "call_detector", None)
                     s_info = getattr(cd, "active_session", None) if cd else None
@@ -3732,13 +4392,12 @@ class VoxFlowBar(QWidget):
                         title = getattr(s_info, "clean_title", None) or getattr(s_info, "title", title)
                         plat = getattr(s_info, "platform", plat)
                         meta["session"] = s_info
-                    cfg = getattr(self.controller, "config", None)
-                    if cfg is not None:
-                        meta["auto_start"] = bool(getattr(cfg, "auto_record_calls", True)) and not bool(
-                            getattr(cfg, "prompt_on_call", True)
-                        )
+                card_key = self._compute_card_notification_key(meta, title, plat)
+                if card_key and card_key in self._dismissed_card_keys:
+                    return
                 if self._state == PillState.CARD_NOTIFICATION and self._current_metadata:
                     existing = dict(self._current_metadata)
+                    existing["auto_start"] = False
                     if title and title != "Meeting":
                         existing["title"] = title
                     if plat and plat != "generic_meeting":
@@ -3756,6 +4415,9 @@ class VoxFlowBar(QWidget):
                     metadata=meta,
                     animated=self._state != PillState.CARD_NOTIFICATION,
                 )
+        elif lc == "meeting_detected":
+            # Only update title/platform passively if already showing card; auto-start mode transitions directly to recording
+            return
         elif lc in ("no_meeting_detected", "completed", "failed", "meeting_ending"):
             if lc == "completed" and self._meeting_finishing:
                 # Keep finishing spinner visible briefly until meeting_saved_and_transcribed arrives
@@ -3771,9 +4433,25 @@ class VoxFlowBar(QWidget):
                 self.set_pill_state(PillState.RESTING, animated=True)
 
     def _on_calendar_upcoming_changed(self, meetings: list) -> None:
-        self._active_upcoming_meetings = list(meetings or [])
+        from datetime import datetime, timezone as _tz
+        from voxlocal.calendar.unified_engine import _extract_meeting_utc_bounds, select_upcoming_meetings
+
+        now_utc = datetime.now(_tz.utc)
+        # Filter to genuinely ongoing / upcoming non-cancelled, non-declined, non-all-day meetings within 24h
+        relevant = select_upcoming_meetings(
+            list(meetings or []),
+            now_utc=now_utc,
+            limit=None,
+            horizon_hours=24.0,
+            include_ongoing=True,
+            include_all_day=False,
+        )
+        self._active_upcoming_meetings = relevant
         if self._contextual_panel_open:
             self._refresh_contextual_panel()
+        if hasattr(self, "upcoming_popover") and self.upcoming_popover.isVisible():
+            self.upcoming_popover._refresh_in_place_if_visible()
+
         if not self._active_upcoming_meetings:
             self.set_active_meeting_count(0)
             is_calendar_card = self._state == PillState.CARD_NOTIFICATION and (
@@ -3791,19 +4469,12 @@ class VoxFlowBar(QWidget):
             PillState.PROCESSING,
             PillState.COMMITTED,
         ):
-            import datetime
-
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
             closest = None
             closest_mins = 999999
             closest_diff_sec = 0.0
             for m in self._active_upcoming_meetings:
-                st = getattr(m, "start_time", None)
-                if st:
-                    try:
-                        st_utc = st.astimezone(datetime.timezone.utc)
-                    except (OSError, OverflowError, ValueError):
-                        st_utc = st.replace(tzinfo=datetime.timezone.utc)
+                st_utc, _et_utc = _extract_meeting_utc_bounds(m)
+                if st_utc is not None:
                     diff_sec = (st_utc - now_utc).total_seconds()
                     diff_mins = int(diff_sec // 60)
                     if 0 <= diff_mins < closest_mins:
@@ -3825,6 +4496,9 @@ class VoxFlowBar(QWidget):
                             "minutes_until_start": closest_mins,
                             "seconds_until_start": closest_diff_sec,
                             "active_meeting_count": len(self._active_upcoming_meetings),
+                            "source": "calendar",
+                            "calendar_meeting": closest,
+                            "auto_start": False,
                         },
                         animated=True,
                     )
@@ -3832,6 +4506,12 @@ class VoxFlowBar(QWidget):
                     self.lbl_countdown_timer.setText(countdown)
             elif self._state == PillState.MINI_MEETING and not self._meeting_active:
                 self.set_pill_state(PillState.RESTING, animated=True)
+
+    def _on_controller_timezone_changed(self, *_args: Any) -> None:
+        if hasattr(self, "upcoming_popover") and self.upcoming_popover.isVisible():
+            self.upcoming_popover._refresh_in_place_if_visible()
+        if self._contextual_panel_open and self.contextual_panel.isVisible():
+            self._refresh_contextual_panel()
 
     def _on_controller_dictation_completed(self, final_text: str, target_desc: str, method: str) -> None:
         if self.controller:
@@ -3861,6 +4541,8 @@ class VoxFlowBar(QWidget):
                 self.controller.meeting_saved_and_transcribed.connect(self._on_meeting_saved_and_transcribed)
             if hasattr(self.controller, "calendar_upcoming_changed"):
                 self.controller.calendar_upcoming_changed.connect(self._on_calendar_upcoming_changed)
+            if hasattr(self.controller, "timezone_changed"):
+                self.controller.timezone_changed.connect(self._on_controller_timezone_changed)
             if hasattr(self.controller, "dictation_completed"):
                 self.controller.dictation_completed.connect(self._on_controller_dictation_completed)
         except Exception as exc:
@@ -3903,6 +4585,7 @@ class VoxFlowBar(QWidget):
     def closeEvent(self, event) -> None:
         for tmr_attr in (
             "_auto_start_timer",
+            "_auto_dismiss_timer",
             "_snooze_timer",
             "_countdown_timer",
             "_hover_leave_timer",
@@ -4381,9 +5064,11 @@ class VoxFlowBar(QWidget):
         self._hover_leave_timer.stop()
         was_hovered = self._is_hovered
         self._is_hovered = True
-        if self._auto_start_timer.isActive():
-            self._auto_start_timer.stop()
-            self._auto_start_paused = True
+        if self._state == PillState.CARD_NOTIFICATION and self._auto_dismiss_timer.isActive():
+            self._auto_dismiss_timer.stop()
+            self._auto_dismiss_paused = True
+            if hasattr(self, "card_dismiss_line"):
+                self.card_dismiss_line.set_progress(self._auto_dismiss_progress, paused=True)
 
         if self._state in (PillState.IDLE, PillState.RESTING):
             self._sync_pill_visuals()
@@ -4395,7 +5080,10 @@ class VoxFlowBar(QWidget):
             self.dock_to_edge(self._dock_edge)
         elif self._state == PillState.MINI_MEETING:
             self._expanded_from_mini = True
-            self.set_pill_state(PillState.CARD_NOTIFICATION, metadata=self._current_metadata)
+            meta = dict(self._current_metadata or {})
+            meta["auto_start"] = False
+            meta["auto_dismiss"] = False
+            self.set_pill_state(PillState.CARD_NOTIFICATION, metadata=meta)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
@@ -4417,9 +5105,17 @@ class VoxFlowBar(QWidget):
         if self._state == PillState.CARD_NOTIFICATION and getattr(self, "_expanded_from_mini", False):
             self._expanded_from_mini = False
             self.set_pill_state(PillState.MINI_MEETING, metadata=self._current_metadata)
-        elif self._state == PillState.CARD_NOTIFICATION and self._auto_start_paused and self._auto_start_progress < 1.0:
-            self._auto_start_paused = False
-            self._auto_start_timer.start(50)
+        elif (
+            self._state == PillState.CARD_NOTIFICATION
+            and self._auto_dismiss_paused
+            and not self._caret_menu_open
+            and not self._card_action_committed
+            and self._auto_dismiss_progress > 0.0
+        ):
+            self._auto_dismiss_paused = False
+            if hasattr(self, "card_dismiss_line"):
+                self.card_dismiss_line.set_progress(self._auto_dismiss_progress, paused=False)
+            self._auto_dismiss_timer.start()
         elif self._state in (PillState.IDLE, PillState.RESTING, PillState.ACTIVE_RECORDING):
             self._sync_pill_visuals()
             self._sync_geometry()

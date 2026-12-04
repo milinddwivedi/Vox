@@ -288,26 +288,28 @@ class TestEmpiricalAutoStartAndCaretMenu:
         assert abs(flowbar.btn_join._progress - 0.65) < 1e-4
 
     def test_auto_start_timer_progress_and_auto_join(self, flowbar: VoxFlowBar, qapp: QApplication) -> None:
-        """Auto-start countdown ticks progress and automatically morphs to ACTIVE_RECORDING upon fill."""
-        # 150ms delay -> ticks 50ms x 3 -> fills to 1.0
-        flowbar.set_pill_state("CARD_NOTIFICATION", metadata={"auto_start_delay": 150}, animated=False)
-        assert flowbar._auto_start_timer.isActive()
+        """Inactivity countdown ticks auto-dismiss line and collapses to RESTING (NEVER auto-joins)."""
+        flowbar.set_pill_state("CARD_NOTIFICATION", metadata={"auto_dismiss_delay": 150}, animated=False)
+        assert flowbar._auto_dismiss_timer.isActive()
+        assert not flowbar._auto_start_timer.isActive()
 
         _drain_events(qapp, 0.35)
 
-        assert flowbar.pill_state == PillState.ACTIVE_RECORDING
+        assert flowbar.pill_state == PillState.RESTING
+        assert not flowbar._auto_dismiss_timer.isActive()
         assert not flowbar._auto_start_timer.isActive()
         assert flowbar.auto_start_progress == 0.0
 
     def test_hover_pauses_auto_start(self, flowbar: VoxFlowBar, qapp: QApplication) -> None:
-        """Hovering over FlowBar pauses the auto-start countdown timer."""
-        flowbar.set_pill_state("CARD_NOTIFICATION", metadata={"auto_start_delay": 5000}, animated=False)
-        assert flowbar._auto_start_timer.isActive()
+        """Hovering over FlowBar pauses the auto-dismiss countdown timer."""
+        flowbar.set_pill_state("CARD_NOTIFICATION", metadata={"auto_dismiss_delay": 5000}, animated=False)
+        assert flowbar._auto_dismiss_timer.isActive()
 
         # Simulate enterEvent
         flowbar.enterEvent(None)
+        assert not flowbar._auto_dismiss_timer.isActive()
+        assert flowbar._auto_dismiss_paused
         assert not flowbar._auto_start_timer.isActive()
-        assert flowbar._auto_start_paused
 
     def test_caret_menu_dismiss_action(self, flowbar: VoxFlowBar, qapp: QApplication) -> None:
         """Dismissing notification stops timer, resets progress, and returns to RESTING."""

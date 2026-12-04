@@ -341,6 +341,7 @@ class AppController(QObject):
         self.screen_recorder = ScreenRecorder(fps=getattr(self.config, "screen_fps", 15))
         self.call_detector = CallDetector()
         self._dismissed_call_keys = set()
+        self._dismissed_call_hwnds: set[int] = set()
         self._meeting_prompt_popup: Optional[Any] = None
 
         # Dedicated PC Screen Recording Subsystem (Core Feature 2)
@@ -1747,6 +1748,9 @@ class AppController(QObject):
             if "LISTENING" in str(cur_st).upper() or "ACTIVE_RECORDING" in str(cur_st).upper():
                 return
             if mins_until <= 5:
+                cal_key = f"cal:{getattr(meeting, 'id', '')}"
+                if cal_key != "cal:" and cal_key in getattr(self, "_dismissed_call_keys", set()):
+                    return
                 fp.set_pill_state(
                     "CARD_NOTIFICATION",
                     metadata={
@@ -1756,6 +1760,7 @@ class AppController(QObject):
                         "alert_type": alert_type,
                         "source": "calendar",
                         "auto_start": False,
+                        "auto_dismiss_delay": 5000,
                         "calendar_meeting": meeting,
                     },
                 )
@@ -4025,6 +4030,17 @@ class AppController(QObject):
             mute_guard = getattr(self, "_meeting_mute_guard", None)
             self._meeting_mute_guard = None
 
+            # Remember stopped call session/HWND so manually stopping mid-call never re-prompts or restarts on the same window
+            stopped_hwnd = self._active_meeting_target_hwnd
+            stopped_sess_id = self._active_meeting_session_id
+            if stopped_sess_id:
+                self._dismissed_call_keys.add(stopped_sess_id)
+            if stopped_hwnd:
+                try:
+                    self._dismissed_call_hwnds.add(int(stopped_hwnd))
+                except Exception:
+                    pass
+
             # Synchronously reset capture state to idle in <1ms so UI never lags
             self._capture_state = "idle"
             self._active_meeting_id = None
@@ -6072,16 +6088,20 @@ class AppController(QObject):
             self.screen_recording_tick.emit(elapsed, frames)
 
     def show_meeting_prompt_popup(self, session_info: Any, title_override: Optional[str] = None) -> None:
-        """Consolidate meeting detection alert into unified bottom-center FlowBar."""
+        """Consolidate meeting detection alert into unified FlowBar consent card (never auto-joins on timeout)."""
         fp = getattr(self, "floating_pill", None)
         if fp is not None and hasattr(fp, "set_pill_state"):
             title = (title_override or "").strip() or getattr(session_info, "clean_title", None) or getattr(session_info, "title", "Call")
             plat = getattr(session_info, "platform", "Call")
-            cfg = getattr(self, "config", None)
-            allow_auto_start = bool(getattr(cfg, "auto_record_calls", True)) and not bool(getattr(cfg, "prompt_on_call", True))
             fp.set_pill_state(
                 "CARD_NOTIFICATION",
-                metadata={"title": title, "platform": plat, "session": session_info, "auto_start": allow_auto_start},
+                metadata={
+                    "title": title,
+                    "platform": plat,
+                    "session": session_info,
+                    "auto_start": False,
+                    "auto_dismiss_delay": 5000,
+                },
             )
             return
         # Deprecated fallback if FlowBar is not active
@@ -6109,8 +6129,19 @@ class AppController(QObject):
         if self._screen_rec_state in ("recording", "paused"):
             return
         is_rec_now = self._capture_state in ("recording", "paused")
-        if not is_rec_now and not getattr(self.config, "auto_record_calls", True) and not getattr(self.config, "prompt_on_call", True):
+        from voxlocal.core.config import is_auto_start_calls_enabled
+        auto_start_enabled = is_auto_start_calls_enabled(self.config)
+        prompt_enabled = bool(getattr(self.config, "prompt_on_call", True))
+        if not is_rec_now and not auto_start_enabled and not prompt_enabled:
             return
+        # Prune closed HWNDs from dismissed-window cache so future meetings always notify cleanly
+        if getattr(self, "_dismissed_call_hwnds", None):
+            try:
+                stale_hwnds = [h for h in list(self._dismissed_call_hwnds) if not user32.IsWindow(int(h))]
+                for h in stale_hwnds:
+                    self._dismissed_call_hwnds.discard(h)
+            except Exception:
+                pass
 
         # Dynamic binding for pre-call recording (Audio + Video deferred attach or Audio-only target HWND binding)
         if self._capture_state == "recording":
@@ -6248,27 +6279,18 @@ class AppController(QObject):
                     return
 
                 if self._capture_state == "idle":
-                    self.set_meeting_lifecycle_state(
-                        MeetingLifecycleState.MEETING_DETECTED,
-                        f"Detected {app_name}: {title}",
-                    )
-                    if (sess_id and sess_id in self._dismissed_call_keys) or (call_key and call_key in self._dismissed_call_keys):
+                    sess_hwnd = int(getattr(sess, "window_hwnd", 0) or 0) if sess else 0
+                    if (
+                        (sess_id and sess_id in self._dismissed_call_keys)
+                        or (call_key and call_key in self._dismissed_call_keys)
+                        or (sess_hwnd and sess_hwnd in getattr(self, "_dismissed_call_hwnds", set()))
+                    ):
                         return
-                    if getattr(self.config, "prompt_on_call", True):
+                    if auto_start_enabled:
                         self.set_meeting_lifecycle_state(
-                            MeetingLifecycleState.AWAITING_CONFIRMATION,
-                            f"Awaiting confirmation for {app_name}: {title}",
+                            MeetingLifecycleState.MEETING_DETECTED,
+                            f"Detected {app_name}: {title}",
                         )
-                        # Explicit non-activating user consent card (avoid duplicate CARD_NOTIFICATION reset when sess present)
-                        if sess:
-                            self.show_meeting_prompt_popup(sess, title_override=title)
-                        else:
-                            self.call_detected.emit(app_name, title)
-                        self.notification_requested.emit(
-                            "Active Call Detected",
-                            f"{title} ({app_name}) — Click Record on VOX FlowBar to start notes.",
-                        )
-                    else:
                         target_hwnd = sess.window_hwnd if sess else None
                         ok, msg = self.start_meeting_recording(title=title, target_hwnd=target_hwnd, is_auto_detected=True)
                         if ok:
@@ -6276,10 +6298,30 @@ class AppController(QObject):
                                 "Meeting Recording",
                                 f"Detected {app_name} call. Recording & transcribing meeting notes.",
                             )
-                        self.call_detected.emit(app_name, title)
+                        else:
+                            self.call_detected.emit(app_name, title)
+                    elif prompt_enabled:
+                        self.set_meeting_lifecycle_state(
+                            MeetingLifecycleState.AWAITING_CONFIRMATION,
+                            f"Awaiting confirmation for {app_name}: {title}",
+                        )
+                        # Explicit non-activating user consent card (auto-dismisses after 5s; never auto-joins)
+                        if sess:
+                            self.show_meeting_prompt_popup(sess, title_override=title)
+                        else:
+                            self.call_detected.emit(app_name, title)
+                        self.notification_requested.emit(
+                            "Active Call Detected",
+                            f"{title} ({app_name}) — Click Join on VOX FlowBar to start notes.",
+                        )
                 elif self._capture_state in ("recording", "paused"):
                     # Call Switch / consecutive meeting detected while recording
-                    if (sess_id and sess_id in self._dismissed_call_keys) or (call_key and call_key in self._dismissed_call_keys):
+                    sess_hwnd = int(getattr(sess, "window_hwnd", 0) or 0) if sess else 0
+                    if (
+                        (sess_id and sess_id in self._dismissed_call_keys)
+                        or (call_key and call_key in self._dismissed_call_keys)
+                        or (sess_hwnd and sess_hwnd in getattr(self, "_dismissed_call_hwnds", set()))
+                    ):
                         return
                     logger.info("Consecutive call detected while recording: %s - %s", app_name, title)
                     if sess:
@@ -6321,6 +6363,9 @@ class AppController(QObject):
                     self._dismissed_call_keys.discard(sess_id)
                 if call_key:
                     self._dismissed_call_keys.discard(call_key)
+                ended_hwnd = int(getattr(ended_sess, "window_hwnd", 0) or 0) if ended_sess else 0
+                if ended_hwnd and getattr(self, "_dismissed_call_hwnds", None) is not None:
+                    self._dismissed_call_hwnds.discard(ended_hwnd)
                 self.call_ended.emit(app_name)
                 if (
                     self._capture_state in ("recording", "paused")
@@ -6460,11 +6505,26 @@ class AppController(QObject):
         except Exception as exc:
             logger.debug("Error in _poll_call_detector: %s", exc)
 
-    def dismiss_call_prompt(self, call_key: Optional[str] = None) -> None:
-        """User dismissed the call prompt: remember not to prompt again for this active call session."""
-        key = call_key or (self.call_detector.active.session_id if (self.call_detector.active and hasattr(self.call_detector.active, "session_id")) else (self.call_detector.active.key if self.call_detector.active else ""))
+    def dismiss_call_prompt(self, call_key: Optional[str] = None, window_hwnd: Optional[int] = None) -> None:
+        """User dismissed (or timed out) the call prompt: suppress duplicate prompts for this active call session."""
+        active = getattr(self.call_detector, "active", None) if getattr(self, "call_detector", None) else None
+        active_sess = getattr(self.call_detector, "active_session", None) if getattr(self, "call_detector", None) else None
+        key = call_key or (
+            getattr(active_sess, "session_id", "")
+            or (active.session_id if (active and hasattr(active, "session_id")) else (active.key if active else ""))
+        )
         if key:
             self._dismissed_call_keys.add(key)
+        if active and getattr(active, "key", ""):
+            self._dismissed_call_keys.add(active.key)
+        hwnd = window_hwnd or (getattr(active_sess, "window_hwnd", 0) if active_sess else 0)
+        if hwnd:
+            try:
+                if not hasattr(self, "_dismissed_call_hwnds"):
+                    self._dismissed_call_hwnds = set()
+                self._dismissed_call_hwnds.add(int(hwnd))
+            except Exception:
+                pass
 
     def _resolve_local_user_name(self) -> str:
         """Return signed-in user's display name if set cleanly, else ''."""

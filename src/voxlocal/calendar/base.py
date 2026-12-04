@@ -106,6 +106,8 @@ class CalendarMeeting:
     source_accounts: List[str] = field(default_factory=list)
     source_providers: List[str] = field(default_factory=list)
     conference_id: str = ""
+    response_status: str = ""  # accepted | tentative | declined | not_responded | organizer | ""
+    show_as: str = ""          # busy | tentative | free | oof | working_elsewhere | ""
 
     def __post_init__(self) -> None:
         if not self.source_event_ids and self.id:
@@ -266,6 +268,31 @@ class CalendarMeeting:
         return today <= st_local.date() < end_win
 
     @property
+    def is_declined(self) -> bool:
+        if str(self.response_status or "").strip().lower() == "declined":
+            return True
+        tl = str(self.title or "").strip().lower()
+        return tl.startswith("declined:")
+
+    @property
+    def has_valid_join_url(self) -> bool:
+        return is_valid_meeting_join_url(self.join_url)
+
+    @property
+    def minutes_until_start(self) -> int:
+        try:
+            st = self.start_time
+            if st.tzinfo is None:
+                st = st.replace(tzinfo=timezone.utc)
+            now_utc = datetime.now(timezone.utc)
+            diff_sec = (st.astimezone(timezone.utc) - now_utc).total_seconds()
+            if diff_sec <= 0:
+                return int(diff_sec // 60)
+            return int((diff_sec + 59) // 60)
+        except Exception:
+            return 0
+
+    @property
     def is_happening_now(self) -> bool:
         try:
             if self.is_all_day:
@@ -371,6 +398,8 @@ class CalendarMeeting:
             "source_accounts": list(self.source_accounts),
             "source_providers": list(self.source_providers),
             "conference_id": self.conference_id,
+            "response_status": self.response_status,
+            "show_as": self.show_as,
         }
 
     @classmethod
@@ -408,7 +437,23 @@ class CalendarMeeting:
             source_accounts=list(data.get("source_accounts") or []),
             source_providers=list(data.get("source_providers") or []),
             conference_id=str(data.get("conference_id") or ""),
+            response_status=str(data.get("response_status") or ""),
+            show_as=str(data.get("show_as") or ""),
         )
+
+
+def is_valid_meeting_join_url(url: Optional[str]) -> bool:
+    """Return True if `url` is a plausible, non-empty http(s) meeting join link."""
+    if not url or not isinstance(url, str):
+        return False
+    u = url.strip()
+    if len(u) < 12 or " " in u:
+        return False
+    low = u.lower()
+    if not low.startswith(("https://", "http://")):
+        return False
+    host_part = low.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0]
+    return "." in host_part and not host_part.startswith(".") and not host_part.endswith(".")
 
 
 class BaseCalendarProvider(ABC):
