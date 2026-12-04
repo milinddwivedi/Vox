@@ -385,6 +385,7 @@ class NotetakerPage(QWidget):
     open_calendar_requested = pyqtSignal()
     open_settings_requested = pyqtSignal(int)
     _studio_ask_completed = pyqtSignal(str, int, str, str, object, str)
+    _knowledge_rebuild_done = pyqtSignal(bool, str)
 
     def __init__(self, controller: AppController, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -501,6 +502,8 @@ class NotetakerPage(QWidget):
         self.controller.meeting_tick.connect(self._on_meeting_tick)
         if hasattr(self.controller, "calendar_upcoming_changed"):
             self.controller.calendar_upcoming_changed.connect(self._refresh_calendar_strip)
+        if hasattr(self.controller, "timezone_changed"):
+            self.controller.timezone_changed.connect(self._on_timezone_changed)
         if hasattr(self.controller, "dictation_interim_updated"):
             self.controller.dictation_interim_updated.connect(self._on_dictation_interim_updated)
         if hasattr(self.controller, "dictation_state_changed"):
@@ -509,6 +512,7 @@ class NotetakerPage(QWidget):
             self.controller.dictation_completed.connect(self._on_dictation_completed)
         if hasattr(self.controller, "knowledge_updated"):
             self.controller.knowledge_updated.connect(self._on_knowledge_updated)
+        self._knowledge_rebuild_done.connect(self._on_knowledge_rebuild_done, Qt.ConnectionType.QueuedConnection)
 
         self.refresh_all()
 
@@ -2101,6 +2105,27 @@ class NotetakerPage(QWidget):
             else:
                 self.overall_view._needs_refresh = True
 
+    def _on_timezone_changed(self, *_args: Any) -> None:
+        self._last_meetings_sig = None
+        try:
+            self._refresh_calendar_strip()
+        except Exception:
+            pass
+        try:
+            self.refresh_meetings_list()
+            if self._selected_meeting_id is not None:
+                self.select_meeting(int(self._selected_meeting_id))
+        except Exception:
+            pass
+
+    def _on_knowledge_rebuild_done(self, ok: bool, msg: str) -> None:
+        if hasattr(self, "studio") and hasattr(self.studio, "tab_knowledge"):
+            try:
+                self.studio.tab_knowledge.set_rebuild_progress(False, msg)
+            except Exception:
+                pass
+        self.status_toast.emit("Knowledge Index Ready" if ok else "Knowledge Index Error", msg)
+
     def _on_rebuild_knowledge_index_requested(self, extract_current: bool = False) -> None:
         ctrl = getattr(self, "controller", None)
         if ctrl is None or not hasattr(ctrl, "rebuild_knowledge_index"):
@@ -2118,19 +2143,9 @@ class NotetakerPage(QWidget):
                     f"Indexed {stats.get('meetings_indexed', 0)} meetings "
                     f"({stats.get('chunks_indexed', 0)} chunks)."
                 )
-                if hasattr(self, "studio") and hasattr(self.studio, "tab_knowledge"):
-                    QTimer.singleShot(
-                        0,
-                        lambda m=msg: self.studio.tab_knowledge.set_rebuild_progress(False, m),
-                    )
-                self.status_toast.emit("Knowledge Index Ready", msg)
+                self._knowledge_rebuild_done.emit(True, msg)
             except Exception as exc:
-                if hasattr(self, "studio") and hasattr(self.studio, "tab_knowledge"):
-                    QTimer.singleShot(
-                        0,
-                        lambda e=str(exc): self.studio.tab_knowledge.set_rebuild_progress(False, f"Error: {e}"),
-                    )
-                self.status_toast.emit("Knowledge Index Error", str(exc))
+                self._knowledge_rebuild_done.emit(False, f"Error: {exc}")
 
         threading.Thread(target=_worker, name="NotetakerRebuildKnowledge", daemon=True).start()
 

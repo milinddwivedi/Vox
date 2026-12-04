@@ -16,6 +16,7 @@ from typing import Optional, Tuple
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
+    QBrush,
     QColor,
     QCursor,
     QFont,

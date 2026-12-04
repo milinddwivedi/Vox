@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -324,6 +325,8 @@ class SettingsWorkspaceWidget(QWidget):
             self.controller.auth_state_changed.connect(self._on_controller_account_changed)
         if hasattr(self.controller, "entitlement_changed"):
             self.controller.entitlement_changed.connect(self._on_controller_account_changed)
+        if hasattr(self.controller, "timezone_changed"):
+            self.controller.timezone_changed.connect(self._on_controller_timezone_changed)
         self.load_from_config()
         self._update_account_ui()
         self.apply_theme(self._theme)
@@ -694,6 +697,64 @@ class SettingsWorkspaceWidget(QWidget):
         self._add_control_row(mic_lay, "Speed vs. Accuracy Profile", "Balance dictation latency and accuracy.", self.combo_profile)
 
         lay.addWidget(card_mic)
+
+        # Time Zone & World Clock card (Google Material 3)
+        card_tz, tz_lay = self._make_card()
+        from voxlocal.core.timezone_service import list_selectable_timezones
+
+        self.combo_timezone = self._make_combo(min_width=240, max_width=360)
+        self.combo_timezone.setAccessibleName("Display time zone")
+        self.combo_timezone.setAccessibleDescription(
+            "Select primary display time zone applied across all Calendar views, Home, Notetaker, and exports"
+        )
+        for item in list_selectable_timezones():
+            self.combo_timezone.addItem(item["label"], item["id"])
+        self.combo_timezone.currentIndexChanged.connect(self._on_primary_timezone_selected)
+        self.lbl_tz_now_hint = QLabel("")
+        self.lbl_tz_now_hint.setObjectName("settingsMuted")
+        self._add_control_row(
+            tz_lay,
+            "Display Time Zone",
+            "Applies globally to all Calendar views (Month, Week, Day, Upcoming), Home, Notetaker & exports.",
+            self.combo_timezone,
+        )
+        tz_lay.addWidget(self.lbl_tz_now_hint)
+
+        # Secondary Time Zones row (up to 3 parallel columns in Week & Day views)
+        sec_hdr = QHBoxLayout()
+        sec_hdr.setContentsMargins(0, 6, 0, 0)
+        sec_hdr.setSpacing(8)
+        sec_meta = QVBoxLayout()
+        sec_meta.setContentsMargins(0, 0, 0, 0)
+        sec_meta.setSpacing(2)
+        sec_title = QLabel("Additional Time Zones (Week & Day Grid)")
+        sec_title.setStyleSheet("font-size: 13px; font-weight: 600;")
+        sec_desc = QLabel("Show up to 3 extra time zones side-by-side in Week & Day views. Click any chip to promote to Primary.")
+        sec_desc.setObjectName("settingsMuted")
+        sec_desc.setWordWrap(True)
+        sec_meta.addWidget(sec_title)
+        sec_meta.addWidget(sec_desc)
+        sec_hdr.addLayout(sec_meta, 1)
+
+        self.combo_add_sec_tz = self._make_combo(min_width=200, max_width=290)
+        self.combo_add_sec_tz.setAccessibleName("Add secondary time zone")
+        self.combo_add_sec_tz.addItem("+ Add time zone...", "")
+        for item in list_selectable_timezones():
+            if item["id"] == "local":
+                continue
+            self.combo_add_sec_tz.addItem(f"{item['city']} ({item['short']} · {item['offset']})", item["id"])
+        self.combo_add_sec_tz.currentIndexChanged.connect(self._on_add_secondary_tz_selected)
+        sec_hdr.addWidget(self.combo_add_sec_tz, 0, Qt.AlignmentFlag.AlignVCenter)
+        tz_lay.addLayout(sec_hdr)
+
+        self.tz_chips_host = QWidget()
+        self.tz_chips_host.setStyleSheet("background: transparent;")
+        self.tz_chips_lay = QHBoxLayout(self.tz_chips_host)
+        self.tz_chips_lay.setContentsMargins(0, 4, 0, 0)
+        self.tz_chips_lay.setSpacing(8)
+        tz_lay.addWidget(self.tz_chips_host)
+
+        lay.addWidget(card_tz)
         lay.addStretch(1)
         return page
 
@@ -729,7 +790,7 @@ class SettingsWorkspaceWidget(QWidget):
             app_lay,
             "Hide Flow Bar During Screen Share",
             "Exclude VOX floating surfaces from desktop/window screen shares.",
-            lambda v: self._save_cfg("hide_in_screen_share", v),
+            self._on_hide_screenshare_toggled,
         )
         self.sw_launch_login = self._add_toggle_row(
             app_lay,
@@ -1303,6 +1364,7 @@ class SettingsWorkspaceWidget(QWidget):
             ("meeting_models_updated", self._refresh_meeting_model_rows),
             ("auth_state_changed", self._on_controller_account_changed),
             ("entitlement_changed", self._on_controller_account_changed),
+            ("timezone_changed", self._on_controller_timezone_changed),
         ):
             sig = getattr(ctrl, sig_name, None)
             if sig is not None:
@@ -1696,6 +1758,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.spin_max_len.blockSignals(True)
         self.spin_max_len.setValue(int(getattr(cfg, "notetaker_max_length_min", 120)))
         self.spin_max_len.blockSignals(False)
+        self._sync_timezone_controls()
         self._refresh_calendar_status()
         self._refresh_meeting_model_rows()
 
@@ -1986,6 +2049,170 @@ class SettingsWorkspaceWidget(QWidget):
         else:
             self._save_cfg("transcribe_profile", prof)
 
+    def _on_hide_screenshare_toggled(self, checked: bool) -> None:
+        self._save_cfg("hide_in_screen_share", bool(checked))
+        pill = getattr(self.controller, "floating_pill", None)
+        if pill is None:
+            win = self.window()
+            pill = getattr(win, "floating_pill", None)
+        if pill is not None and hasattr(pill, "apply_capture_privacy"):
+            try:
+                pill.apply_capture_privacy(bool(checked))
+            except Exception:
+                pass
+
+    def _sync_timezone_controls(self) -> None:
+        if not hasattr(self, "combo_timezone"):
+            return
+        from voxlocal.core.timezone_service import (
+            canonicalize_timezone_id,
+            get_tz_city_label,
+            get_tz_offset_str,
+            get_tz_short_label,
+            normalize_secondary_timezones,
+            now_in_display_tz,
+        )
+
+        cfg = self.controller.config
+        prim_id = canonicalize_timezone_id(getattr(cfg, "display_timezone", "local"))
+        self._set_combo_by_data(self.combo_timezone, prim_id)
+        try:
+            now_d = now_in_display_tz()
+            abbr = get_tz_short_label(prim_id, ref_dt=now_d)
+            off = get_tz_offset_str(prim_id, ref_dt=now_d)
+            city = get_tz_city_label(prim_id)
+            self.lbl_tz_now_hint.setText(
+                f"Active now: {now_d.strftime('%a, %b %d · %I:%M %p').replace(' 0', ' ')} {abbr} ({city}, {off})"
+            )
+        except Exception:
+            self.lbl_tz_now_hint.setText("")
+
+        sec_list = normalize_secondary_timezones(
+            list(getattr(cfg, "calendar_secondary_timezones", []) or []),
+            primary_tz_id=prim_id,
+            max_secondary=3,
+        )
+        self._render_secondary_tz_chips(sec_list)
+        if hasattr(self, "combo_add_sec_tz"):
+            self.combo_add_sec_tz.setEnabled(len(sec_list) < 3)
+
+    def _render_secondary_tz_chips(self, sec_list: List[str]) -> None:
+        if not hasattr(self, "tz_chips_lay"):
+            return
+        while self.tz_chips_lay.count():
+            item = self.tz_chips_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        from voxlocal.core.timezone_service import get_tz_city_label, get_tz_offset_str, get_tz_short_label
+
+        t = get_theme_tokens(self._theme)
+        if not sec_list:
+            empty_lbl = QLabel("No secondary time zones added yet.")
+            empty_lbl.setObjectName("settingsMuted")
+            self.tz_chips_lay.addWidget(empty_lbl)
+            btn_preset = QPushButton("Preset: Pacific + India + Eastern")
+            btn_preset.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_preset.setFixedHeight(26)
+            btn_preset.setStyleSheet(
+                f"QPushButton {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
+                f"border: 1px solid transparent; border-radius: 13px; padding: 0 11px; font-size: 11px; font-weight: 600; }}"
+                f"QPushButton:hover {{ border: 1px solid {t['accent']}; }}"
+            )
+            btn_preset.clicked.connect(self._apply_global_tz_preset)
+            self.tz_chips_lay.addWidget(btn_preset)
+            self.tz_chips_lay.addStretch(1)
+            return
+
+        for tz_id in sec_list:
+            chip = QFrame()
+            chip.setObjectName("settingsTzChip")
+            chip.setFixedHeight(30)
+            chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            chip.setStyleSheet(
+                f"QFrame#settingsTzChip {{ background: {t['accent_dawn']}; border: 1px solid {t['outline_variant']}; border-radius: 15px; }}"
+            )
+            ch_lay = QHBoxLayout(chip)
+            ch_lay.setContentsMargins(11, 0, 6, 0)
+            ch_lay.setSpacing(6)
+
+            city = get_tz_city_label(tz_id)
+            abbr = get_tz_short_label(tz_id)
+            off = get_tz_offset_str(tz_id)
+            btn_prom = QPushButton(f"{city} · {abbr}")
+            btn_prom.setObjectName("settingsTzChipPromote")
+            btn_prom.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_prom.setToolTip(f"{city} ({off}) — Click to make Primary display time zone")
+            btn_prom.setStyleSheet(
+                f"QPushButton#settingsTzChipPromote {{ background: transparent; border: none; color: {t['accent_dawn_text']}; "
+                "font-size: 11.5px; font-weight: 600; padding: 2px 2px; min-height: 0px; }"
+                f"QPushButton#settingsTzChipPromote:hover {{ color: {t['accent']}; background: transparent; }}"
+            )
+            btn_prom.clicked.connect(lambda _=False, tid=tz_id: self._promote_secondary_tz(tid))
+            ch_lay.addWidget(btn_prom)
+
+            btn_rm = QPushButton("×")
+            btn_rm.setObjectName("settingsTzChipRemove")
+            btn_rm.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_rm.setFixedSize(20, 20)
+            btn_rm.setToolTip(f"Remove {city}")
+            btn_rm.setStyleSheet(
+                f"QPushButton#settingsTzChipRemove {{ background: transparent; border: none; color: {t['text_muted']}; "
+                "font-size: 13px; font-weight: 700; border-radius: 10px; padding: 0px; min-height: 0px; min-width: 0px; }"
+                f"QPushButton#settingsTzChipRemove:hover {{ background: {t['surface_hover']}; color: {t['text']}; }}"
+            )
+            btn_rm.clicked.connect(lambda _=False, tid=tz_id: self._remove_secondary_tz(tid))
+            ch_lay.addWidget(btn_rm)
+            self.tz_chips_lay.addWidget(chip)
+
+        self.tz_chips_lay.addStretch(1)
+
+    def _on_controller_timezone_changed(self, *_args: Any) -> None:
+        self._sync_timezone_controls()
+
+    def _on_primary_timezone_selected(self) -> None:
+        tz_id = str(self.combo_timezone.currentData() or "local")
+        if hasattr(self.controller, "set_display_timezone"):
+            self.controller.set_display_timezone(tz_id)
+        else:
+            self._save_cfg("display_timezone", tz_id)
+        self._sync_timezone_controls()
+
+    def _on_add_secondary_tz_selected(self) -> None:
+        tz_id = str(self.combo_add_sec_tz.currentData() or "").strip()
+        if not tz_id:
+            return
+        cur = list(getattr(self.controller.config, "calendar_secondary_timezones", []) or [])
+        if tz_id not in cur:
+            cur.append(tz_id)
+        if hasattr(self.controller, "set_secondary_timezones"):
+            self.controller.set_secondary_timezones(cur)
+        self.combo_add_sec_tz.blockSignals(True)
+        self.combo_add_sec_tz.setCurrentIndex(0)
+        self.combo_add_sec_tz.blockSignals(False)
+        self._sync_timezone_controls()
+
+    def _remove_secondary_tz(self, tz_id: str) -> None:
+        cur = [x for x in list(getattr(self.controller.config, "calendar_secondary_timezones", []) or []) if x != tz_id]
+        if hasattr(self.controller, "set_secondary_timezones"):
+            self.controller.set_secondary_timezones(cur)
+        self._sync_timezone_controls()
+
+    def _promote_secondary_tz(self, tz_id: str) -> None:
+        if hasattr(self.controller, "promote_secondary_timezone_to_primary"):
+            self.controller.promote_secondary_timezone_to_primary(tz_id)
+        elif hasattr(self.controller, "set_display_timezone"):
+            self.controller.set_display_timezone(tz_id)
+        self._sync_timezone_controls()
+
+    def _apply_global_tz_preset(self) -> None:
+        if hasattr(self.controller, "set_secondary_timezones"):
+            self.controller.set_secondary_timezones(["America/Los_Angeles", "Asia/Kolkata", "America/New_York"])
+        self._sync_timezone_controls()
+
     def _on_theme_selected(self) -> None:
         choice = str(self.combo_theme.currentData() or "light")
         if hasattr(self.controller, "set_theme"):
@@ -2147,6 +2374,19 @@ class SettingsWorkspaceWidget(QWidget):
         self.controller.vocabulary_updated.emit()
         self.controller.snippets_updated.emit()
         self.controller.notes_updated.emit()
+        if "meetings" in cats and hasattr(self.controller, "meetings_updated"):
+            self.controller.meetings_updated.emit()
+        if ("calendar" in cats or "calendar_events" in cats):
+            cal_eng = getattr(self.controller, "calendar_engine", None)
+            if cal_eng is not None and hasattr(cal_eng, "hydrate_from_database"):
+                try:
+                    cal_eng.hydrate_from_database()
+                except Exception:
+                    pass
+            if hasattr(self.controller, "calendar_accounts_changed"):
+                self.controller.calendar_accounts_changed.emit([])
+            if hasattr(self.controller, "calendar_upcoming_changed"):
+                self.controller.calendar_upcoming_changed.emit([])
         self.status_toast.emit("Data Deleted", "Selected local data categories were removed.")
 
     def apply_theme(self, theme_name: str) -> None:
@@ -2165,6 +2405,8 @@ class SettingsWorkspaceWidget(QWidget):
         )
         if hasattr(self, "btn_manage_web"):
             self.btn_manage_web.setIcon(get_icon("external_link", t["text_secondary"], 13))
+        if hasattr(self, "tz_chips_lay"):
+            self._sync_timezone_controls()
         self.setStyleSheet(
             f"""
             SettingsWorkspaceWidget, QScrollArea, QWidget#settingsScrollBody {{ background-color: {t['bg']}; color: {t['text']}; }}

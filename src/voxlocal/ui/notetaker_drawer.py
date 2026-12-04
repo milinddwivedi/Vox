@@ -728,10 +728,14 @@ class VoxNotetakerDrawer(QWidget):
     def _toggle_pin_on_top(self) -> None:
         self._is_pinned_on_top = bool(self.btn_pin_top.isChecked())
         was_visible = self.isVisible()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._is_pinned_on_top)
-        if was_visible:
-            self.show()
-            self.raise_()
+        self._suppress_next_show_refresh = True
+        try:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._is_pinned_on_top)
+            if was_visible:
+                self.show()
+                self.raise_()
+        finally:
+            self._suppress_next_show_refresh = False
         self.btn_pin_top.setToolTip(
             "Pinned above other windows (click to unpin)" if self._is_pinned_on_top else "Keep drawer pinned above other windows"
         )
@@ -1529,6 +1533,8 @@ class VoxNotetakerDrawer(QWidget):
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        if getattr(self, "_suppress_next_show_refresh", False):
+            return
         if not getattr(self, "_notes_dirty", False):
             self.refresh_from_active_meeting()
 

@@ -278,6 +278,11 @@ class MeetingModelManager:
                     if progress_callback:
                         progress_callback(100, f"{spec['display_name']} ready")
                     return True, msg_prov
+                # Never bypass SHA-256 / integrity verification failures via unpinned snapshot_download!
+                low_msg = str(msg_prov or "").lower()
+                if any(tok in low_msg for tok in ("sha256", "sha-256", "checksum", "hash", "integrity", "mismatch", "corrupt")):
+                    logger.error("Aborting download for %s due to integrity failure: %s", key, msg_prov)
+                    return False, str(msg_prov)
 
                 from huggingface_hub import snapshot_download
 

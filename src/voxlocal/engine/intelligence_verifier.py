@@ -123,7 +123,7 @@ _PUBLIC_EMAIL_DOMAINS = {
 }
 
 _LEAKED_RISK_TAG_RE = re.compile(
-    r"(?:RISK\s*Impact\s*:\s*\w+|BLOCKER\s*Impact\s*:\s*\w+|\bRISK\s*:\s*|\bBLOCKER\s*:\s*|Impact\s*:\s*(?:HIGH|MEDIUM|LOW|CRITICAL)\s*)",
+    r"(?:^\s*(?:RISK|BLOCKER)\s*:\s*|RISK\s*Impact\s*:\s*\w+|BLOCKER\s*Impact\s*:\s*\w+|^\s*Impact\s*:\s*(?:HIGH|MEDIUM|LOW|CRITICAL)\s*)",
     re.IGNORECASE,
 )
 
@@ -781,8 +781,8 @@ def _match_segment(
     q_low = q_clean.lower()
     q_tokens = set(_content_tokens(q_clean))
 
-    best_idx = 0
-    best_score = -1.0
+    best_idx = -1
+    best_score = 0.0
     for i, s in enumerate(segments):
         s_txt = str(s.get("text") or "").strip()
         s_low = s_txt.lower()
@@ -804,6 +804,8 @@ def _match_segment(
             best_score = score
             best_idx = i
 
+    if best_idx < 0:
+        return -1, 0.0, "", ""
     chosen = segments[best_idx]
     return (
         best_idx,
@@ -1056,7 +1058,7 @@ def is_non_substantive_question(text: str, next_texts: Optional[Iterable[str]] =
     # If it's a direct turn question clearly answered affirmatively right after (e.g. "Should I standardize NAV to NVY?" -> "Yes, you should...")
     if next_texts:
         joined_next = " ".join(str(t or "").lower() for t in list(next_texts)[:2])
-        if re.search(r"\b(?:yes|yeah|you should go ahead|we can|we will|it is|because|correct)\b", joined_next):
+        if re.search(r"\b(?:yes|yeah|you should go ahead|correct|confirmed|already done|no need)\b", joined_next):
             # Only suppress if it doesn't mention an external unresolved gate
             if not _PENDING_CONFIRMATION_RE.search(s_clean):
                 return True
@@ -1475,6 +1477,19 @@ def verify_and_normalize_intelligence(
                     report["owner_downgrades"] += 1
                 else:
                     report["owner_self_resolved"] += 1
+            else:
+                # Reject hallucinated 3rd-party person owners absent from speakers, calendar roster, and transcript text
+                owner_parts = [p for p in re.findall(r"[a-z]{2,}", owner_s.lower()) if p not in ("mr", "ms", "dr")]
+                grounded_haystack = (
+                    f"{' '.join(str(s.get('speaker') or '') for s in segs)} "
+                    f"{calendar_attendees} {calendar_organizer} "
+                    f"{' '.join(str(s.get('text') or '') for s in segs)}"
+                ).lower()
+                if owner_parts and not any(
+                    re.search(rf"\b{re.escape(part)}\b", grounded_haystack) for part in owner_parts
+                ):
+                    owner_s = ""
+                    report["owner_downgrades"] += 1
         elif (not owner_s) and has_local_mic_turns and _EXPLICIT_SELF_COMMIT_RE.search(seg_txt) and "you (mic)" in seg_spk.lower() and "we'll" not in seg_txt.lower():
             owner_s = self_owner_label
             report["owner_self_resolved"] += 1
@@ -1549,7 +1564,10 @@ def verify_and_normalize_intelligence(
             report["deadline_guards"] += 1
 
         due_res = resolve_deadline_expression(due_s, meeting_timestamp=meeting_timestamp, timezone=timezone) if due_s else {}
-        resolved_due = due_res.get("resolved_date") or (due_s if due_s else None)
+        if due_res.get("resolution_status") == "ambiguous":
+            resolved_due = None
+        else:
+            resolved_due = due_res.get("resolved_date") or (due_s if due_s else None)
 
         raw_prio = a.get("priority")
         prio_s = str(raw_prio).strip().capitalize() if raw_prio is not None else ""

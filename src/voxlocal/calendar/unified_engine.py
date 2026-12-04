@@ -121,6 +121,7 @@ class UnifiedCalendarEngine(QObject):
         self._evaluator = CalendarAlertEvaluator()
         self._cached_meetings: List[CalendarMeeting] = []
         self._lock = threading.Lock()
+        self._account_sync_locks: Dict[str, threading.Lock] = {}
         self._is_syncing: bool = False
         self._db = db if db is not None else database
         self.user_id = (user_id or "default").strip() or "default"
@@ -556,7 +557,26 @@ class UnifiedCalendarEngine(QObject):
         except Exception as exc:
             logger.debug("Failed saving account metadata for %s: %s", key, exc)
 
+    def _get_account_sync_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            lk = self._account_sync_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._account_sync_locks[key] = lk
+            return lk
+
     def _sync_single_provider(
+        self,
+        key: str,
+        prov: BaseCalendarProvider,
+        use_incremental: bool = False,
+        force: bool = False,
+    ) -> List[CalendarMeeting]:
+        """Synchronize one account safely with per-account serialization, backoff, and DB cache fallback."""
+        with self._get_account_sync_lock(key):
+            return self._sync_single_provider_locked(key, prov, use_incremental=use_incremental, force=force)
+
+    def _sync_single_provider_locked(
         self,
         key: str,
         prov: BaseCalendarProvider,

@@ -102,8 +102,10 @@ _IGNORE_MUTE_BUTTON_RE = re.compile(
 )
 
 # Explicit positive signals that the user's OWN meeting microphone is currently MUTED
+# Strict anchors prevent matching participant buttons like "Unmute John Smith" or "Unmute chat".
 _MUTED_BUTTON_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\s*unmute(?:\s+(?:mic|microphone|my\s+audio|audio|me))?(?:\b|$)", re.IGNORECASE),
+    re.compile(r"^\s*unmute(?:\s+(?:mic|microphone|my\s+audio|audio|me))?(?:\s*(?:[\(\[,—\-].*)?)?$", re.IGNORECASE),
+    re.compile(r"^\s*unmute\s+(?:mic|microphone|my\s+audio|audio|me)\b", re.IGNORECASE),
     re.compile(r"\bturn\s+on\s+microphone\b", re.IGNORECASE),
     re.compile(r"\bcurrently\s+muted\b", re.IGNORECASE),
     re.compile(r"\b(?:mic|microphone)\s+(?:is\s+)?muted\b", re.IGNORECASE),
@@ -112,7 +114,8 @@ _MUTED_BUTTON_PATTERNS: Tuple[re.Pattern[str], ...] = (
 
 # Explicit positive signals that the user's OWN meeting microphone is currently UNMUTED (live)
 _UNMUTED_BUTTON_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\s*mute(?:\s+(?:mic|microphone|my\s+audio|audio|me))?(?:\b|$)", re.IGNORECASE),
+    re.compile(r"^\s*mute(?:\s+(?:mic|microphone|my\s+audio|audio|me))?(?:\s*(?:[\(\[,—\-].*)?)?$", re.IGNORECASE),
+    re.compile(r"^\s*mute\s+(?:mic|microphone|my\s+audio|audio|me)\b", re.IGNORECASE),
     re.compile(r"\bturn\s+off\s+microphone\b", re.IGNORECASE),
     re.compile(r"\bcurrently\s+unmuted\b", re.IGNORECASE),
     re.compile(r"\b(?:mic|microphone)\s+(?:is\s+)?unmuted\b", re.IGNORECASE),
@@ -407,6 +410,7 @@ class MeetingMuteGuard:
         self._is_muted: bool = False
         self._last_reason: str = ""
         self._ever_confirmed_uia: bool = False
+        self._session_gen: int = 0
 
     @property
     def is_muted(self) -> bool:
@@ -430,6 +434,7 @@ class MeetingMuteGuard:
             self._is_muted = False
             self._last_reason = ""
             self._ever_confirmed_uia = False
+            self._session_gen += 1
             self._stop_evt.clear()
             self._thread = threading.Thread(
                 target=self._poll_loop,
@@ -455,16 +460,18 @@ class MeetingMuteGuard:
 
     def stop(self) -> None:
         self._stop_evt.set()
-        td = None
         with self._lock:
+            self._session_gen += 1
             td = self._thread
             self._thread = None
+        if td is not None and td.is_alive() and td is not threading.current_thread():
+            td.join(timeout=1.5)
+        with self._lock:
             was_muted = self._is_muted
             cb = self._on_mute_changed
             self._is_muted = False
             self._last_reason = ""
-        if td is not None and td.is_alive() and td is not threading.current_thread():
-            td.join(timeout=1.5)
+            self._on_mute_changed = None
         if was_muted and cb is not None:
             try:
                 cb(False, "guard_stopped")
@@ -474,40 +481,50 @@ class MeetingMuteGuard:
     def poll_once(self) -> Tuple[bool, str]:
         """Evaluate one mute-state poll cycle and return `(is_muted, reason)`."""
         with self._lock:
+            gen = self._session_gen
             hwnd = self._hwnd
             platform = self._platform
             pid = self._pid
             prev_muted = self._is_muted
             prev_reason = self._last_reason
+            ever_confirmed = self._ever_confirmed_uia
 
         # 1. OS / hardware microphone mute always silences capture
         if is_windows_default_mic_muted():
-            return self._apply_state(True, "system_mic_muted")
+            return self._apply_state(True, "system_mic_muted", expected_gen=gen)
 
         # 2. Meeting application UIA mute toggle state (Teams / Zoom / Meet / Webex)
         if hwnd > 0:
             app_muted = query_window_mic_mute_state(hwnd, platform_hint=platform, pid=pid)
             if app_muted is not None:
                 with self._lock:
+                    if gen != self._session_gen:
+                        return False, "guard_stopped"
                     self._ever_confirmed_uia = True
                 tag = (platform or "meeting").lower().replace(" ", "_")
                 return self._apply_state(
                     bool(app_muted),
                     f"{tag}_muted" if app_muted else f"{tag}_unmuted",
+                    expected_gen=gen,
                 )
 
-            # If window is minimized and no compact view button was readable, preserve the last confirmed mute state
-            # so muting before minimizing remains private.
-            if user32.IsWindow(wintypes.HWND(hwnd)) and user32.IsIconic(wintypes.HWND(hwnd)):
-                return prev_muted, prev_reason or "minimized_state_held"
+            # Preserve confirmed mute state if the call window is still open but controls are temporarily hidden
+            # (minimized, Zoom auto-hide toolbar, or browser tab switched away from Google Meet/Teams Web).
+            if user32.IsWindow(wintypes.HWND(hwnd)):
+                if user32.IsIconic(wintypes.HWND(hwnd)):
+                    return prev_muted, prev_reason or "minimized_state_held"
+                if ever_confirmed and prev_muted:
+                    return True, prev_reason or "controls_hidden_mute_held"
 
         # 3. Fail-open when no meeting app window is bound or no mute button is present (e.g. in-person room meeting)
-        return self._apply_state(False, "unmuted_default")
+        return self._apply_state(False, "unmuted_default", expected_gen=gen)
 
-    def _apply_state(self, muted: bool, reason: str) -> Tuple[bool, str]:
+    def _apply_state(self, muted: bool, reason: str, expected_gen: Optional[int] = None) -> Tuple[bool, str]:
         cb = None
         changed = False
         with self._lock:
+            if expected_gen is not None and expected_gen != self._session_gen:
+                return False, "guard_stopped"
             if muted != self._is_muted:
                 self._is_muted = muted
                 self._last_reason = reason

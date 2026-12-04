@@ -457,8 +457,11 @@ def list_all_meeting_windows(
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
         title_lower = title.lower()
-        # Exclude VoxLocal itself, system shells, and non-call windows
-        if any(ign in title_lower for ign in ("voxlocal", "program manager", "task switching", "settings", "calculator")):
+        # Exclude VoxLocal itself, exact Windows system shells, and non-call apps (avoid substring match on "settings")
+        if (
+            title_lower in ("settings", "calculator", "program manager", "task switching")
+            or any(ign in title_lower for ign in ("voxlocal", "program manager", "task switching"))
+        ):
             return True
         if is_iconic:
             rect_left, rect_top, w, h = 0, 0, 1280, 720
@@ -485,7 +488,7 @@ def list_all_meeting_windows(
             # Reject windows smaller than minimum call stage canvas (toasts, mini-prompts)
             if w < 480 or h < 340:
                 return True
-        # Reject notification toasts, pre-join/lobby prompts, portals, scheduler pages, and compact/PiP overlays
+        # Reject notification toasts and pre-join/lobby prompts (use specific phrases, not bare words like "prompt"/"alert")
         if (
             is_compact_or_pip_window("", title, (rect_left, rect_top, w, h))
             or is_pre_join_or_non_live_title(title)
@@ -502,10 +505,10 @@ def list_all_meeting_windows(
             "incoming call",
             "is calling",
             "calling...",
-            "toast",
-            "notification",
-            "prompt",
-            "alert",
+            "teams notification",
+            "notification toast",
+            "toast notification",
+            "system alert",
         ))
         ):
             return True
@@ -630,10 +633,10 @@ def is_non_call_hub(plat: str, t_title: str) -> bool:
         "incoming call",
         "is calling",
         "calling...",
-        "notification",
-        "toast",
-        "prompt",
-        "alert",
+        "teams notification",
+        "notification toast",
+        "toast notification",
+        "system alert",
     )):
         return True
     # Microsoft Teams hub detection (works whether plat is "Microsoft Teams" or generic "Call")
@@ -708,7 +711,9 @@ _is_non_call_hub = is_non_call_hub
 
 LEAVING_TITLES = (
     "leaving...",
-    "leaving",
+    "leaving meeting",
+    "leaving call",
+    "leaving the meeting",
     "left the meeting",
     "call ended",
     "meeting ended",
@@ -722,6 +727,8 @@ def is_leaving_title(title: str) -> bool:
     if not title:
         return False
     tl = title.strip().lower()
+    if tl == "leaving":
+        return True
     return any(lt in tl for lt in LEAVING_TITLES)
 
 def _rank_candidate(c: Tuple[int, str, str, Tuple[int, int, int, int]]) -> Tuple[int, int]:
@@ -1375,15 +1382,17 @@ class CallDetector:
                 del self._first_seen[u]
         for u in candidates:
             self._first_seen.setdefault(u, now)
-        # 2. Check for active browser tab via LocalBrowserTabCaptureBridge
+        # 2. Check for active browser tabs via LocalBrowserTabCaptureBridge
+        active_meet_tabs: List[Dict[str, Any]] = []
         meet_tab_info = None
         try:
             from voxlocal.video.meeting_capture import LocalBrowserTabCaptureBridge
             bridge = LocalBrowserTabCaptureBridge.get_instance()
-            tabs = bridge.list_active_tabs()
-            if tabs:
-                meet_tab_info = tabs[0]
+            active_meet_tabs = bridge.list_active_tabs() or []
+            if active_meet_tabs:
+                meet_tab_info = active_meet_tabs[0]
         except Exception:
+            active_meet_tabs = []
             meet_tab_info = None
         # 3. Discover all candidate meeting windows
         all_wins = list_all_meeting_windows()
@@ -1550,9 +1559,9 @@ class CallDetector:
         is_explicit_leave = False
         window_confirmed_closed_or_hub = False
 
-        # 1. If tab capture bridge (Google Meet)
+        # 1. If tab capture bridge (Google Meet) — scan ALL active tabs, not only tabs[0]
         if self.active_session.browser_tab_id:
-            if meet_tab_info and int(meet_tab_info.get("tab_id", 0)) == self.active_session.browser_tab_id:
+            if any(int(t.get("tab_id", 0)) == self.active_session.browser_tab_id for t in active_meet_tabs):
                 still_alive = True
 
         # 2. If verified call stage windows still contains a matching window for this platform
@@ -1578,10 +1587,10 @@ class CallDetector:
                     self.active_session.window_hwnd = s_hwnd
                     still_alive = True
             else:
-                # Check if our currently bound window is simply minimized (still alive — NEVER a back-to-back split!)
+                # Check if our currently bound window is ACTUALLY minimized (still alive — NEVER a back-to-back split!)
                 bound_hwnd = self.active_session.window_hwnd
                 bound_minimized_alive = False
-                if bound_hwnd and user32.IsWindow(wintypes.HWND(bound_hwnd)):
+                if bound_hwnd and user32.IsWindow(wintypes.HWND(bound_hwnd)) and user32.IsIconic(wintypes.HWND(bound_hwnd)):
                     blen = user32.GetWindowTextLengthW(wintypes.HWND(bound_hwnd))
                     if blen > 0:
                         bbuf = ctypes.create_unicode_buffer(blen + 1)
@@ -1685,7 +1694,24 @@ class CallDetector:
                         else:
                             window_confirmed_closed_or_hub = True
                     elif not is_non_call_hub(self.active_session.platform, title_str):
-                        still_alive = True
+                        # For browser-hosted calls, if the tab navigated away from Teams/Zoom/Webex/Meet
+                        # (e.g. user closed the call tab and is now on Gmail/Docs), do NOT hold session alive forever.
+                        plat_l = (self.active_session.platform or "").lower()
+                        is_browser_sess = ("browser" in plat_l) or ("google meet" in plat_l)
+                        if is_browser_sess:
+                            t_low_chk = title_str.lower()
+                            still_on_call_site = (
+                                is_live_google_meet_title(title_str)
+                                or is_live_zoom_browser_title(title_str)
+                                or ("teams" in t_low_chk)
+                                or ("webex" in t_low_chk)
+                            )
+                            if still_on_call_site:
+                                still_alive = True
+                            else:
+                                window_confirmed_closed_or_hub = True
+                        else:
+                            still_alive = True
                     else:
                         window_confirmed_closed_or_hub = True
             else:

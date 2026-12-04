@@ -350,6 +350,9 @@ class LocalHFASRTranscriber:
         if self._model is None or self._processor is None:
             raise RuntimeError("HF ASR model is not loaded")
 
+        chunk_16k = np.asarray(chunk_16k, dtype=np.float32)
+        if not np.all(np.isfinite(chunk_16k)):
+            chunk_16k = np.nan_to_num(chunk_16k, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
         dur_sec = chunk_16k.size / float(TARGET_SAMPLE_RATE)
         raw_rms = float(np.sqrt(np.mean(np.square(chunk_16k)))) if chunk_16k.size else 0.0
         norm_sl = normalize_speech_audio(chunk_16k)
@@ -404,17 +407,18 @@ class LocalHFASRTranscriber:
         if not self._is_maya() and hotwords and dur_sec >= 1.5 and raw_rms >= 0.012:
             eff_prompt = str(hotwords)
 
-        raw_txt, det_lang = _run_once(eff_prompt)
-        if eff_prompt and raw_txt and is_prompt_contamination_hallucination(
-            raw_txt, initial_prompt=eff_prompt, duration_sec=dur_sec, audio_rms=raw_rms
-        ):
-            retry_txt, retry_lang = _run_once(None)
-            if retry_txt and not is_prompt_contamination_hallucination(
-                retry_txt, initial_prompt=eff_prompt, duration_sec=dur_sec, audio_rms=raw_rms
+        with self._lock:
+            raw_txt, det_lang = _run_once(eff_prompt)
+            if eff_prompt and raw_txt and is_prompt_contamination_hallucination(
+                raw_txt, initial_prompt=eff_prompt, duration_sec=dur_sec, audio_rms=raw_rms
             ):
-                raw_txt, det_lang = retry_txt, retry_lang
-            else:
-                raw_txt = ""
+                retry_txt, retry_lang = _run_once(None)
+                if retry_txt and not is_prompt_contamination_hallucination(
+                    retry_txt, initial_prompt="", duration_sec=dur_sec, audio_rms=raw_rms
+                ):
+                    raw_txt, det_lang = retry_txt, retry_lang
+                else:
+                    raw_txt = ""
 
         cleaned_raw, had_rep = sanitize_utf8_text(raw_txt)
         cleaned_raw = clean_repetition_tail(cleaned_raw)
@@ -479,6 +483,7 @@ class LocalHFASRTranscriber:
                     spoken_punctuation=False,
                     output_script="roman",
                     mode="verbatim",
+                    context="meeting",
                 ).strip()
             else:
                 display_txt = raw_txt

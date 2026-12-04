@@ -299,7 +299,10 @@ class LiveMeetingStreamingTranscriber:
             ).strip().lower()
             self._active = True
             self._paused = False
-            self._stop_event.clear()
+            self._session_gen = getattr(self, "_session_gen", 0) + 1
+            cur_gen = self._session_gen
+            self._stop_event = threading.Event()
+            cur_stop_evt = self._stop_event
 
             self._agreement_engine.reset()
             self._audio_cursor_sec = 0.0
@@ -353,12 +356,14 @@ class LiveMeetingStreamingTranscriber:
 
             threading.Thread(
                 target=self._warmup_model,
+                args=(cur_gen,),
                 name="LiveASRModelWarmup",
                 daemon=True,
             ).start()
 
             self._worker_thread = threading.Thread(
                 target=self._streaming_worker_loop,
+                args=(cur_stop_evt, cur_gen),
                 name="LiveMeetingStreamingWorker",
                 daemon=True,
             )
@@ -379,24 +384,27 @@ class LiveMeetingStreamingTranscriber:
             self._paused = False
 
     def _unload_phase2_live_engine(self) -> None:
-        with self._engine_lock:
-            with self._lock:
-                eng = self._phase2_engine
-                self._phase2_engine = None
-            if eng is not None and hasattr(eng, "unload_model"):
+        # Always acquire _lock BEFORE _engine_lock (or release _lock before _engine_lock) to eliminate AB-BA deadlocks
+        with self._lock:
+            eng = self._phase2_engine
+            self._phase2_engine = None
+        if eng is not None and hasattr(eng, "unload_model"):
+            with self._engine_lock:
                 try:
                     eng.unload_model()
                 except Exception:
                     pass
 
     def _fallback_to_whisper(self, reason: str) -> None:
+        eng_to_unload = None
         with self._lock:
             if self._live_backend == "faster_whisper":
                 return
             self._fallback_events += 1
             self._fallback_reasons.append(reason)
             logger.warning("Live ASR falling back to faster_whisper: %s", reason)
-            self._unload_phase2_live_engine()
+            eng_to_unload = self._phase2_engine
+            self._phase2_engine = None
             self._phase2_load_failed = True
             self._live_backend = "faster_whisper"
             self._is_incremental = False
@@ -408,45 +416,73 @@ class LiveMeetingStreamingTranscriber:
             self._audio_cursor_sec = max(self._audio_cursor_sec, min_cursor)
             if self.transcriber is None:
                 self._live_preview_unavailable = True
+        if eng_to_unload is not None and hasattr(eng_to_unload, "unload_model"):
+            with self._engine_lock:
+                try:
+                    eng_to_unload.unload_model()
+                except Exception:
+                    pass
 
-    def _ensure_phase2_engine_loaded(self) -> Any:
+    def _ensure_phase2_engine_loaded(self, expected_gen: Optional[int] = None) -> Any:
         with self._lock:
+            if expected_gen is not None and expected_gen != getattr(self, "_session_gen", 0):
+                return None
             if self._live_backend == "faster_whisper" or self._phase2_load_failed:
                 return None
             if self._phase2_engine is not None and getattr(self._phase2_engine, "is_loaded", False):
                 return self._phase2_engine
-
+            backend = self._live_backend
+            gen_snap = getattr(self, "_session_gen", 0)
             models_dir = getattr(self.config, "models_dir", None) if self.config is not None else getattr(self.transcriber, "models_dir", None)
             threads = int(getattr(self._execution_profile, "safe_cpu_threads", 4) or 4)
             live_threads = min(3, max(2, threads // 2))
-            try:
-                from voxlocal.engine.onnx_asr_engines import (
-                    GuardedQwen3OnnxEngine,
-                    NemotronStreamingEngine,
-                    ParakeetOnnxEngine,
-                )
 
-                if self._live_backend == "nemotron_onnx":
-                    eng = NemotronStreamingEngine(models_dir=models_dir, num_threads=live_threads)
-                elif self._live_backend == "qwen3_onnx":
-                    eng = GuardedQwen3OnnxEngine(models_dir=models_dir, num_threads=live_threads)
-                elif self._live_backend == "parakeet_onnx":
-                    eng = ParakeetOnnxEngine(models_dir=models_dir, num_threads=live_threads)
-                else:
-                    return None
+        # Load heavy ONNX runtime OUTSIDE self._lock so stop() never blocks on model init
+        try:
+            from voxlocal.engine.onnx_asr_engines import (
+                GuardedQwen3OnnxEngine,
+                NemotronStreamingEngine,
+                ParakeetOnnxEngine,
+            )
 
-                ok, msg = eng.ensure_loaded()
-                if not ok:
-                    self._fallback_to_whisper(msg)
-                    return None
-                if self._live_backend == "nemotron_onnx":
-                    eng.create_track_stream("mic")
-                    eng.create_track_stream("system")
-                self._phase2_engine = eng
-                return eng
-            except Exception as exc:
-                self._fallback_to_whisper(f"{type(exc).__name__}: {exc}")
+            if backend == "nemotron_onnx":
+                eng = NemotronStreamingEngine(models_dir=models_dir, num_threads=live_threads)
+            elif backend == "qwen3_onnx":
+                eng = GuardedQwen3OnnxEngine(models_dir=models_dir, num_threads=live_threads)
+            elif backend == "parakeet_onnx":
+                eng = ParakeetOnnxEngine(models_dir=models_dir, num_threads=live_threads)
+            else:
                 return None
+
+            ok, msg = eng.ensure_loaded()
+            if not ok:
+                self._fallback_to_whisper(msg)
+                return None
+            if backend == "nemotron_onnx":
+                eng.create_track_stream("mic")
+                eng.create_track_stream("system")
+
+            stale = False
+            with self._lock:
+                if (not self._active) or (gen_snap != getattr(self, "_session_gen", 0)) or self._live_backend != backend:
+                    stale = True
+                elif self._phase2_engine is not None and getattr(self._phase2_engine, "is_loaded", False):
+                    stale = True
+                    existing = self._phase2_engine
+                else:
+                    self._phase2_engine = eng
+                    return eng
+            if stale:
+                if hasattr(eng, "unload_model"):
+                    try:
+                        eng.unload_model()
+                    except Exception:
+                        pass
+                return existing if "existing" in locals() else None
+            return eng
+        except Exception as exc:
+            self._fallback_to_whisper(f"{type(exc).__name__}: {exc}")
+            return None
 
     def stop(self, expected_meeting_id: Optional[int] = None) -> None:
         """Stop streaming transcription and flush remaining audio on BOTH isolated tracks up to EOF."""
@@ -470,7 +506,7 @@ class LiveMeetingStreamingTranscriber:
                 if backend_at_stop in ("nemotron_onnx", "qwen3_onnx", "parakeet_onnx") and self._phase2_engine is not None:
                     self._flush_phase2_tracks_on_stop(rec, now_sec)
                 else:
-                    flush_start = max(float(self._audio_cursor_sec), max(0.0, now_sec - 6.0))
+                    flush_start = max(float(self._audio_cursor_sec), max(0.0, now_sec - 16.0))
                     if self.transcriber is not None and (now_sec - flush_start) >= 0.20:
                         mic_s, sys_s, actual_s = rec.get_audio_window(flush_start, now_sec)
                         m_rms = float(np.sqrt(np.mean(mic_s ** 2))) if mic_s.size else 0.0
@@ -510,10 +546,12 @@ class LiveMeetingStreamingTranscriber:
 
         logger.info("Live streaming transcriber stopped (backend=%s)", backend_at_stop)
 
-    def _warmup_model(self) -> None:
+    def _warmup_model(self, expected_gen: Optional[int] = None) -> None:
         try:
+            if expected_gen is not None and expected_gen != getattr(self, "_session_gen", 0):
+                return
             if self._live_backend in ("nemotron_onnx", "qwen3_onnx", "parakeet_onnx"):
-                self._ensure_phase2_engine_loaded()
+                self._ensure_phase2_engine_loaded(expected_gen=expected_gen)
                 return
             dummy = np.zeros(int(TARGET_SAMPLE_RATE * 0.5), dtype=np.float32)
             self.transcriber._run_whisper_pass(
@@ -527,9 +565,12 @@ class LiveMeetingStreamingTranscriber:
         except Exception as exc:
             logger.debug("Model warmup notice: %s", exc)
 
-    def _streaming_worker_loop(self) -> None:
+    def _streaming_worker_loop(self, stop_evt: Optional[threading.Event] = None, session_gen: Optional[int] = None) -> None:
         step_sleep = 0.15
-        while not self._stop_event.wait(step_sleep):
+        ev = stop_evt if stop_evt is not None else self._stop_event
+        while not ev.wait(step_sleep):
+            if session_gen is not None and session_gen != getattr(self, "_session_gen", 0):
+                break
             if not self._active or self._paused or self._recorder is None:
                 continue
             try:
@@ -560,12 +601,22 @@ class LiveMeetingStreamingTranscriber:
         ):
             st = self._track_states[trk]
             c_sec = float(st["cursor_sec"])
-            if now_sec <= c_sec + (0.05 if is_flush else 0.15):
+            if (not is_flush) and (now_sec <= c_sec + 0.15):
                 continue
 
-            mic_s, sys_s, actual_s = self._recorder.get_audio_window(c_sec, now_sec)
-            sl = mic_s if trk == "mic" else sys_s
-            st["cursor_sec"] = max(c_sec, now_sec)
+            if now_sec > c_sec:
+                mic_s, sys_s, actual_s = self._recorder.get_audio_window(c_sec, now_sec)
+                sl = mic_s if trk == "mic" else sys_s
+            else:
+                actual_s = c_sec
+                sl = np.zeros(0, dtype=np.float32)
+
+            # Advance cursor strictly by actual delivered samples (prevent skipping delayed audio!)
+            if sl.size > 0:
+                delivered_end = actual_s + (float(sl.size) / float(TARGET_SAMPLE_RATE))
+                st["cursor_sec"] = max(c_sec, min(now_sec, delivered_end))
+            elif is_flush:
+                st["cursor_sec"] = max(c_sec, now_sec)
             self._audio_cursor_sec = max(self._audio_cursor_sec, float(st["cursor_sec"]))
             self._last_flush_cursor_sec = max(self._last_flush_cursor_sec, float(st["cursor_sec"]))
 
@@ -825,7 +876,7 @@ class LiveMeetingStreamingTranscriber:
         for trk, spk, rms_thresh in (("system", remote_label, 0.0008), ("mic", "You (Mic)", 0.0018)):
             st = self._track_states[trk]
             c_sec = float(st["cursor_sec"])
-            flush_start = max(c_sec, max(0.0, now_sec - 6.0))
+            flush_start = max(c_sec, max(0.0, now_sec - 16.0))
             if (now_sec - flush_start) < 0.25:
                 continue
             mic_s, sys_s, actual_s = rec.get_audio_window(flush_start, now_sec)
@@ -1052,12 +1103,15 @@ class LiveMeetingStreamingTranscriber:
         proc_slice = normalize_speech_audio(audio_slice)
         pass_beam = 2 if speech_boundary else 1
 
+        bilingual_modes = ("", "auto", "en+hi", "hinglish", "hi_latn")
+        explicit_lang_arg = None if (str(self._language or "").lower() in bilingual_modes) else self._language
+
         res = self.transcriber._transcribe_single_encode(
             norm_audio=proc_slice,
             language=self._language,
-            lang_arg=None,
+            lang_arg=explicit_lang_arg,
             is_en_only=False,
-            bilingual_modes=("", "auto", "en+hi", "hinglish", "hi_latn"),
+            bilingual_modes=bilingual_modes,
             beam_size=pass_beam,
             vad_filter=False,
             vad_params={},
@@ -1182,9 +1236,9 @@ class LiveMeetingStreamingTranscriber:
                 other_res = self.transcriber._transcribe_single_encode(
                     norm_audio=norm_other,
                     language=self._language,
-                    lang_arg=None,
+                    lang_arg=explicit_lang_arg,
                     is_en_only=False,
-                    bilingual_modes=("", "auto", "en+hi", "hinglish", "hi_latn"),
+                    bilingual_modes=bilingual_modes,
                     beam_size=1,
                     vad_filter=False,
                     vad_params={},
@@ -1328,10 +1382,11 @@ class LiveMeetingStreamingTranscriber:
         for ex in self._recent_emitted:
             if ex.get("source_track") == track:
                 ex_txt = ex.get("text", "").strip().lower()
-                if ex_txt == norm_conf:
+                time_delta = abs(start_sec - float(ex.get("start_time", 0.0)))
+                if ex_txt == norm_conf and time_delta <= 2.5:
                     is_dup = True
                     break
-                if abs(start_sec - float(ex.get("start_time", 0.0))) <= 1.0 and (norm_conf in ex_txt or ex_txt in norm_conf):
+                if time_delta <= 1.0 and (norm_conf in ex_txt or ex_txt in norm_conf):
                     is_dup = True
                     break
 

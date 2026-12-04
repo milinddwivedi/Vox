@@ -382,6 +382,11 @@ class LocalLLMEngine:
             return std_path, "Standard 4B tier selected"
 
         if ent_ready:
+            # If Enterprise 9B is ALREADY running, keep it running instead of bouncing it down to 4B
+            # just because its own resident RAM temporarily reduced avail_mb below the launch threshold.
+            srv = getattr(self, "_server", None)
+            if srv is not None and getattr(srv, "is_running", False) and getattr(srv, "model_path", None) == ent_path:
+                return ent_path, "Enterprise 9B tier active (running)"
             total_mb, avail_mb = LlamaServerManager._get_memory_mb()
             ram_ok_total = (total_mb is None) or (total_mb >= self.ENTERPRISE_MIN_TOTAL_RAM_MB)
             ram_ok_avail = (avail_mb is None) or (avail_mb >= self.ENTERPRISE_MIN_AVAIL_RAM_MB)
@@ -458,6 +463,7 @@ class LocalLLMEngine:
             "schema_fallback_reason": "",
             "thinking_disabled_verified": None,
         }
+        best_partial: Optional[Dict[str, Any]] = None
         for attempt in (1, 2):
             tel["attempts"] = attempt
             eff_msgs = list(messages)
@@ -494,7 +500,6 @@ class LocalLLMEngine:
                 tel["prompt_tokens"] = usage.get("prompt_tokens")
                 tel["constrained_decoding_used"] = bool(usage.get("constrained_decoding_used", False))
                 tel["schema_fallback_reason"] = str(usage.get("schema_fallback_reason") or "")
-            best_partial: Optional[Dict[str, Any]] = None
             finish_reason = str((usage or {}).get("finish_reason") or "").strip().lower()
             is_truncated = finish_reason == "length"
             if not raw:
@@ -534,6 +539,10 @@ class LocalLLMEngine:
                         tel["post_repair_valid"] = True
                         tel["repaired_used"] = True
                         return best_partial, tel
+        if best_partial is not None:
+            tel["post_repair_valid"] = True
+            tel["repaired_used"] = True
+            return best_partial, tel
         return None, tel
 
     @staticmethod
@@ -547,19 +556,20 @@ class LocalLLMEngine:
             self._server.set_preferred_device(self.requested_device)
 
     def is_available(self) -> bool:
-        chosen, _note = self._select_model_path()
-        if chosen != self.model_path and hasattr(self._server, "set_model_path"):
-            self.model_path = chosen
-            self._server.set_model_path(chosen)
+        """Strictly read-only availability check (never mutates/restarts a running llama-server)."""
         if self._server.is_available():
             return True
-        # Fallback check on standard 4B if enterprise 9B wasn't available
-        std_path = self._standard_model_path()
-        if std_path != self.model_path and std_path.is_file() and std_path.stat().st_size > 100_000_000:
-            self.model_path = std_path
-            if hasattr(self._server, "set_model_path"):
-                self._server.set_model_path(std_path)
-            return self._server.is_available()
+        from voxlocal.engine.meeting_model_manager import resolve_llama_server_bin
+        srv_gpu, _ = resolve_llama_server_bin(prefer_gpu=True)
+        srv_cpu, _ = resolve_llama_server_bin(prefer_gpu=False)
+        if srv_gpu is None and srv_cpu is None:
+            return False
+        for cand in (self._enterprise_model_path(), self._standard_model_path()):
+            try:
+                if cand.is_file() and cand.stat().st_size > 100_000_000:
+                    return True
+            except OSError:
+                pass
         return False
 
     def get_model_info(self) -> Dict[str, Any]:
@@ -701,7 +711,8 @@ class LocalLLMEngine:
         # Use direct lossless KV-cached 3-call extraction whenever 100% of the transcript fits inside
         # active_ctx_size (preserving KV prefix cache across Call 1A/1B/2 for ~3x faster CPU latency).
         # Trigger lossless sliding-window Map-Reduce only when the meeting genuinely exceeds context.
-        direct_word_limit = 4200 if ctx_now <= 8192 else (7800 if ctx_now <= 16384 else 11500)
+        # Conservative direct word limits leave safe headroom for system prompt, JSON schema & output tokens
+        direct_word_limit = 3400 if ctx_now <= 8192 else (6800 if ctx_now <= 16384 else 10500)
         call_max_tokens = 1550 if ctx_now <= 8192 else (2000 if is_cpu else 2500)
 
         full_lines: List[str] = []
@@ -772,6 +783,9 @@ class LocalLLMEngine:
 
         if used_map_reduce:
             digest = _format_map_digest(map_results)
+            max_digest_chars = max(12000, int(ctx_now * 2.2))
+            if len(digest) > max_digest_chars:
+                digest = digest[:max_digest_chars] + "\n...[digest bounded to active context window]"
             base_prefix = (
                 f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}\n"
                 f"COMPLETE LOSSLESS WINDOW-BY-WINDOW MEETING EVIDENCE ({len(map_results)} windows covering 100% of {total_words} spoken words):\n"
@@ -1077,9 +1091,11 @@ class LocalLLMEngine:
                 if hq_s and ha_s:
                     hist_lines.append(f"User: {hq_s}\nAssistant: {ha_s}")
             if hist_lines:
-                hist_block = "\n\nPRIOR CONVERSATION IN THIS SCOPE:\n" + "\n---\n".join(hist_lines)
+                hist_block = "\n\nPRIOR CONVERSATION IN THIS SCOPE:\n" + "\n---\n".join(hist_lines)[-2400:]
 
         excerpts_text = "\n\n".join(excerpts)
+        if len(excerpts_text) > 14000:
+            excerpts_text = excerpts_text[:14000] + "\n...[additional excerpts truncated to fit context]"
         scope_info = f" (scoped ONLY to '{context_meeting_title}')" if context_meeting_title else " (across the scoped meetings)"
         first_name = str(local_user_name or "").strip().split()[0] if str(local_user_name or "").strip() else ""
         if local_user_name and first_name and first_name.lower() != local_user_name.strip().lower():

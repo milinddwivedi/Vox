@@ -460,13 +460,26 @@ class LocalKnowledgeStore:
             if w.lower() not in _query_stopwords
         }
 
-        # 1. BM25 / FTS5 lexical candidates
-        fts_hits = self.db.search_rag_fts(q, meeting_id=meeting_id, limit=50) if hasattr(self.db, "search_rag_fts") else []
+        # 1. BM25 / FTS5 lexical candidates (push allowed_ids straight into SQL when supported)
+        allowed_list = list(allowed_ids) if allowed_ids is not None else None
+        if hasattr(self.db, "search_rag_fts"):
+            try:
+                fts_hits = self.db.search_rag_fts(q, meeting_id=meeting_id, meeting_ids=allowed_list, limit=50)
+            except TypeError:
+                fts_hits = self.db.search_rag_fts(q, meeting_id=meeting_id, limit=50)
+        else:
+            fts_hits = []
         if allowed_ids is not None:
             fts_hits = [r for r in fts_hits if int(r.get("meeting_id") or 0) in allowed_ids]
 
         # 2. Vector semantic similarity across candidate chunks
-        all_chunks = self.db.list_rag_chunks(meeting_id=meeting_id) if hasattr(self.db, "list_rag_chunks") else []
+        if hasattr(self.db, "list_rag_chunks"):
+            try:
+                all_chunks = self.db.list_rag_chunks(meeting_id=meeting_id, meeting_ids=allowed_list)
+            except TypeError:
+                all_chunks = self.db.list_rag_chunks(meeting_id=meeting_id)
+        else:
+            all_chunks = []
         if allowed_ids is not None:
             all_chunks = [r for r in all_chunks if int(r.get("meeting_id") or 0) in allowed_ids]
         vec_hits: List[Tuple[int, float]] = []
@@ -474,10 +487,14 @@ class LocalKnowledgeStore:
             q_vec_mat = self.embedder.embed_texts([q])
             if q_vec_mat is not None and q_vec_mat.shape[0] == 1:
                 q_vec = q_vec_mat[0]
+                active_model = str(getattr(self.embedder, "model_name", "") or "")
                 scored_vecs: List[Tuple[int, float]] = []
                 for row in all_chunks:
+                    row_model = str(row.get("embedding_model") or "")
+                    if active_model and row_model and row_model != active_model:
+                        continue
                     v = _unpack_embedding(row.get("embedding_blob"))
-                    if v is not None:
+                    if v is not None and v.shape == q_vec.shape and np.all(np.isfinite(v)):
                         sim = float(np.dot(q_vec, v))
                         scored_vecs.append((int(row["id"]), sim))
                 scored_vecs.sort(key=lambda kv: -kv[1])
@@ -536,7 +553,7 @@ class LocalKnowledgeStore:
             txt = str(row.get("text") or "")
             txt, spks = self._apply_aliases_to_chunk_text(txt, [str(s) for s in spks], aliases)
             txt_low = txt.lower()
-            lex_hits = sum(1 for tok in q_tokens if tok in txt_low)
+            lex_hits = sum(1 for pat in tok_pats if pat.search(txt_low)) if tok_pats else 0
             sim_val = float(vec_sim_map.get(cid, 0.0))
 
             selected.append(

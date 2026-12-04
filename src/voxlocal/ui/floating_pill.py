@@ -2912,9 +2912,33 @@ class VoxFlowBar(QWidget):
         self._sync_pill_visuals()
         self._sync_geometry()
         try:
+            app_inst = QGuiApplication.instance()
+            if app_inst is not None and hasattr(app_inst, "screenRemoved"):
+                app_inst.screenRemoved.connect(self._on_display_topology_changed)
+        except Exception:
+            pass
+        try:
             apply_non_activating_floating_style(int(self.winId()))
         except Exception:
             pass
+
+    def _on_display_topology_changed(self, *_args: Any) -> None:
+        """Re-dock pill onto an active monitor when an external display is unplugged."""
+        try:
+            self.dock_to_edge(self._dock_edge)
+        except Exception:
+            pass
+
+    def hideEvent(self, event) -> None:
+        for attr in ("_prismatic_timer", "_auto_reset_timer", "_auto_start_timer"):
+            tmr = getattr(self, attr, None)
+            if tmr is not None and tmr.isActive():
+                tmr.stop()
+        for sat_attr in ("preview_bubble", "hover_tooltip", "upcoming_popover", "contextual_panel"):
+            sat = getattr(self, sat_attr, None)
+            if sat is not None and sat.isVisible():
+                sat.hide()
+        super().hideEvent(event)
 
     def _build_ui(self) -> None:
         from PyQt6.QtWidgets import QBoxLayout
@@ -3995,7 +4019,10 @@ class VoxFlowBar(QWidget):
 
     def _reset_to_resting(self) -> None:
         if self._state in (PillState.COMMITTED, PillState.ERROR):
-            self.set_state(PillState.READY if self._is_hovered else PillState.IDLE)
+            if getattr(self, "_meeting_active", False):
+                self.set_pill_state(PillState.ACTIVE_RECORDING, animated=False)
+            else:
+                self.set_state(PillState.READY if self._is_hovered else PillState.IDLE)
 
     def _advance_prismatic(self) -> None:
         self._prismatic_angle = (self._prismatic_angle + 8.0) % 360.0

@@ -132,34 +132,44 @@ class VocabularyManager:
                 return tid
 
     def remove_term(self, vocab_id: int) -> bool:
-        """Remove a vocabulary item by ID."""
+        """Remove a vocabulary item by ID (both DB and memory cache)."""
         with self._lock:
+            removed = False
             if self.db is not None and hasattr(self.db, "delete_vocabulary"):
                 try:
+                    existing = any(int(r.get("id", -1)) == int(vocab_id) for r in self.list_terms(active_only=False))
                     self.db.delete_vocabulary(vocab_id)
+                    if existing:
+                        removed = True
                 except Exception:
                     pass
 
             for key, val in list(self._memory_terms.items()):
                 if val.get("id") == vocab_id:
                     del self._memory_terms[key]
-                    return True
-            return False
+                    removed = True
+                    break
+            return removed
 
     def remove_by_phrase(self, spoken_phrase: str) -> bool:
-        """Remove a vocabulary item by spoken phrase."""
+        """Remove a vocabulary item by spoken phrase (both DB and memory cache)."""
         with self._lock:
             key = spoken_phrase.strip().lower()
+            removed = False
+            if self.db is not None and hasattr(self.db, "delete_vocabulary"):
+                try:
+                    for item in self.list_terms(active_only=False):
+                        if str(item.get("spoken_phrase", "")).strip().lower() == key:
+                            tid = item.get("id")
+                            if tid is not None:
+                                self.db.delete_vocabulary(int(tid))
+                                removed = True
+                except Exception:
+                    pass
             if key in self._memory_terms:
-                tid = self._memory_terms[key]["id"]
-                if self.db is not None and hasattr(self.db, "delete_vocabulary"):
-                    try:
-                        self.db.delete_vocabulary(tid)
-                    except Exception:
-                        pass
                 del self._memory_terms[key]
-                return True
-            return False
+                removed = True
+            return removed
 
     def get_term(self, vocab_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve a specific term by ID."""
@@ -270,13 +280,14 @@ class VocabularyManager:
             if not spoken or not repl:
                 continue
 
-            # Boundary-safe regex: handles both ASCII words and Unicode (e.g. Devanagari)
+            # Boundary-safe lookaround regex: handles ASCII, Unicode (Devanagari), and slashed tokens (ci/cd)
+            # without consuming surrounding spaces or trailing punctuation.
             if re.match(r"^[\w\s]+$", spoken, flags=re.UNICODE):
                 pattern = rf"(?<!\w){re.escape(spoken)}(?!\w)"
             else:
-                pattern = rf"(?:^|\s|\b){re.escape(spoken)}(?:$|\s|\b|[.,!?;:])"
+                pattern = rf"(?<![\w/]){re.escape(spoken)}(?![\w/])"
 
-            result = re.sub(pattern, repl, result, flags=re.IGNORECASE)
+            result = re.sub(pattern, lambda _m, r=repl: r, result, flags=re.IGNORECASE)
 
         return result
 
@@ -287,9 +298,13 @@ class VocabularyManager:
     ) -> List[str]:
         """
         Extract domain terms from window titles and meeting attendee names
-        for real-time dynamic vocabulary biasing.
+        for real-time dynamic vocabulary biasing without overwriting existing custom mappings.
         """
         harvested: List[str] = []
+        existing_lower = {
+            str(it.get("spoken_phrase", "")).strip().lower()
+            for it in self.list_terms(active_only=False)
+        }
         if window_title:
             cleaned = re.sub(r"[\\/_\-\|\:\.\(\)\[\]]", " ", window_title)
             tokens = [t.strip() for t in cleaned.split() if len(t.strip()) >= 3]
@@ -298,14 +313,17 @@ class VocabularyManager:
                 if tok.lower() not in stop and not tok.isdigit():
                     if tok not in harvested:
                         harvested.append(tok)
-                        # Auto-register as transient domain term if not existing
-                        self.add_term(tok, tok, category="contextual")
+                        if tok.lower() not in existing_lower:
+                            existing_lower.add(tok.lower())
+                            self.add_term(tok, tok, category="contextual")
 
         if attendees:
             for att in attendees:
                 clean_att = att.strip()
                 if clean_att and clean_att not in harvested:
                     harvested.append(clean_att)
-                    self.add_term(clean_att, clean_att, category="attendee")
+                    if clean_att.lower() not in existing_lower:
+                        existing_lower.add(clean_att.lower())
+                        self.add_term(clean_att, clean_att, category="attendee")
 
         return harvested

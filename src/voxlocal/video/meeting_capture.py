@@ -800,13 +800,22 @@ class LocalBrowserTabCaptureBridge:
 
     def stop(self) -> None:
         with self._lock:
-            if self._server is not None:
-                try:
-                    self._server.shutdown()
-                    self._server.server_close()
-                except Exception:
-                    pass
-                self._server = None
+            srv = self._server
+            self._server = None
+            td = self._thread
+            self._thread = None
+        # Shut down HTTPServer outside self._lock to avoid AB-BA deadlock with request handlers
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+        if td is not None and td.is_alive() and td is not threading.current_thread():
+            try:
+                td.join(timeout=2.0)
+            except Exception:
+                pass
 
     def register_tab(self, tab_id: int, title: str, url: str, meeting_slug: str = "") -> None:
         if not tab_id:
@@ -852,6 +861,9 @@ class LocalBrowserTabCaptureBridge:
                     info["title"] = title
                 if url:
                     info["url"] = url
+                slug = extract_google_meet_slug(f"{info.get('title', '')} {info.get('url', '')}")
+                if slug:
+                    info["meeting_slug"] = slug
                 info["updated_at"] = now
         except Exception:
             pass
@@ -1066,7 +1078,6 @@ def find_teams_sharing_session(pid: Optional[int] = None) -> Optional[Dict[str, 
             is_sharing_title = (
                 "sharing control bar" in t_low
                 or "teams sharing" in t_low
-                or "screen sharing" in t_low
                 or "presenter bar" in t_low
                 or "you are sharing" in t_low
                 or "stop sharing" in t_low
@@ -1079,12 +1090,13 @@ def find_teams_sharing_session(pid: Optional[int] = None) -> Optional[Dict[str, 
             has_mi = bool(user32.GetMonitorInfoW(hmon, ctypes.byref(mi)))
             mon_top = int(mi.rcMonitor.top) if has_mi else 0
 
-            # Strict presenter bar signature: explicit sharing title OR narrow horizontal topmost bar docked
-            # flush at the top edge of the monitor (height 24..88px, width >= 280px, aspect ratio >= 3.0).
-            # Compact view / mini video PiP windows are taller (>100px) and ~16:9 (~1.77), so they are rejected.
+            # Strict presenter bar signature: requires presenter-bar geometry (narrow horizontal bar)
+            # EVEN when a sharing keyword appears in the title, so a normal call titled
+            # "Screen Sharing Demo | Microsoft Teams" NEVER bypasses Call-Only privacy guard via GetDC(0)!
             is_at_top = abs(rect[1] - mon_top) <= 24
             is_bar_dims = (w >= 280) and (24 <= h <= 88) and (w >= h * 3.0)
-            is_presenter_bar = is_sharing_title or (
+            is_small_sharing_bar = is_sharing_title and (is_bar_dims or (is_topmost and h <= 140))
+            is_presenter_bar = is_small_sharing_bar or (
                 is_topmost
                 and is_at_top
                 and is_bar_dims
@@ -1678,6 +1690,7 @@ class ZoomDesktopCaptureProvider(MeetingCaptureProvider):
             self._last_presenting_bounds = sharing_session["bounds"]
             self._last_presenting_hwnd = sharing_session["hwnd"]
             self._last_presenting_title = sharing_session["title"]
+            self._last_presenting_pid = int(descriptor.pid or 0)
             descriptor.is_presenting = True
             descriptor.presentation_bounds = sharing_session["bounds"]
             descriptor.presentation_hwnd = 0  # Full shared screen
@@ -1688,7 +1701,12 @@ class ZoomDesktopCaptureProvider(MeetingCaptureProvider):
                 reason="zoom_presentation_active",
                 user_message="Zoom screen presentation active",
             )
-        elif (now_ts - self._last_presenting_ts) < 3.0 and self._last_presenting_bounds[2] > 0:
+        elif (
+            (now_ts - self._last_presenting_ts) < 0.8
+            and self._last_presenting_bounds[2] > 0
+            and int(getattr(self, "_last_presenting_pid", 0) or 0) == int(descriptor.pid or 0)
+            and bool(self._last_presenting_hwnd and user32.IsWindow(self._last_presenting_hwnd))
+        ):
             descriptor.is_presenting = True
             descriptor.presentation_bounds = self._last_presenting_bounds
             descriptor.presentation_hwnd = 0
@@ -1700,6 +1718,10 @@ class ZoomDesktopCaptureProvider(MeetingCaptureProvider):
                 user_message="Zoom screen presentation active",
             )
         else:
+            # Presentation stopped: immediately drop desktop share latch so private desktop isn't leaked
+            self._last_presenting_ts = 0.0
+            self._last_presenting_bounds = (0, 0, 0, 0)
+            self._last_presenting_hwnd = 0
             descriptor.is_presenting = False
             descriptor.presentation_bounds = (0, 0, 0, 0)
             descriptor.presentation_hwnd = 0
@@ -2670,7 +2692,7 @@ class MeetingVideoRecorder:
         self._stop_event.set()
         self._pause_event.set()
 
-        if self._thread and self._thread.is_alive():
+        if self._thread and self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join(timeout=6.0)
         self._thread = None
 
@@ -3277,6 +3299,7 @@ class MeetingVideoRecorder:
         except Exception as exc:
             logger.error("MeetingVideoRecorder capture error: %s", exc)
         finally:
+            self._recording = False
             if hdesk:
                 try:
                     if orig_desk:
@@ -3284,12 +3307,13 @@ class MeetingVideoRecorder:
                     user32.CloseDesktop(hdesk)
                 except Exception:
                     pass
-            if container is not None and stream is not None:
-                try:
-                    for packet in stream.encode():
-                        container.mux(packet)
-                except Exception:
-                    pass
+            if container is not None:
+                if stream is not None:
+                    try:
+                        for packet in stream.encode():
+                            container.mux(packet)
+                    except Exception:
+                        pass
                 try:
                     container.close()
                 except Exception:

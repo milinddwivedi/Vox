@@ -382,13 +382,18 @@ class VoxScratchpadWindow(QWidget):
                 title=title, content=html, plain_text=plain, is_pinned=int(self.btn_pin.isChecked())
             )
         else:
-            self.controller.db.update_note(
+            updated = self.controller.db.update_note(
                 self._current_note_id,
                 title=title,
                 content=html,
                 plain_text=plain,
                 is_pinned=int(self.btn_pin.isChecked()),
             )
+            if not updated:
+                # Recreate note cleanly if deleted elsewhere instead of silently dropping edits
+                self._current_note_id = self.controller.db.create_note(
+                    title=title, content=html, plain_text=plain, is_pinned=int(self.btn_pin.isChecked())
+                )
         self._dirty = False
         self.lbl_save_status.setText("Saved")
         self.refresh_recent_combo(self._current_note_id)

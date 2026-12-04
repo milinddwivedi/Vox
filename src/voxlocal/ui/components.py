@@ -167,13 +167,17 @@ _orig_btn_release = QPushButton.keyReleaseEvent
 
 def _accessible_btn_press(self: QPushButton, event: QKeyEvent) -> None:
     if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if not event.isAutoRepeat():
+            self._vox_enter_pressed = True
         event.accept()
         return
     _orig_btn_press(self, event)
 
 def _accessible_btn_release(self: QPushButton, event: QKeyEvent) -> None:
     if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-        self.click()
+        if getattr(self, "_vox_enter_pressed", False) and not event.isAutoRepeat():
+            self._vox_enter_pressed = False
+            self.click()
         event.accept()
         return
     _orig_btn_release(self, event)

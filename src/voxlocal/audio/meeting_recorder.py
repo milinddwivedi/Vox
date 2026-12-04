@@ -25,7 +25,17 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 import pyaudiowpatch as pyaudio
-from scipy import signal
+
+_SCIPY_SIGNAL = None
+
+
+def _get_scipy_signal():
+    """Lazy-load scipy.signal only when starting a meeting recording (saves ~1s cold import)."""
+    global _SCIPY_SIGNAL
+    if _SCIPY_SIGNAL is None:
+        from scipy import signal as _sig
+        _SCIPY_SIGNAL = _sig
+    return _SCIPY_SIGNAL
 
 from voxlocal.audio.devices import (
     TARGET_SAMPLE_RATE,
@@ -512,6 +522,18 @@ class MeetingRecorder:
               mic_device_index: Optional[int] = None, mic_device_name: str = "",
               loopback_device_index: Optional[int] = None, loopback_device_name: str = "",
               mic_gain: Optional[float] = None, **_ignored) -> Tuple[bool, str]:
+        # Wait for any previous async PortAudio teardown to finish before opening new streams
+        prev_td = None
+        with self._lock:
+            if self._state != "idle":
+                return False, "A recording is already running."
+            prev_td = self._teardown_thread
+        if prev_td is not None and prev_td.is_alive() and prev_td is not threading.current_thread():
+            try:
+                prev_td.join(timeout=2.0)
+            except Exception:
+                pass
+
         with self._lock:
             if self._state != "idle":
                 return False, "A recording is already running."
@@ -544,8 +566,9 @@ class MeetingRecorder:
 
             # Initialize real-time microphone broadcast conditioning (85Hz rumble filter + noise expander)
             try:
-                self._mic_sos = signal.butter(2, 85.0, btype="highpass", fs=TARGET_SAMPLE_RATE, output="sos")
-                self._mic_zi = signal.sosfilt_zi(self._mic_sos)
+                sig = _get_scipy_signal()
+                self._mic_sos = sig.butter(2, 85.0, btype="highpass", fs=TARGET_SAMPLE_RATE, output="sos")
+                self._mic_zi = sig.sosfilt_zi(self._mic_sos)
             except Exception:
                 self._mic_sos = None
                 self._mic_zi = None
@@ -562,25 +585,41 @@ class MeetingRecorder:
                 open_err = exc
 
         if open_err is not None:
-            self._close_streams()
+            self._close_streams(synchronous=True)
             return False, f"Could not open audio devices: {open_err}"
 
+        track_err = None
         with self._lock:
-            self._mic = _Track(self._out_dir / "mic_track.wav") if self._mic_stream else None
-            self._sys = _Track(self._out_dir / "system_track.wav") if self._loop_streams else None
-            self._input_monitor.configure_tracks(
-                mic_enabled=self._mic_stream is not None,
-                system_enabled=bool(self._loop_streams),
-            )
-            self._resume_ts = time.perf_counter()
-            self._state = "recording"
-            self._thread = threading.Thread(target=self._sync_loop, name="MeetingSync", daemon=True)
-            self._thread.start()
+            try:
+                self._mic = _Track(self._out_dir / "mic_track.wav") if self._mic_stream else None
+                self._sys = _Track(self._out_dir / "system_track.wav") if self._loop_streams else None
+            except Exception as exc:
+                track_err = exc
+                for t in (self._mic, self._sys):
+                    if t:
+                        try:
+                            t.close()
+                        except Exception:
+                            pass
+                self._mic = self._sys = None
+            if track_err is None:
+                self._input_monitor.configure_tracks(
+                    mic_enabled=self._mic_stream is not None,
+                    system_enabled=bool(self._loop_streams),
+                )
+                self._resume_ts = time.perf_counter()
+                self._state = "recording"
+                self._disk_error_reported = False
+                self._thread = threading.Thread(target=self._sync_loop, name="MeetingSync", daemon=True)
+                self._thread.start()
 
-            mic_label = self._mic_dev.name if self._mic_stream and self._mic_dev else "off"
-            sys_label = f"{len(self._loop_streams)} output device(s)" if self._loop_streams else "off"
-            logger.info("Meeting recording started (mic=%s, system=%s)", mic_label, sys_label)
-            return True, f"Mic: {mic_label} | System audio: {sys_label}"
+                mic_label = self._mic_dev.name if self._mic_stream and self._mic_dev else "off"
+                sys_label = f"{len(self._loop_streams)} output device(s)" if self._loop_streams else "off"
+                logger.info("Meeting recording started (mic=%s, system=%s)", mic_label, sys_label)
+                return True, f"Mic: {mic_label} | System audio: {sys_label}"
+
+        self._close_streams(synchronous=True)
+        return False, f"Could not create recording files: {track_err}"
 
     def _open_streams(self) -> None:
         assert self._pa is not None
@@ -662,9 +701,10 @@ class MeetingRecorder:
         with self._lock:
             if self._state != "paused":
                 return False
-            self._mic_q.clear()
-            for q in self._sys_q.values():
-                q.clear()
+            with self._cb_lock:
+                self._mic_q.clear()
+                for q in self._sys_q.values():
+                    q.clear()
             self._resume_ts = time.perf_counter()
             self._state = "recording"
             return True
@@ -791,7 +831,7 @@ class MeetingRecorder:
                     # 1. Real-time 85Hz High-pass Filter (cuts mechanical desk rumble & low-end AC hum)
                     if self._mic_sos is not None and self._mic_zi is not None:
                         try:
-                            chunk, self._mic_zi = signal.sosfilt(self._mic_sos, chunk, zi=self._mic_zi)
+                            chunk, self._mic_zi = _get_scipy_signal().sosfilt(self._mic_sos, chunk, zi=self._mic_zi)
                             chunk = chunk.astype(np.float32)
                         except Exception:
                             pass
@@ -811,7 +851,17 @@ class MeetingRecorder:
                             np.sign(chunk) * (knee + 0.15 * np.tanh((abs_c - knee) / 0.15)),
                         )
                     chunk = np.clip(chunk, -0.68, 0.68)
-            self._mic.append(chunk)
+            try:
+                self._mic.append(chunk)
+            except OSError as io_err:
+                if not getattr(self, "_disk_error_reported", False):
+                    self._disk_error_reported = True
+                    logger.error("MeetingRecorder disk write error on mic track: %s", io_err)
+                    if self.on_device_warning:
+                        try:
+                            self.on_device_warning(f"Disk write error while recording audio: {io_err}")
+                        except Exception:
+                            pass
             if not self._meeting_mic_muted:
                 self._input_monitor.observe("mic", chunk)
             self._mic.level = 0.0 if self._meeting_mic_muted else (compute_rms_level(chunk[-1600:]) if chunk.size else self._mic.level * 0.5)
@@ -836,7 +886,24 @@ class MeetingRecorder:
                 for p in parts:
                     mix[: p.size] += p
                 clipped_mix = np.clip(mix, -1, 1)
-                self._sys.append(clipped_mix)
+                try:
+                    # Pre-pad system track to current timeline offset before appending delayed speech
+                    cur_elapsed = self._elapsed + (
+                        (time.perf_counter() - self._resume_ts) if self._state == "recording" else 0.0
+                    )
+                    expected_before = max(0, int(cur_elapsed * TARGET_SAMPLE_RATE) - clipped_mix.size)
+                    if expected_before - self._sys.total > int(0.25 * TARGET_SAMPLE_RATE):
+                        self._sys.append(np.zeros(expected_before - self._sys.total, dtype=np.float32))
+                    self._sys.append(clipped_mix)
+                except OSError as io_err:
+                    if not getattr(self, "_disk_error_reported", False):
+                        self._disk_error_reported = True
+                        logger.error("MeetingRecorder disk write error on system track: %s", io_err)
+                        if self.on_device_warning:
+                            try:
+                                self.on_device_warning(f"Disk write error while recording audio: {io_err}")
+                            except Exception:
+                                pass
                 self._input_monitor.observe("system", clipped_mix)
                 self._sys.level = compute_rms_level(mix[-1600:])
             else:
@@ -862,8 +929,14 @@ class MeetingRecorder:
                         self._pad_locked(elapsed)
                     else:
                         elapsed = self._elapsed
-                    mic_ok = bool(self._mic_stream and self._mic_stream.is_active())
-                    sys_ok = any(st.is_active() for _, st in self._loop_streams)
+                    try:
+                        mic_ok = bool(self._mic_stream and self._mic_stream.is_active())
+                    except Exception:
+                        mic_ok = False
+                    try:
+                        sys_ok = any(st.is_active() for _, st in self._loop_streams)
+                    except Exception:
+                        sys_ok = False
                     ml = self._mic.level if self._mic else 0.0
                     sl = self._sys.level if self._sys else 0.0
 

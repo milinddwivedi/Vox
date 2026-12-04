@@ -17,6 +17,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -271,7 +272,12 @@ class EntitlementManager:
         verify_key: str | bytes = DEFAULT_ENTITLEMENT_PUBLIC_KEY,
     ) -> None:
         self.lock = threading.RLock()
-        env_key = os.environ.get("VOX_ENTITLEMENT_PUBLIC_KEY", os.environ.get("VOX_ENTITLEMENT_VERIFY_KEY"))
+        # Security: only allow public-key env override in unfrozen dev/test builds
+        env_key = (
+            os.environ.get("VOX_ENTITLEMENT_PUBLIC_KEY", os.environ.get("VOX_ENTITLEMENT_VERIFY_KEY"))
+            if not getattr(sys, "frozen", False)
+            else None
+        )
         self.verify_key = env_key if (env_key and verify_key == DEFAULT_ENTITLEMENT_PUBLIC_KEY) else verify_key
 
         if cache_file is None:

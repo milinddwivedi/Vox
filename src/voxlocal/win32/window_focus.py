@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import os
+import threading
 from dataclasses import dataclass
 from typing import List, Optional, Set
 
@@ -82,6 +83,47 @@ class GUITHREADINFO(ctypes.Structure):
 
 user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
 user32.GetGUIThreadInfo.restype = wintypes.BOOL
+
+# Explicit 64-bit safe Win32 prototypes (prevents HANDLE/HWND 32-bit c_int truncation)
+GA_ROOTOWNER = 3
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.SendMessageW.restype = wintypes.LPARAM
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 
 @dataclass
@@ -206,6 +248,7 @@ class WindowFocusTracker:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._own_pid: int = os.getpid()
         self._own_hwnds: Set[int] = set()
         self._last_target: Optional[TargetWindowInfo] = None
@@ -213,7 +256,8 @@ class WindowFocusTracker:
 
     def register_own_hwnd(self, hwnd: int) -> None:
         if hwnd:
-            self._own_hwnds.add(int(hwnd))
+            with self._lock:
+                self._own_hwnds.add(int(hwnd))
 
     def is_foreground_own_process(self) -> bool:
         """Return True if the current Windows foreground window belongs to this process."""
@@ -222,8 +266,9 @@ class WindowFocusTracker:
             hwnd = int(fg) if fg else 0
             if not hwnd:
                 return False
-            if hwnd in self._own_hwnds:
-                return True
+            with self._lock:
+                if hwnd in self._own_hwnds:
+                    return True
             info = get_window_info(hwnd)
             return bool(info and info.process_id == self._own_pid)
         except Exception:
@@ -233,23 +278,27 @@ class WindowFocusTracker:
         """Check current foreground window; if it belongs to another process, record it."""
         fg = user32.GetForegroundWindow()
         hwnd = int(fg) if fg else 0
-        if hwnd and hwnd not in self._own_hwnds:
+        with self._lock:
+            own_hwnds = set(self._own_hwnds)
+            prev_last = self._last_target
+        if hwnd and hwnd not in own_hwnds:
             info = get_window_info(hwnd)
             if info and info.process_id != self._own_pid:
                 if not (info.process_name.lower() == "explorer.exe" and not info.title):
-                    self._last_target = info
+                    with self._lock:
+                        self._last_target = info
                     return info
 
         # Fallback if GetForegroundWindow() is 0 (e.g. secondary desktop or between activations):
         # Find topmost visible external application window in Z-order
-        if self._last_target and user32.IsWindow(self._last_target.hwnd):
-            return self._last_target
+        if prev_last and user32.IsWindow(prev_last.hwnd):
+            return prev_last
 
         found: List[TargetWindowInfo] = []
         WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _enum_top(h: int, _lp: int) -> bool:
-            if not user32.IsWindowVisible(h) or h in self._own_hwnds:
+            if not user32.IsWindowVisible(h) or h in own_hwnds:
                 return True
             info = get_window_info(h)
             if info and info.process_id != self._own_pid and info.title:
@@ -259,42 +308,48 @@ class WindowFocusTracker:
             return True
 
         user32.EnumWindows(WNDENUMPROC(_enum_top), 0)
-        if found:
-            self._last_target = found[0]
-        return self._last_target
+        with self._lock:
+            if found:
+                self._last_target = found[0]
+            return self._last_target
 
     def lock_current_target(self) -> Optional[TargetWindowInfo]:
         """Called when dictation starts to snapshot the active target window."""
         self.poll_foreground()
-        self._locked_target = self._last_target
-        if self._locked_target:
+        with self._lock:
+            self._locked_target = self._last_target
+            locked = self._locked_target
+        if locked:
             logger.info(
                 "Locked dictation target window: '%s' (%s, HWND=0x%X)",
-                self._locked_target.title,
-                self._locked_target.process_name,
-                self._locked_target.hwnd,
+                locked.title,
+                locked.process_name,
+                locked.hwnd,
             )
-        return self._locked_target
+        return locked
 
     def get_active_target(self) -> Optional[TargetWindowInfo]:
         """Return the currently locked target (or latest valid external window)."""
-        if self._locked_target and user32.IsWindow(self._locked_target.hwnd):
+        with self._lock:
+            locked = self._locked_target
+        if locked and user32.IsWindow(locked.hwnd):
             # Refresh focus_child_hwnd in case user clicked a different field inside the same window
-            self._locked_target.focus_child_hwnd = get_focused_child_hwnd(
-                self._locked_target.hwnd, self._locked_target.thread_id
+            locked.focus_child_hwnd = get_focused_child_hwnd(
+                locked.hwnd, locked.thread_id
             )
-            return self._locked_target
-        self.poll_foreground()
-        return self._last_target
+            return locked
+        return self.poll_foreground()
 
     def clear_locked_target(self) -> None:
-        self._locked_target = None
+        with self._lock:
+            self._locked_target = None
 
     def is_own_hwnd(self, hwnd: int) -> bool:
         if not hwnd:
             return False
-        if hwnd in self._own_hwnds:
-            return True
+        with self._lock:
+            if hwnd in self._own_hwnds:
+                return True
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         return pid.value == self._own_pid
@@ -302,22 +357,30 @@ class WindowFocusTracker:
     def ensure_target_focused(self, target: Optional[TargetWindowInfo] = None) -> bool:
         """
         Ensure the target window has foreground focus before sending keystrokes.
-        If the current foreground window is ALREADY an external application (like Antigravity or Windows Search),
-        we DO NOT switch focus, preventing light-dismiss popups from being closed.
-        Only if the current foreground window belongs to VoxLocal (e.g. user clicked our UI) do we bring target to top.
+        If an explicit locked `target` was passed and a popup/toast stole focus onto a different window,
+        restores focus to `target.hwnd` rather than pasting into the wrong application.
         """
         fg = user32.GetForegroundWindow()
         current_fg = int(fg) if fg else 0
-        if current_fg and not self.is_own_hwnd(current_fg):
-            # Already focused in an external user application (Antigravity, Windows Search, Word, etc.)
-            return True
+        if target is None:
+            if current_fg and not self.is_own_hwnd(current_fg):
+                return True
+            target = self.get_active_target()
 
-        target = target or self.get_active_target()
         if not target or not user32.IsWindow(target.hwnd):
             return False
 
         if current_fg == target.hwnd:
             return True
+        if current_fg and not self.is_own_hwnd(current_fg):
+            # Allow child/owned popup belonging to the exact same target root window (e.g., Search/in-app dialog)
+            try:
+                root_fg = int(user32.GetAncestor(current_fg, GA_ROOTOWNER) or 0)
+                root_tgt = int(user32.GetAncestor(target.hwnd, GA_ROOTOWNER) or 0)
+                if root_fg and root_fg == (root_tgt or target.hwnd):
+                    return True
+            except Exception:
+                pass
 
         try:
             fg_pid = wintypes.DWORD(0)

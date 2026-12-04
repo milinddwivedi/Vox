@@ -399,6 +399,8 @@ def compute_qwen3_log_mel_features(audio_16k: np.ndarray) -> np.ndarray:
     n_window_mult = 100  # 2 * n_window (n_window=50 in Qwen3ASRFeatureExtractor)
     if wav.size == 0:
         return np.zeros((1, 0, 128), dtype=np.float32)
+    if not np.all(np.isfinite(wav)):
+        wav = np.nan_to_num(wav, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
     if wav.size < min_length:
         wav = np.pad(wav, (0, min_length - wav.size), mode="constant")
     padded = np.pad(wav, (pad_len, pad_len), mode="reflect")
@@ -859,6 +861,9 @@ class GuardedQwen3OnnxEngine:
         if not ok:
             raise RuntimeError(err)
         t0 = time.perf_counter()
+        audio_16k = np.asarray(audio_16k, dtype=np.float32)
+        if not np.all(np.isfinite(audio_16k)):
+            audio_16k = np.nan_to_num(audio_16k, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
         if audio_16k.size < int(0.15 * TARGET_SAMPLE_RATE) or float(np.max(np.abs(audio_16k))) < 0.0004:
             return {
                 "raw_text": "",
@@ -1006,8 +1011,12 @@ class GuardedQwen3OnnxEngine:
                 continue
 
             avg_lp = res.get("avg_logprob")
-            # Derive approximate heuristic confidence only for sorting/display (explicitly uncalibrated)
-            approx_conf = round(float(min(0.95, max(0.25, np.exp(float(avg_lp))))), 3) if avg_lp is not None else 0.80
+            # Derive approximate heuristic confidence only for sorting/display (explicitly uncalibrated); guard finite avg_lp
+            if avg_lp is not None and np.isfinite(float(avg_lp)):
+                approx_conf = round(float(min(0.95, max(0.25, np.exp(float(avg_lp))))), 3)
+            else:
+                avg_lp = None
+                approx_conf = 0.80
             had_rep = bool(res.get("had_utf8_replacement", False))
             segments.append(
                 {
@@ -1299,9 +1308,10 @@ class NemotronStreamingEngine:
             st = self._streams.get(track_id)
             if st is None or self._recognizer is None:
                 return ""
-            st.input_finished()
-            tail = np.zeros(int(0.4 * TARGET_SAMPLE_RATE), dtype=np.float32)
+            # Feed 0.65s silence tail BEFORE input_finished() so Nemotron 560ms lookahead emits final tokens
+            tail = np.zeros(int(0.65 * TARGET_SAMPLE_RATE), dtype=np.float32)
             st.accept_waveform(TARGET_SAMPLE_RATE, tail.tolist())
+            st.input_finished()
             while self._recognizer.is_ready(st):
                 self._recognizer.decode_stream(st)
             txt = str(self._recognizer.get_result(st) or "").strip()

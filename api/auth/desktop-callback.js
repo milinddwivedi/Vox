@@ -663,8 +663,23 @@ module.exports = async function handler(req, res) {
       document.getElementById('userEmail').textContent = data.email || '';
       
       const userAvatar = document.getElementById('userAvatar');
+      userAvatar.textContent = '';
+      let safeAvatarHref = '';
       if (data.avatarUrl) {
-        userAvatar.innerHTML = '<img src="' + data.avatarUrl + '" style="width:100%;height:100%;border-radius:50%;object-fit:cover;" />';
+        try {
+          const parsedAvatar = new URL(String(data.avatarUrl));
+          if (parsedAvatar.protocol === 'https:') {
+            safeAvatarHref = parsedAvatar.toString();
+          }
+        } catch (_) {}
+      }
+      if (safeAvatarHref) {
+        const img = document.createElement('img');
+        img.src = safeAvatarHref;
+        img.alt = '';
+        img.referrerPolicy = 'no-referrer';
+        img.style.cssText = 'width:100%;height:100%;border-radius:50%;object-fit:cover;';
+        userAvatar.appendChild(img);
       } else {
         userAvatar.textContent = (data.name || data.email || 'U').charAt(0).toUpperCase();
       }
@@ -699,6 +714,9 @@ module.exports = async function handler(req, res) {
 </body>
 </html>`;
 
-  res.setHeader('Content-Type', 'text/html');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   return res.status(200).send(html);
 };

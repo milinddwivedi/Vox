@@ -46,56 +46,95 @@ PUBLIC_CONSUMER_DOMAINS = frozenset({
 
 
 def dpapi_encrypt(data: bytes, description: str = "vox_calendar_token") -> bytes:
-    """Encrypt byte payload using Windows DPAPI CryptProtectData (cross-platform base64 fallback)."""
+    """Encrypt byte payload using Windows DPAPI CryptProtectData (non-Windows base64 fallback)."""
     if not data:
         return b""
-    try:
-        import ctypes
-        from ctypes import wintypes
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
 
-        class DATA_BLOB(ctypes.Structure):
-            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+            class DATA_BLOB(ctypes.Structure):
+                _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
 
-        in_blob = DATA_BLOB(
-            len(data),
-            ctypes.cast(ctypes.create_string_buffer(data, len(data)), ctypes.POINTER(ctypes.c_byte)),
-        )
-        out_blob = DATA_BLOB()
-        if ctypes.windll.crypt32.CryptProtectData(
-            ctypes.byref(in_blob), description, None, None, None, 0, ctypes.byref(out_blob)
-        ):
-            buf = ctypes.string_at(out_blob.pbData, out_blob.cbData)
-            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
-            return buf
-    except Exception as exc:
-        logger.debug("DPAPI encryption fallback to base64: %s", exc)
-    return base64.b64encode(data)
+            crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            crypt32.CryptProtectData.argtypes = [
+                ctypes.POINTER(DATA_BLOB),
+                wintypes.LPCWSTR,
+                ctypes.POINTER(DATA_BLOB),
+                wintypes.LPVOID,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                ctypes.POINTER(DATA_BLOB),
+            ]
+            crypt32.CryptProtectData.restype = wintypes.BOOL
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            kernel32.LocalFree.restype = wintypes.HLOCAL
+
+            src_buf = ctypes.create_string_buffer(data, len(data))
+            in_blob = DATA_BLOB(len(data), ctypes.cast(src_buf, ctypes.POINTER(ctypes.c_byte)))
+            out_blob = DATA_BLOB()
+            if crypt32.CryptProtectData(
+                ctypes.byref(in_blob), description, None, None, None, 0, ctypes.byref(out_blob)
+            ):
+                try:
+                    return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                finally:
+                    kernel32.LocalFree(out_blob.pbData)
+        except Exception as exc:
+            logger.error("Windows DPAPI encryption failed: %s", exc)
+            raise RuntimeError(f"Windows DPAPI encryption failed: {exc}") from exc
+        raise RuntimeError("Windows DPAPI CryptProtectData returned FALSE")
+    return b"VOX_B64:" + base64.b64encode(data)
 
 
 def dpapi_decrypt(data: bytes) -> bytes:
-    """Decrypt byte payload protected by Windows DPAPI CryptProtectData."""
+    """Decrypt byte payload protected by Windows DPAPI CryptProtectData (fail-closed on Windows)."""
     if not data:
         return b""
-    try:
-        import ctypes
-        from ctypes import wintypes
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
 
-        class DATA_BLOB(ctypes.Structure):
-            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+            class DATA_BLOB(ctypes.Structure):
+                _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
 
-        in_blob = DATA_BLOB(
-            len(data),
-            ctypes.cast(ctypes.create_string_buffer(data, len(data)), ctypes.POINTER(ctypes.c_byte)),
-        )
-        out_blob = DATA_BLOB()
-        if ctypes.windll.crypt32.CryptUnprotectData(
-            ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
-        ):
-            buf = ctypes.string_at(out_blob.pbData, out_blob.cbData)
-            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
-            return buf
-    except Exception as exc:
-        logger.debug("DPAPI decryption fallback: %s", exc)
+            crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            crypt32.CryptUnprotectData.argtypes = [
+                ctypes.POINTER(DATA_BLOB),
+                ctypes.POINTER(wintypes.LPWSTR),
+                ctypes.POINTER(DATA_BLOB),
+                wintypes.LPVOID,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                ctypes.POINTER(DATA_BLOB),
+            ]
+            crypt32.CryptUnprotectData.restype = wintypes.BOOL
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            kernel32.LocalFree.restype = wintypes.HLOCAL
+
+            src_buf = ctypes.create_string_buffer(data, len(data))
+            in_blob = DATA_BLOB(len(data), ctypes.cast(src_buf, ctypes.POINTER(ctypes.c_byte)))
+            out_blob = DATA_BLOB()
+            if crypt32.CryptUnprotectData(
+                ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+            ):
+                try:
+                    return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                finally:
+                    kernel32.LocalFree(out_blob.pbData)
+        except Exception as exc:
+            logger.debug("DPAPI decryption failed on Windows: %s", exc)
+        # Fail closed on Windows: never accept forged plaintext/base64 payloads as DPAPI-sealed blobs
+        return b""
+    if data.startswith(b"VOX_B64:"):
+        try:
+            return base64.b64decode(data[8:])
+        except Exception:
+            return b""
     try:
         return base64.b64decode(data)
     except Exception:

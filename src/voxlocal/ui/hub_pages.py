@@ -117,6 +117,8 @@ class HomePage(QWidget):
         self.controller.dictation_completed.connect(lambda *_: self._on_background_refresh_signal())
         if hasattr(self.controller, "calendar_upcoming_changed"):
             self.controller.calendar_upcoming_changed.connect(lambda *_: self._on_calendar_changed())
+        if hasattr(self.controller, "timezone_changed"):
+            self.controller.timezone_changed.connect(lambda *_: self._on_timezone_changed())
         if hasattr(self.controller, "meeting_saved_and_transcribed"):
             self.controller.meeting_saved_and_transcribed.connect(lambda *_: self._on_background_refresh_signal())
         if hasattr(self.controller, "meeting_saved"):
@@ -128,6 +130,14 @@ class HomePage(QWidget):
         if self.isVisible():
             self._refresh_kpis()
             self._refresh_upcoming()
+        else:
+            self._dirty = True
+
+    def _on_timezone_changed(self) -> None:
+        self._last_schedule_sig = None
+        if self.isVisible():
+            self._refresh_upcoming()
+            self._refresh_recent_meetings()
         else:
             self._dirty = True
 
@@ -582,7 +592,15 @@ class HomePage(QWidget):
         if meetings is None:
             meetings = self._get_calendar_meetings()
 
-        now_local = datetime.now().astimezone()
+        from voxlocal.core.timezone_service import (
+            get_display_timezone_id,
+            get_tz_short_label,
+            now_in_display_tz,
+        )
+
+        now_local = now_in_display_tz()
+        active_tz_id = get_display_timezone_id()
+        tz_badge = get_tz_short_label(active_tz_id, ref_dt=now_local) if active_tz_id != "local" else ""
         db = getattr(self.controller, "db", None)
         linked_map: Dict[str, Dict[str, Any]] = {}
         try:
@@ -645,7 +663,8 @@ class HomePage(QWidget):
                     else:
                         badge_txt = st.strftime("%a, %b %d").upper()
                     end_part = f" – {et.strftime('%I:%M %p').lstrip('0')}" if et is not None else ""
-                    time_str = f"{st.strftime('%I:%M %p').lstrip('0')}{end_part}"
+                    tz_suffix = f" {tz_badge}" if tz_badge else ""
+                    time_str = f"{st.strftime('%I:%M %p').lstrip('0')}{end_part}{tz_suffix}"
             except Exception:
                 pass
 
@@ -680,7 +699,9 @@ class HomePage(QWidget):
     ) -> None:
         if not hasattr(self, "schedule_strip_lay"):
             return
-        now_local = datetime.now().astimezone()
+        from voxlocal.core.timezone_service import get_display_timezone_id, now_in_display_tz
+
+        now_local = now_in_display_tz()
         upcoming_items = []
         for m in meetings:
             if getattr(m, "is_cancelled", False):
@@ -696,6 +717,7 @@ class HomePage(QWidget):
         upcoming_items = upcoming_items[:4]
         sig = (
             self._theme,
+            get_display_timezone_id(),
             tuple((getattr(m, "id", ""), getattr(m, "title", ""), bool(linked_map.get(getattr(m, "id", "")))) for m in upcoming_items),
         )
         if self._last_schedule_sig == sig and self.schedule_strip_lay.count() > 0:

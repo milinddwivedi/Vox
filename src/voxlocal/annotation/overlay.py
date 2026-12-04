@@ -13,6 +13,7 @@ from typing import Optional, Tuple
 
 from PyQt6.QtCore import QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
+    QBrush,
     QColor,
     QCursor,
     QFont,
@@ -129,12 +130,30 @@ class AnnotationOverlayWindow(QWidget):
         self.setGeometry(total_rect)
 
     def _exclude_from_screen_capture(self) -> None:
-        """Keeps overlay visible to GDI screen capture so live vector marks are naturally recorded."""
-        pass
+        """Exclude interactive overlay from raw OS screen capture so AnnotationEngine.render_to_bgra
+        composites pixelation & vectors cleanly without double-drawing or leaking unredacted frames."""
+        try:
+            hwnd = int(self.winId())
+            if hwnd > 0:
+                user32 = ctypes.windll.user32
+                user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+                user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+                user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE))
+        except Exception:
+            pass
+
+    def _to_engine_point(self, local_pt: QPointF) -> Tuple[float, float]:
+        """Convert widget-local logical coordinates to physical virtual-screen coordinates."""
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        geom = self.geometry()
+        gx = (float(geom.left()) + float(local_pt.x())) * dpr
+        gy = (float(geom.top()) + float(local_pt.y())) * dpr
+        return gx, gy
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._sync_geometry_to_screens()
+        self._exclude_from_screen_capture()
 
     # ------------------------------------------------------------------
     # Interact Mode (Click-Through to Desktop Apps)
@@ -208,6 +227,7 @@ class AnnotationOverlayWindow(QWidget):
 
         if event.button() == Qt.MouseButton.LeftButton:
             pt = event.position()
+            px, py = self._to_engine_point(pt)
             self._start_pt = pt
             self._current_pt = pt
             self._is_drawing = True
@@ -221,8 +241,8 @@ class AnnotationOverlayWindow(QWidget):
                 step_num = self.engine.get_next_step_number()
                 item = AnnotationItem(
                     kind="step",
-                    x=pt.x(),
-                    y=pt.y(),
+                    x=px,
+                    y=py,
                     step_number=step_num,
                     color=self._active_color,
                     font_size=15,
@@ -236,7 +256,7 @@ class AnnotationOverlayWindow(QWidget):
                 self._is_drawing = False
 
             elif tool == "eraser":
-                self._erase_item_at(pt.x(), pt.y())
+                self._erase_item_at(px, py)
                 self._is_drawing = False
 
             self.update()
@@ -253,7 +273,8 @@ class AnnotationOverlayWindow(QWidget):
         self._current_pt = pt
 
         if self._active_tool == "pointer":
-            self.engine.set_laser(pt.x(), pt.y(), color=self._active_color)
+            px, py = self._to_engine_point(pt)
+            self.engine.set_laser(px, py, color=self._active_color)
             self.update()
             event.accept()
             return
@@ -273,12 +294,15 @@ class AnnotationOverlayWindow(QWidget):
             self._is_drawing = False
             pt = event.position()
             start = self._start_pt or pt
+            sx, sy = self._to_engine_point(start)
+            ex, ey = self._to_engine_point(pt)
             tool = self._active_tool
 
             if tool in ("pen", "highlighter") and len(self._live_points) >= 2:
+                phys_pts = [self._to_engine_point(QPointF(lx, ly)) for lx, ly in self._live_points]
                 item = AnnotationItem(
                     kind=tool,
-                    points=list(self._live_points),
+                    points=phys_pts,
                     color=self._active_color,
                     stroke_width=self._stroke_width,
                 )
@@ -288,7 +312,7 @@ class AnnotationOverlayWindow(QWidget):
                 if math.hypot(pt.x() - start.x(), pt.y() - start.y()) >= 6:
                     item = AnnotationItem(
                         kind="arrow",
-                        points=[(start.x(), start.y()), (pt.x(), pt.y())],
+                        points=[(sx, sy), (ex, ey)],
                         color=self._active_color,
                         stroke_width=self._stroke_width,
                     )
@@ -298,51 +322,45 @@ class AnnotationOverlayWindow(QWidget):
                 if math.hypot(pt.x() - start.x(), pt.y() - start.y()) >= 4:
                     item = AnnotationItem(
                         kind="line",
-                        points=[(start.x(), start.y()), (pt.x(), pt.y())],
+                        points=[(sx, sy), (ex, ey)],
                         color=self._active_color,
                         stroke_width=self._stroke_width,
                     )
                     self.engine.add_item(item)
 
             elif tool in ("rect", "ellipse"):
-                w = pt.x() - start.x()
-                h = pt.y() - start.y()
-                if abs(w) >= 6 and abs(h) >= 6:
-                    x = min(start.x(), pt.x())
-                    y = min(start.y(), pt.y())
+                w = abs(ex - sx)
+                h = abs(ey - sy)
+                if abs(pt.x() - start.x()) >= 6 and abs(pt.y() - start.y()) >= 6:
                     item = AnnotationItem(
                         kind=tool,
-                        x=x,
-                        y=y,
-                        w=abs(w),
-                        h=abs(h),
+                        x=min(sx, ex),
+                        y=min(sy, ey),
+                        w=w,
+                        h=h,
                         color=self._active_color,
                         stroke_width=self._stroke_width,
                     )
                     self.engine.add_item(item)
 
             elif tool == "blur":
-                w = pt.x() - start.x()
-                h = pt.y() - start.y()
-                if abs(w) >= 8 and abs(h) >= 8:
-                    x = min(start.x(), pt.x())
-                    y = min(start.y(), pt.y())
+                w = abs(ex - sx)
+                h = abs(ey - sy)
+                if abs(pt.x() - start.x()) >= 8 and abs(pt.y() - start.y()) >= 8:
                     item = AnnotationItem(
                         kind="blur",
-                        x=x,
-                        y=y,
-                        w=abs(w),
-                        h=abs(h),
+                        x=min(sx, ex),
+                        y=min(sy, ey),
+                        w=w,
+                        h=h,
                     )
                     self.engine.add_item(item)
 
             elif tool == "spotlight":
-                w = abs(pt.x() - start.x())
-                h = abs(pt.y() - start.y())
-                if w >= 20 and h >= 20:
-                    x = min(start.x(), pt.x())
-                    y = min(start.y(), pt.y())
-                    self.engine.set_spotlight(x, y, w, h)
+                w = abs(ex - sx)
+                h = abs(ey - sy)
+                if abs(pt.x() - start.x()) >= 20 and abs(pt.y() - start.y()) >= 20:
+                    self.engine.set_spotlight(min(sx, ex), min(sy, ey), w, h)
 
             self._live_points.clear()
             self._start_pt = None
@@ -352,14 +370,16 @@ class AnnotationOverlayWindow(QWidget):
 
     def _handle_text_input(self, x: float, y: float) -> None:
         dlg = InlineTextInputDialog(initial_color=self._active_color, parent=self)
-        dlg.move(int(x), int(y))
+        global_pos = self.mapToGlobal(QPointF(x, y).toPoint())
+        dlg.move(global_pos.x(), global_pos.y())
         if dlg.exec() == QDialog.DialogCode.Accepted:
             txt = dlg.text()
             if txt:
+                px, py = self._to_engine_point(QPointF(x, y))
                 item = AnnotationItem(
                     kind="text",
-                    x=x,
-                    y=y,
+                    x=px,
+                    y=py,
                     text=txt,
                     color=self._active_color,
                     font_size=15,
@@ -445,15 +465,18 @@ class AnnotationOverlayWindow(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         try:
-            # 1. Render all committed items from engine
+            # 1. Render all committed items mapped from physical virtual-desktop coords back into logical widget coords
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+            inv_scale = 1.0 / dpr
+            geom = self.geometry()
             self.engine.render_with_painter(
                 painter,
                 canvas_width=self.width(),
                 canvas_height=self.height(),
-                scale_x=1.0,
-                scale_y=1.0,
-                offset_x=0.0,
-                offset_y=0.0,
+                scale_x=inv_scale,
+                scale_y=inv_scale,
+                offset_x=float(geom.left()) * dpr,
+                offset_y=float(geom.top()) * dpr,
                 is_interactive_overlay=True,
             )
 

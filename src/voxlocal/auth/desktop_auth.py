@@ -13,11 +13,13 @@ import base64
 from dataclasses import dataclass, field
 import datetime
 import hashlib
+import html
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -36,8 +38,8 @@ ALLOWED_LOOPBACK_ORIGINS = {
     "https://vox-voice-assistant.vercel.app",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
-    "http://localhost:8400",
-    "http://127.0.0.1:8400",
+    *{f"http://localhost:{p}" for p in LOOPBACK_PORTS},
+    *{f"http://127.0.0.1:{p}" for p in LOOPBACK_PORTS},
 }
 SUPABASE_URL = "https://qiigoipgoedexmdowtvj.supabase.co"
 SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFpaWdvaXBnb2VkZXhtZG93dHZqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3NTM2NjQsImV4cCI6MjExMDMyOTY2NH0.C9Bz6OYqxB5uBUa0kEBJpiMvwW6SbKYWhAEcVZoFvYM"
@@ -575,6 +577,7 @@ class DesktopAuthBroker:
             email = str(data.get("email") or "").strip()
             name = str(data.get("name") or data.get("display_name") or "").strip()
             picture = str(data.get("avatar_url") or data.get("picture") or "").strip()
+            avatar_url = picture
             entitlement_token = str(data.get("entitlement_token") or "").strip()
             # Security: never honor unsigned plan_code/is_pro claims from HTTP payloads
             plan_code = "free"
@@ -603,7 +606,6 @@ class DesktopAuthBroker:
             if not user_id and not email:
                 return False, "Missing user_id and email in payload", None
 
-            avatar_url = picture
             is_master = is_privileged_wfx_user(email, user_id)
             if is_master:
                 plan_code = "pro_annual"
@@ -635,10 +637,23 @@ class DesktopAuthBroker:
             return False, f"Failed parsing session: {exc}", None
 
     def start_background_sync_listener(self) -> None:
-        """Starts persistent background loopback HTTP servers on ports 8400..8403 and 3000 for seamless Web-to-Desktop SSO."""
+        """Starts persistent background loopback HTTP servers on ports 8400 and 3000 for seamless Web-to-Desktop SSO."""
+        import socket
+
+        class _ExclusiveLoopbackHTTPServer(HTTPServer):
+            allow_reuse_address = False
+
+            def server_bind(self) -> None:
+                if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    try:
+                        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    except OSError:
+                        pass
+                super().server_bind()
+
         def _run_server(port: int) -> None:
             try:
-                server = HTTPServer(("127.0.0.1", port), _AuthLoopbackHandler)
+                server = _ExclusiveLoopbackHTTPServer(("127.0.0.1", port), _AuthLoopbackHandler)
                 server.auth_broker = self  # type: ignore
                 server.timeout = 1.0
                 with self.lock:
@@ -736,8 +751,27 @@ class _AuthLoopbackHandler(BaseHTTPRequestHandler):
         if origin and origin not in ALLOWED_LOOPBACK_ORIGINS:
             self._send_json(403, json.dumps({"ok": False, "error": "FORBIDDEN_ORIGIN"}).encode("utf-8"))
             return
+        if not origin:
+            referer = str(self.headers.get("Referer") or "").strip()
+            if referer:
+                ref_p = urllib.parse.urlparse(referer)
+                ref_origin = f"{ref_p.scheme}://{ref_p.netloc}".rstrip("/")
+                if ref_origin not in ALLOWED_LOOPBACK_ORIGINS:
+                    self._send_json(403, json.dumps({"ok": False, "error": "FORBIDDEN_ORIGIN"}).encode("utf-8"))
+                    return
+            sec_fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                self._send_json(403, json.dumps({"ok": False, "error": "FORBIDDEN_CROSS_SITE"}).encode("utf-8"))
+                return
         if parsed.path in ("/sync-session", "/api/auth/sync", "/callback"):
-            content_len = int(self.headers.get("Content-Length", 0))
+            ctype = str(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype and ctype != "application/json":
+                self._send_json(415, json.dumps({"ok": False, "error": "UNSUPPORTED_MEDIA_TYPE"}).encode("utf-8"))
+                return
+            try:
+                content_len = max(0, min(int(self.headers.get("Content-Length", 0)), 1_048_576))
+            except Exception:
+                content_len = 0
             body = self.rfile.read(content_len) if content_len > 0 else b"{}"
             try:
                 payload = json.loads(body.decode("utf-8"))
@@ -810,14 +844,8 @@ class _AuthLoopbackHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/sync-session":
-            params = urllib.parse.parse_qs(parsed.query)
-            clean_dict = {k: v[0] for k, v in params.items() if v}
-            if broker and clean_dict:
-                ok, msg, profile = broker.complete_login_from_payload(clean_dict)
-                if ok:
-                    self._send_html(200, SUCCESS_HTML_PAGE)
-                    return
-            self._send_html(200, SUCCESS_HTML_PAGE)
+            # Security: state-changing session sync requires JSON POST (prevents <img>/navigation CSRF)
+            self._send_json(405, json.dumps({"ok": False, "error": "METHOD_NOT_ALLOWED"}).encode("utf-8"))
             return
 
         if parsed.path in ("/", ""):
@@ -854,8 +882,14 @@ class _AuthLoopbackHandler(BaseHTTPRequestHandler):
       document.getElementById('status').innerText = 'Authentication could not be completed.';
       document.getElementById('actionArea').innerHTML = '<a class="btn" href="https://vox-voice-assistant.vercel.app/download">Return to Download Page</a>';
     } else if (hash && (hash.includes('access_token=') || hash.includes('token='))) {
-      // Send token to local VOX Desktop app
-      fetch('/sync-session?' + hash).catch(() => {});
+      // Send token to local VOX Desktop app via JSON POST
+      const syncPayload = {};
+      hashParams.forEach((v, k) => { syncPayload[k] = v; });
+      fetch('/sync-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(syncPayload)
+      }).catch(() => {});
       // Also relay user back to the web download page so their web session is logged in!
       setTimeout(() => {
         window.location.replace('https://vox-voice-assistant.vercel.app/download#' + hash);
@@ -883,7 +917,7 @@ class _AuthLoopbackHandler(BaseHTTPRequestHandler):
         holder = getattr(self.server, "auth_result_holder", {})
         event: threading.Event = getattr(self.server, "auth_completed_event", threading.Event())
 
-        if expected_state and received_state and received_state != expected_state:
+        if expected_state and (not received_state or not secrets.compare_digest(received_state, expected_state)):
             holder["error"] = "Security state mismatch. Please retry sign-in."
             self._send_html(400, "<h1>Sign-in Failed</h1><p>State verification mismatch.</p>")
             event.set()
@@ -891,7 +925,7 @@ class _AuthLoopbackHandler(BaseHTTPRequestHandler):
 
         if "error" in params:
             holder["error"] = params.get("error_description", params.get("error", ["Unknown error"]))[0]
-            self._send_html(400, f"<h1>Sign-in Cancelled</h1><p>{holder['error']}</p>")
+            self._send_html(400, f"<h1>Sign-in Cancelled</h1><p>{html.escape(str(holder['error']))}</p>")
             event.set()
             return
 

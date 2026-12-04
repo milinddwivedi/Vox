@@ -205,14 +205,19 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _ps_single_quote(val: Any) -> str:
+    """Safely escape a string for PowerShell single-quoted literals."""
+    return str(val).replace("'", "''")
+
+
 def create_shortcut(target_exe: Path, shortcut_path: Path, description: str, arguments: str = "") -> None:
-    arg_line = f"$s.Arguments = '{arguments}'; " if arguments else ""
+    arg_line = f"$s.Arguments = '{_ps_single_quote(arguments)}'; " if arguments else ""
     ps_cmd = (
-        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{shortcut_path}'); "
-        f"$s.TargetPath = '{target_exe}'; "
+        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{_ps_single_quote(shortcut_path)}'); "
+        f"$s.TargetPath = '{_ps_single_quote(target_exe)}'; "
         f"{arg_line}"
-        f"$s.WorkingDirectory = '{target_exe.parent}'; "
-        f"$s.Description = '{description}'; "
+        f"$s.WorkingDirectory = '{_ps_single_quote(target_exe.parent)}'; "
+        f"$s.Description = '{_ps_single_quote(description)}'; "
         f"$s.Save()"
     )
     subprocess.run(
@@ -264,7 +269,7 @@ def register_windows_uninstaller(install_dir: Path, uninstaller_exe: Path, versi
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY) as key:
             winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
-            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version or "2.9.0")
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version or "2.10.0")
             winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "VOX Local AI")
             winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(install_dir))
             winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(install_dir / EXE_NAME))
@@ -512,11 +517,16 @@ def _backup_database_if_exists(data_dir: Path) -> Optional[Path]:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     dst = backups_dir / f"voxlocal_pre_upgrade_{ts}.db"
     try:
-        sconn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        import urllib.parse
+
+        db_uri = "file:" + urllib.parse.quote(str(db_file.resolve()).replace("\\", "/"), safe="/:") + "?mode=ro"
+        sconn = sqlite3.connect(db_uri, uri=True)
         dconn = sqlite3.connect(str(dst))
-        sconn.backup(dconn)
-        sconn.close()
-        dconn.close()
+        try:
+            sconn.backup(dconn)
+        finally:
+            sconn.close()
+            dconn.close()
         return dst
     except Exception:
         return None
@@ -955,6 +965,8 @@ def run_install(
         log_cb,
     )
 
+    backup_dir: Optional[Path] = None
+    deploy_info: Dict[str, Any] = {"created_rel": []}
     try:
         _emit(5, "[1/7] Checking system & stopping active VOX...", "Checking Windows 64-bit compatibility...", 5, 100)
         _stop_target_vox_processes(
@@ -1181,10 +1193,15 @@ def run_install(
         _emit(100, "Installation Complete", "VOX installed cleanly.", 100, 100)
         return 0
     except InterruptedError:
-        log_line("Installation cancelled by user.", log_cb)
+        log_line("Installation cancelled by user; restoring previous version if backed up...", log_cb)
+        if backup_dir is not None and backup_dir.exists():
+            _restore_from_backup(install_dir, backup_dir, list(deploy_info.get("created_rel") or []))
         return 130
     except Exception as exc:
         log_line(f"Installation failed with exception: {exc}", log_cb)
+        if backup_dir is not None and backup_dir.exists():
+            log_line("Rolling back partial install changes from backup...", log_cb)
+            _restore_from_backup(install_dir, backup_dir, list(deploy_info.get("created_rel") or []))
         if summary_out is not None:
             summary_out["error"] = str(exc)
         if not silent:

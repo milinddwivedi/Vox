@@ -140,7 +140,9 @@ def evaluate_selective_triggers(
     if session_mode != "english" and hinglish_cue_routing and is_hi_cue:
         triggers.extend(hi_reasons)
 
-    utterance_profile = "hinglish" if (session_mode == "hinglish" or is_hi_cue) else "english"
+    # Preserve english_never_routed_to_oriserve invariant: only mark an utterance 'hinglish'
+    # when actual Hinglish cues exist (not merely because session_mode == 'hinglish' on pure-English speech).
+    utterance_profile = "hinglish" if is_hi_cue else "english"
     # Note: In auto/hinglish sessions, Hinglish cues alone only justify verification if an empirically
     # stronger Hinglish verifier is configured; English-only cues only verify on quality triggers.
     return bool(triggers), triggers, utterance_profile
@@ -347,8 +349,17 @@ class SelectiveSecondPassVerifier:
                     or is_hallucination(v_disp, duration_sec=dur_s, initial_prompt="")
                 )
 
+                # Non-regression check: reject second-pass if primary was decent and verifier scored markedly worse
+                orig_lp = seg.get("raw_model_score")
+                orig_words = len(str(seg.get("text") or "").split())
+                new_words = len(v_disp.split())
+                regressed = bool(
+                    (orig_lp is not None and v_lp is not None and float(v_lp) < float(orig_lp) - 0.35)
+                    or (orig_words >= 4 and new_words < max(1, int(orig_words * 0.35)))
+                )
+
                 hist = list(seg.get("processing_history") or [])
-                if bad_second:
+                if bad_second or regressed:
                     stats["rejected_count"] += 1
                     hist.append(
                         {
@@ -357,6 +368,7 @@ class SelectiveSecondPassVerifier:
                             "verifier_model": getattr(engine, "model_label", verifier_backend),
                             "triggers": trig_reasons,
                             "utterance_profile": utt_profile,
+                            "reason": "regressed" if (regressed and not bad_second) else "quality_gate",
                             "candidate_preview": v_disp[:80],
                         }
                     )
@@ -377,6 +389,20 @@ class SelectiveSecondPassVerifier:
                     seg["raw_model_score"] = v_lp
                 if v_res.get("detected_language"):
                     seg["detected_language"] = str(v_res["detected_language"])
+                # Re-evaluate uncertainty flags against the verified replacement
+                try:
+                    from voxlocal.engine.completeness import evaluate_segment_uncertainty
+                    is_unc, unc_reasons = evaluate_segment_uncertainty(
+                        raw_text=orig_raw,
+                        text=v_disp,
+                        raw_model_score=seg.get("raw_model_score"),
+                        no_speech_prob=seg.get("no_speech_prob"),
+                        confidence=float(seg.get("confidence") or 0.0),
+                    )
+                    seg["is_uncertain"] = bool(is_unc)
+                    seg["uncertainty_reasons"] = list(unc_reasons)
+                except Exception:
+                    pass
                 hist.append(
                     {
                         "stage": "selective_second_pass_accepted",

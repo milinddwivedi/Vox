@@ -10,7 +10,7 @@ VOX 2027 Calendar Visual Views (Material 3):
 from __future__ import annotations
 
 import calendar
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PyQt6.QtCore import QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
@@ -28,6 +28,17 @@ from PyQt6.QtWidgets import (
 )
 
 from voxlocal.calendar.base import CalendarMeeting
+from voxlocal.core.timezone_service import (
+    canonicalize_timezone_id,
+    get_display_timezone_id,
+    get_tz_city_label,
+    get_tz_display_name,
+    get_tz_short_label,
+    normalize_secondary_timezones,
+    now_in_display_tz,
+    resolve_tzinfo,
+    today_in_display_tz,
+)
 from voxlocal.ui.icons import get_icon
 from voxlocal.ui.theme import get_scrollbar_qss, get_theme_tokens, get_ui_font
 
@@ -89,23 +100,12 @@ def _short_time(dt: datetime) -> str:
     return f"{h}:{dt.minute:02d}{suf}"
 
 
-def _short_tz_label() -> str:
-    """Return a crisp 3-5 char local timezone badge (e.g. IST, PDT, UTC) that never clips in 58px."""
-    now = datetime.now().astimezone()
-    name = (now.tzname() or "").strip()
-    if name and len(name) <= 5:
-        return name
-    if name:
-        initials = "".join(w[0].upper() for w in name.split() if w and w[0].isalpha())
-        if 2 <= len(initials) <= 5:
-            return initials
-    off = now.utcoffset()
-    if off is not None:
-        total_min = int(off.total_seconds() // 60)
-        sign = "+" if total_min >= 0 else "-"
-        hh, mm = divmod(abs(total_min), 60)
-        return f"GMT{sign}{hh}" if mm == 0 else f"GMT{sign}{hh}:{mm:02d}"
-    return "Local"
+def _short_tz_label(tz_id: Optional[str] = None, ref_dt: Optional[datetime] = None) -> str:
+    """Return a crisp 3-5 char timezone badge (e.g. IST, PST, PDT, EST, UTC) that never clips."""
+    try:
+        return get_tz_short_label(tz_id, ref_dt=ref_dt)
+    except Exception:
+        return "Local"
 
 
 def _event_day_minutes(m: CalendarMeeting, target_date: date) -> Tuple[float, float]:
@@ -275,7 +275,7 @@ class VoxMiniMonthWidget(QFrame):
 
     def _render_grid(self) -> None:
         t = get_theme_tokens(self._theme)
-        today = datetime.now().astimezone().date()
+        today = today_in_display_tz()
         first_day = date(self._display_year, self._display_month, 1)
         self.lbl_month.setText(first_day.strftime("%B %Y"))
 
@@ -368,45 +368,169 @@ class VoxMiniMonthWidget(QFrame):
 # 2. PROPORTIONAL HOURLY DAY & WEEK TIME-GRID CANVAS
 # ==============================================================================
 class _TimeGutterWidget(QWidget):
-    """Left 56px hourly axis with crisp tabular labels and subtle live current-time pill."""
+    """
+    Left hourly axis supporting 1 Primary + up to 3 Secondary parallel timezone columns.
+    Projects every secondary timezone's whole hours using exact UTC instants so half-hour
+    (e.g. IST UTC+5:30) and 45-min (NPT UTC+5:45) offsets align mathematically on sub-hour lines,
+    with crisp +1d/-1d midnight-crossing pills and synchronized live current-time indicators.
+    """
+
+    SINGLE_COL_WIDTH = 58
+    MULTI_COL_WIDTH = 56
 
     def __init__(self, hour_height: int, theme: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._hour_height = hour_height
         self._theme = theme
         self._show_now = False
-        self.setFixedWidth(58)
+        self._primary_tz_id: str = "local"
+        self._secondary_tz_ids: List[str] = []
+        self._anchor_date: date = today_in_display_tz()
+        self.setFixedWidth(self.SINGLE_COL_WIDTH)
         self.setFixedHeight(hour_height * 24)
 
-    def set_options(self, theme: str, show_now: bool) -> None:
+    def column_width(self) -> int:
+        return self.MULTI_COL_WIDTH if self._secondary_tz_ids else self.SINGLE_COL_WIDTH
+
+    def total_columns(self) -> int:
+        return 1 + len(self._secondary_tz_ids)
+
+    def total_width(self) -> int:
+        return self.column_width() * self.total_columns()
+
+    def set_options(
+        self,
+        theme: str,
+        show_now: bool,
+        *,
+        primary_tz_id: Optional[str] = None,
+        secondary_tz_ids: Optional[List[str]] = None,
+        anchor_date: Optional[date] = None,
+    ) -> None:
         self._theme = theme
         self._show_now = show_now
+        self._primary_tz_id = canonicalize_timezone_id(
+            primary_tz_id if primary_tz_id is not None else get_display_timezone_id()
+        )
+        self._secondary_tz_ids = normalize_secondary_timezones(
+            secondary_tz_ids if secondary_tz_ids is not None else [],
+            primary_tz_id=self._primary_tz_id,
+            max_secondary=3,
+        )
+        self._anchor_date = anchor_date if anchor_date is not None else today_in_display_tz()
+        self.setFixedWidth(self.total_width())
         self.update()
 
     def paintEvent(self, event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         t = get_theme_tokens(self._theme)
-        p.setPen(QColor(t["text_muted"]))
-        font = get_ui_font(10, 500)
-        p.setFont(font)
+        is_dark = self._theme == "dark"
+        col_w = self.column_width()
+        all_tzs = [self._primary_tz_id] + list(self._secondary_tz_ids)
+        multi_mode = len(all_tzs) > 1
 
-        for h in range(1, 24):
-            y = h * self._hour_height
-            label = f"{h % 12 or 12} {'AM' if h < 12 else 'PM'}"
-            p.drawText(QRect(0, y - 8, self.width() - 8, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
+        # Anchor 00:00:00 of the displayed anchor_date in Primary timezone -> exact UTC instant
+        prim_tz = resolve_tzinfo(self._primary_tz_id)
+        t0_prim = datetime(
+            self._anchor_date.year, self._anchor_date.month, self._anchor_date.day, 0, 0, 0, tzinfo=prim_tz
+        )
+        t0_utc = t0_prim.astimezone(timezone.utc)
 
+        div_col = QColor(t["outline_variant"])
+        div_col.setAlpha(155 if is_dark else 135)
+        prim_text_col = QColor(t["text_secondary"] if multi_mode else t["text_muted"])
+        sec_text_col = QColor(t["text_muted"])
+        prim_bg_tint = QColor(138, 180, 248, 10) if is_dark else QColor(25, 103, 210, 7)
+
+        # Precompute y_now so regular hour labels within ±15px never collide with the live current-time pill
+        y_now_guard: Optional[int] = None
+        now_utc = datetime.now(timezone.utc)
         if self._show_now:
-            now = datetime.now().astimezone()
-            now_min = now.hour * 60.0 + now.minute
-            y_now = int((now_min / 60.0) * self._hour_height)
-            pill_rect = QRectF(4, max(2, y_now - 9), self.width() - 8, 18)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#D93025" if self._theme == "light" else "#F28B82"))
-            p.drawRoundedRect(pill_rect, 9, 9)
-            p.setPen(QColor("#FFFFFF" if self._theme == "light" else "#1F1F1F"))
-            p.setFont(get_ui_font(9.5, 700))
-            p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, now.strftime("%I:%M").lstrip("0"))
+            now_prim = now_utc.astimezone(prim_tz)
+            now_min = now_prim.hour * 60.0 + now_prim.minute
+            y_now_guard = int((now_min / 60.0) * self._hour_height)
+
+        for col_idx, tz_id in enumerate(all_tzs):
+            x0 = col_idx * col_w
+            is_prim = (col_idx == 0)
+
+            # Subtle M3 tonal tint on Primary column when multi-TZ is active + crisp vertical divider
+            if multi_mode and is_prim:
+                p.fillRect(QRect(x0, 0, col_w, self.height()), prim_bg_tint)
+            if col_idx > 0:
+                p.setPen(QPen(div_col, 1))
+                p.drawLine(x0, 0, x0, self.height())
+
+            col_tz = resolve_tzinfo(tz_id)
+            if is_prim:
+                # Primary column: whole hours 1..23 aligned cleanly on solid horizontal gridlines
+                p.setPen(prim_text_col)
+                p.setFont(get_ui_font(9.5 if multi_mode else 10.0, 600 if multi_mode else 500))
+                for h in range(1, 24):
+                    y = h * self._hour_height
+                    if y_now_guard is not None and abs(y - y_now_guard) < 16:
+                        continue
+                    label = f"{h % 12 or 12} {'AM' if h < 12 else 'PM'}"
+                    p.drawText(
+                        QRect(x0 + 2, y - 8, col_w - 8, 16),
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                        label,
+                    )
+            else:
+                # Secondary column: enumerate every exact whole hour in col_tz inside (t0_utc, t0_utc+24h)
+                start_in_col = t0_utc.astimezone(col_tz)
+                cursor_col = start_in_col.replace(minute=0, second=0, microsecond=0)
+                for _step in range(27):
+                    cand_utc = cursor_col.astimezone(timezone.utc)
+                    delta_sec = (cand_utc - t0_utc).total_seconds()
+                    if 600.0 <= delta_sec <= (24.0 * 3600.0 - 600.0):
+                        y = int(round((delta_sec / 3600.0) * self._hour_height))
+                        if y_now_guard is not None and abs(y - y_now_guard) < 16:
+                            cursor_col = (cand_utc + timedelta(hours=1)).astimezone(col_tz).replace(minute=0, second=0, microsecond=0)
+                            continue
+                        h_col = cursor_col.hour
+                        day_diff = (cursor_col.date() - self._anchor_date).days
+                        if h_col == 0 and day_diff != 0:
+                            # Crisp midnight day-rollover badge (+1d / -1d)
+                            tag = f"{day_diff:+d}d"
+                            badge_r = QRectF(x0 + 6, y - 8, col_w - 12, 16)
+                            p.setPen(Qt.PenStyle.NoPen)
+                            p.setBrush(QColor(t["accent_dawn"]))
+                            p.drawRoundedRect(badge_r, 8, 8)
+                            p.setPen(QColor(t["accent_dawn_text"]))
+                            p.setFont(get_ui_font(8.5, 700))
+                            p.drawText(badge_r, Qt.AlignmentFlag.AlignCenter, tag)
+                        else:
+                            lbl = "12 AM" if h_col == 0 else f"{h_col % 12 or 12} {'AM' if h_col < 12 else 'PM'}"
+                            p.setPen(sec_text_col)
+                            p.setFont(get_ui_font(9.2, 500))
+                            p.drawText(
+                                QRect(x0 + 2, y - 8, col_w - 8, 16),
+                                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                                lbl,
+                            )
+                    cursor_col = (cand_utc + timedelta(hours=1)).astimezone(col_tz).replace(minute=0, second=0, microsecond=0)
+
+        # Synchronized live current-time pills across Primary (crimson) & Secondary (muted tonal)
+        if self._show_now and y_now_guard is not None:
+            y_now = y_now_guard
+            for col_idx, tz_id in enumerate(all_tzs):
+                x0 = col_idx * col_w
+                col_now = now_utc.astimezone(resolve_tzinfo(tz_id))
+                pill_rect = QRectF(x0 + 4, max(2, y_now - 9), col_w - 8, 18)
+                p.setPen(Qt.PenStyle.NoPen)
+                if col_idx == 0:
+                    p.setBrush(QColor("#D93025" if not is_dark else "#F28B82"))
+                    p.drawRoundedRect(pill_rect, 9, 9)
+                    p.setPen(QColor("#FFFFFF" if not is_dark else "#1F1F1F"))
+                    p.setFont(get_ui_font(9.2, 700))
+                else:
+                    p.setBrush(QColor(t["surface_container_high"] if is_dark else t["chip_bg"]))
+                    p.drawRoundedRect(pill_rect, 9, 9)
+                    p.setPen(QColor(t["text_secondary"]))
+                    p.setFont(get_ui_font(8.8, 600))
+                p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, col_now.strftime("%I:%M").lstrip("0"))
 
 
 def _parse_css_color(spec: str) -> QColor:
@@ -712,9 +836,9 @@ class _DayColumnCanvas(QFrame):
             p.setPen(QPen(half_col, 1, Qt.PenStyle.DotLine))
             p.drawLine(0, y_half, self.width(), y_half)
 
-        # Live current-time indicator (Google Calendar red dot + hairline)
+        # Live current-time indicator (Google Calendar red dot + hairline in active display timezone)
         if self._is_today:
-            now = datetime.now().astimezone()
+            now = now_in_display_tz()
             now_min = now.hour * 60.0 + now.minute
             y_now = int((now_min / 60.0) * self._hour_height)
             now_color = QColor("#D93025" if not is_dark else "#F28B82")
@@ -734,6 +858,8 @@ class VoxTimeGridWidget(QFrame):
 
     meeting_clicked = pyqtSignal(object, object)  # (CalendarMeeting, Optional[dict])
     day_header_clicked = pyqtSignal(object)       # date
+    timezone_promoted = pyqtSignal(str)           # secondary tz_id clicked -> promote to Primary
+    timezone_manage_requested = pyqtSignal()      # primary tz header clicked -> open TZ switcher popover
 
     HOUR_HEIGHT = 60
 
@@ -742,15 +868,31 @@ class VoxTimeGridWidget(QFrame):
         self.setObjectName("calTimeGridShell")
         self._theme = "dark" if (theme or "").lower() == "dark" else "light"
         self.day_columns: List[Tuple[date, _DayColumnCanvas]] = []
+        self.tz_header_buttons: List[Tuple[str, QPushButton]] = []
         self._days: List[date] = []
+        self._primary_tz_id: str = get_display_timezone_id()
+        self._secondary_tz_ids: List[str] = []
         self._has_scrolled_initial = False
+        self._last_scroll_scope_key: Any = None
         self._build_ui()
         self.apply_theme(self._theme)
 
         self._now_timer = QTimer(self)
         self._now_timer.setInterval(60000)
         self._now_timer.timeout.connect(self._tick_now_line)
-        self._now_timer.start()
+        if self.isVisible():
+            self._now_timer.start()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if hasattr(self, "_now_timer") and not self._now_timer.isActive():
+            self._now_timer.start()
+        self._tick_now_line()
+
+    def hideEvent(self, event: Any) -> None:
+        if hasattr(self, "_now_timer") and self._now_timer.isActive():
+            self._now_timer.stop()
+        super().hideEvent(event)
 
     def closeEvent(self, event: Any) -> None:
         if self._now_timer.isActive():
@@ -818,34 +960,122 @@ class VoxTimeGridWidget(QFrame):
         meetings: List[CalendarMeeting],
         recording_info_map: Dict[str, Dict[str, Any]],
         selected_meeting_id: Optional[str] = None,
+        *,
+        primary_tz_id: Optional[str] = None,
+        secondary_tz_ids: Optional[List[str]] = None,
     ) -> None:
         self._days = list(days)
         t = get_theme_tokens(self._theme)
-        today = datetime.now().astimezone().date()
+        today = today_in_display_tz()
+        prim_id = canonicalize_timezone_id(primary_tz_id if primary_tz_id is not None else get_display_timezone_id())
+        sec_ids = normalize_secondary_timezones(
+            secondary_tz_ids if secondary_tz_ids is not None else self._secondary_tz_ids,
+            primary_tz_id=prim_id,
+            max_secondary=3,
+        )
+        self._primary_tz_id = prim_id
+        self._secondary_tz_ids = sec_ids
 
         self._clear_lay(self.header_lay)
         self._clear_lay(self.allday_lay)
         self._clear_lay(self.cols_lay)
         self.day_columns.clear()
+        self.tz_header_buttons.clear()
 
-        # Gutter spacer for header & all-day bar
-        tz_lbl = QLabel(_short_tz_label())
-        tz_lbl.setFixedWidth(58)
-        tz_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        tz_lbl.setToolTip(datetime.now().astimezone().tzname() or "Local Time")
-        tz_lbl.setStyleSheet(f"color: {t['text_muted']}; font-size: 9.5px; font-weight: 700; letter-spacing: 0.4px; background: transparent; border: none;")
-        self.header_lay.addWidget(tz_lbl)
+        ref_anchor_d = days[0] if days else today
+        ref_dt = datetime(ref_anchor_d.year, ref_anchor_d.month, ref_anchor_d.day, 12, 0, 0, tzinfo=resolve_tzinfo(prim_id))
+        has_today = today in days
+        self.gutter.set_options(
+            self._theme,
+            has_today,
+            primary_tz_id=prim_id,
+            secondary_tz_ids=sec_ids,
+            anchor_date=ref_anchor_d,
+        )
+        col_w = self.gutter.column_width()
+        total_gutter_w = self.gutter.total_width()
+
+        # Multi-Timezone Clickable Column Header Strip (aligned pixel-for-pixel above gutter)
+        tz_hdr_wrap = QWidget()
+        tz_hdr_wrap.setFixedWidth(total_gutter_w)
+        tz_hdr_wrap.setStyleSheet("background: transparent;")
+        tz_hdr_lay = QHBoxLayout(tz_hdr_wrap)
+        tz_hdr_lay.setContentsMargins(0, 0, 0, 0)
+        tz_hdr_lay.setSpacing(0)
+
+        all_tzs = [prim_id] + list(sec_ids)
+        multi_mode = len(all_tzs) > 1
+        for idx_tz, tid in enumerate(all_tzs):
+            is_prim = (idx_tz == 0)
+            abbr = _short_tz_label(tid, ref_dt=ref_dt)
+            city = get_tz_city_label(tid)
+            full_name = get_tz_display_name(tid, ref_dt=ref_dt)
+            short_city = city if len(city) <= 7 else city[:6] + "."
+
+            tz_btn = QPushButton()
+            tz_btn.setFixedWidth(col_w)
+            tz_btn.setFixedHeight(50)
+            tz_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            tz_btn.setObjectName("calTzHdrPrimary" if is_prim else "calTzHdrSecondary")
+            tz_btn.setAccessibleName(f"{'Primary' if is_prim else 'Secondary'} time zone {city} ({abbr})")
+            if is_prim:
+                tz_btn.setToolTip(f"Primary: {full_name}\nClick to switch or add time zones")
+                tz_btn.clicked.connect(self.timezone_manage_requested.emit)
+                tz_btn.setStyleSheet(
+                    f"QPushButton#calTzHdrPrimary {{ background: transparent; border: none; border-radius: 8px; }}"
+                    f"QPushButton#calTzHdrPrimary:hover {{ background: {t['surface_hover']}; }}"
+                )
+            else:
+                tz_btn.setToolTip(f"{full_name}\nClick to make Primary time zone")
+                tz_btn.clicked.connect(lambda _=False, target_tz=tid: self.timezone_promoted.emit(target_tz))
+                tz_btn.setStyleSheet(
+                    f"QPushButton#calTzHdrSecondary {{ background: transparent; border: none; "
+                    f"border-left: 1px solid {t['outline_variant']}; border-radius: 0px; }}"
+                    f"QPushButton#calTzHdrSecondary:hover {{ background: {t['accent_dawn']}; }}"
+                )
+
+            bl = QVBoxLayout(tz_btn)
+            bl.setContentsMargins(2, 4, 2, 4)
+            bl.setSpacing(1)
+            bl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            code_lbl = QLabel(abbr)
+            code_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if is_prim:
+                code_lbl.setStyleSheet(
+                    f"background: {t['accent_dawn'] if multi_mode else 'transparent'}; "
+                    f"color: {t['accent_dawn_text'] if multi_mode else t['text_muted']}; "
+                    f"border-radius: 6px; padding: 1px 5px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.3px;"
+                )
+            else:
+                code_lbl.setStyleSheet(
+                    f"background: transparent; color: {t['text_secondary']}; "
+                    "font-size: 9.5px; font-weight: 700; letter-spacing: 0.3px; border: none;"
+                )
+            bl.addWidget(code_lbl)
+
+            if multi_mode:
+                city_lbl = QLabel(short_city)
+                city_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                city_lbl.setStyleSheet(
+                    f"background: transparent; color: {t['primary_btn_bg'] if is_prim else t['text_muted']}; "
+                    "font-size: 8.5px; font-weight: 600; border: none;"
+                )
+                bl.addWidget(city_lbl)
+
+            tz_hdr_lay.addWidget(tz_btn)
+            self.tz_header_buttons.append((tid, tz_btn))
+
+        self.header_lay.addWidget(tz_hdr_wrap)
 
         ad_lbl = QLabel("All day")
-        ad_lbl.setFixedWidth(58)
+        ad_lbl.setFixedWidth(total_gutter_w)
         ad_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         ad_lbl.setStyleSheet(f"color: {t['text_muted']}; font-size: 10px; font-weight: 600; padding-right: 8px;")
         self.allday_lay.addWidget(ad_lbl)
 
         any_all_day = False
         earliest_timed_hour = 24
-        has_today = today in days
-        self.gutter.set_options(self._theme, has_today)
 
         for d in days:
             is_today = (d == today)
@@ -943,11 +1173,15 @@ class VoxTimeGridWidget(QFrame):
 
         self.allday_bar.setVisible(any_all_day)
 
-        # Smart auto-scroll to earliest event or 8 AM / current hour
-        now_h = datetime.now().astimezone().hour
-        target_h = min(earliest_timed_hour - 1, 8) if earliest_timed_hour < 24 else max(7, min(now_h - 1, 8))
-        target_h = max(0, min(16, target_h))
-        QTimer.singleShot(0, lambda y=target_h * self.HOUR_HEIGHT: self.scroll.verticalScrollBar().setValue(y))
+        # Smart auto-scroll on initial load, date-range change, or Primary TZ switch (never yank scroll on 60s ticks)
+        scope_key = (tuple(days), prim_id)
+        if not self._has_scrolled_initial or scope_key != self._last_scroll_scope_key:
+            self._has_scrolled_initial = True
+            self._last_scroll_scope_key = scope_key
+            now_h = now_in_display_tz().hour
+            target_h = min(earliest_timed_hour - 1, 8) if earliest_timed_hour < 24 else max(7, min(now_h - 1, 8))
+            target_h = max(0, min(16, target_h))
+            QTimer.singleShot(0, lambda y=target_h * self.HOUR_HEIGHT: self.scroll.verticalScrollBar().setValue(y))
 
     def _tick_now_line(self) -> None:
         self.gutter.update()
@@ -1049,7 +1283,7 @@ class VoxMonthGridWidget(QFrame):
         self._clear_grid()
         self.day_cells.clear()
         t = get_theme_tokens(self._theme)
-        today = datetime.now().astimezone().date()
+        today = today_in_display_tz()
 
         first_day = date(year, month, 1)
         days_in_month = calendar.monthrange(year, month)[1]
@@ -1263,7 +1497,7 @@ class VoxWeekDistributionBar(QFrame):
                 w.setParent(None)
                 w.deleteLater()
 
-        today = datetime.now().astimezone().date()
+        today = today_in_display_tz()
         day_stats: List[Tuple[date, int, int]] = []
         max_mins = 60
         for i in range(7):

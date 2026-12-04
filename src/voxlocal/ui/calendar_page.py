@@ -53,6 +53,20 @@ from voxlocal.ui.calendar_views import (
     VoxWeekDistributionBar,
     platform_palette,
 )
+from voxlocal.core.timezone_service import (
+    canonicalize_timezone_id,
+    convert_to_display_tz,
+    convert_to_tz,
+    get_display_timezone_id,
+    get_tz_city_label,
+    get_tz_display_name,
+    get_tz_offset_str,
+    get_tz_short_label,
+    list_selectable_timezones,
+    normalize_secondary_timezones,
+    now_in_display_tz,
+    today_in_display_tz,
+)
 from voxlocal.ui.icons import get_icon
 from voxlocal.ui.meeting_ui_helpers import VoxFlatComboBox, VoxInfoTooltipButton
 from voxlocal.ui.theme import get_dialog_stylesheet, get_scrollbar_qss, get_theme_tokens, get_ui_font
@@ -71,10 +85,10 @@ def _strip_html(text: str) -> str:
 
 def _as_local(dt: Optional[datetime]) -> datetime:
     if dt is None:
-        return datetime.now().astimezone()
+        return now_in_display_tz()
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc).astimezone()
-    return dt.astimezone()
+        return convert_to_display_tz(dt.replace(tzinfo=timezone.utc))
+    return convert_to_display_tz(dt)
 
 
 def _provider_display_info(provider_type: str) -> Tuple[str, str]:
@@ -161,11 +175,11 @@ def _format_last_sync(raw_ts: Any) -> str:
 
 
 def _format_time_window(m: CalendarMeeting) -> Tuple[str, str]:
-    """Return (time_range_str, status_or_day_str) using actual event dates and local times."""
+    """Return (time_range_str, status_or_day_str) using actual event dates and active display timezone."""
     try:
         ls = m.local_start_time
         le = m.local_end_time
-        tz_abbr = ls.tzname() or ""
+        tz_abbr = get_tz_short_label(get_display_timezone_id(), ref_dt=ls)
         tz_short = f" {tz_abbr}" if tz_abbr and len(tz_abbr) <= 5 else ""
         if bool(getattr(m, "is_all_day", False)):
             dates = m.local_dates
@@ -179,10 +193,10 @@ def _format_time_window(m: CalendarMeeting) -> Tuple[str, str]:
             time_str = f"{start_fmt} – {end_fmt}{tz_short}"
     except Exception:
         time_str = "Scheduled"
-        ls = datetime.now().astimezone()
+        ls = now_in_display_tz()
         le = ls
 
-    now_local = datetime.now().astimezone()
+    now_local = now_in_display_tz()
     try:
         if m.is_all_day:
             if m.is_today:
@@ -375,6 +389,307 @@ class CalendarSelectionDialog(QDialog):
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         self.setStyleSheet(get_dialog_stylesheet(self._theme))
+
+
+class VoxTimezonePopoverDialog(QDialog):
+    """
+    Google Material 3 Time Zone Switcher & Multi-Zone Week/Day Manager.
+    Allows switching the global Primary Display Time Zone and managing up to 3
+    secondary parallel time zones for Week & Day views with 1-click Make Primary.
+    """
+
+    def __init__(self, controller: Any, theme: str = "light", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        self._theme = "dark" if (theme or "").lower() == "dark" else "light"
+        self.setWindowTitle("Time Zones")
+        self.setModal(True)
+        self.setMinimumWidth(468)
+        self.setMaximumWidth(540)
+        self._build_ui()
+        self.apply_theme(self._theme)
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(14)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        lbl_title = QLabel("Time Zones")
+        lbl_title.setFont(get_ui_font(16, 600))
+        hdr.addWidget(lbl_title)
+        hdr.addStretch(1)
+        self.btn_reset_local = QPushButton("Reset to Local")
+        self.btn_reset_local.setObjectName("tzPopMiniBtn")
+        self.btn_reset_local.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_local.clicked.connect(self._on_reset_local)
+        hdr.addWidget(self.btn_reset_local)
+        root.addLayout(hdr)
+
+        lbl_sub = QLabel(
+            "Primary time zone updates all Calendar views (Month, Week, Day, Upcoming), Home, Notetaker & exports."
+        )
+        lbl_sub.setObjectName("onbSub")
+        lbl_sub.setWordWrap(True)
+        root.addWidget(lbl_sub)
+
+        # Section 1: Primary Display Time Zone
+        lbl_prim = QLabel("PRIMARY DISPLAY TIME ZONE")
+        lbl_prim.setStyleSheet("font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;")
+        root.addWidget(lbl_prim)
+
+        self.cmb_primary = VoxFlatComboBox(theme=self._theme, height=34, min_width=320)
+        self.cmb_primary.setAccessibleName("Primary display time zone")
+        for item in list_selectable_timezones():
+            self.cmb_primary.addItem(item["label"], item["id"])
+        self.cmb_primary.currentIndexChanged.connect(self._on_primary_changed)
+        root.addWidget(self.cmb_primary)
+
+        self.lbl_prim_now = QLabel("")
+        self.lbl_prim_now.setObjectName("onbSub")
+        root.addWidget(self.lbl_prim_now)
+
+        # Divider
+        sep = QFrame()
+        sep.setObjectName("tzPopSep")
+        sep.setFrameShape(QFrame.Shape.NoFrame)
+        sep.setFixedHeight(1)
+        root.addWidget(sep)
+
+        # Section 2: Secondary Time Zones (Week & Day Grid Columns)
+        sec_hdr = QHBoxLayout()
+        sec_hdr.setSpacing(10)
+        lbl_sec = QLabel("WEEK & DAY TIME ZONES")
+        lbl_sec.setStyleSheet("font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;")
+        sec_hdr.addWidget(lbl_sec)
+        sec_hdr.addStretch(1)
+        self.btn_preset_global = QPushButton("Pacific + India + Eastern")
+        self.btn_preset_global.setObjectName("tzPopMiniBtn")
+        self.btn_preset_global.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preset_global.setToolTip("Show Pacific, India, and Eastern time zones side-by-side")
+        self.btn_preset_global.clicked.connect(self._on_apply_preset)
+        sec_hdr.addWidget(self.btn_preset_global)
+        root.addLayout(sec_hdr)
+
+        self.sec_list_host = QWidget()
+        self.sec_list_lay = QVBoxLayout(self.sec_list_host)
+        self.sec_list_lay.setContentsMargins(0, 0, 0, 0)
+        self.sec_list_lay.setSpacing(6)
+        root.addWidget(self.sec_list_host)
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(8)
+        self.cmb_add_sec = VoxFlatComboBox(theme=self._theme, height=32, min_width=240)
+        self.cmb_add_sec.setAccessibleName("Add secondary time zone")
+        self.cmb_add_sec.addItem("+ Add time zone to Week & Day view...", "")
+        for item in list_selectable_timezones():
+            if item["id"] == "local":
+                continue
+            self.cmb_add_sec.addItem(f"{item['city']} ({item['short']} · {item['offset']})", item["id"])
+        self.cmb_add_sec.currentIndexChanged.connect(self._on_add_secondary)
+        add_row.addWidget(self.cmb_add_sec, 1)
+        root.addLayout(add_row)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        btn_done = QPushButton("Done")
+        btn_done.setObjectName("fathomBtn")
+        btn_done.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_done.clicked.connect(self.accept)
+        footer.addWidget(btn_done)
+        root.addLayout(footer)
+
+    def _sync_state(self) -> None:
+        cfg = getattr(self.controller, "config", None)
+        prim_id = canonicalize_timezone_id(getattr(cfg, "display_timezone", "local") if cfg else get_display_timezone_id())
+        sec_ids = normalize_secondary_timezones(
+            list(getattr(cfg, "calendar_secondary_timezones", []) or []) if cfg else [],
+            primary_tz_id=prim_id,
+            max_secondary=3,
+        )
+
+        self.cmb_primary.blockSignals(True)
+        for i in range(self.cmb_primary.count()):
+            if self.cmb_primary.itemData(i) == prim_id:
+                self.cmb_primary.setCurrentIndex(i)
+                break
+        self.cmb_primary.blockSignals(False)
+
+        self.btn_reset_local.setVisible(prim_id != "local")
+        now_p = now_in_display_tz()
+        abbr = get_tz_short_label(prim_id, ref_dt=now_p)
+        off = get_tz_offset_str(prim_id, ref_dt=now_p)
+        self.lbl_prim_now.setText(
+            f"Current time: {now_p.strftime('%a, %b %d · %I:%M %p').replace(' 0', ' ')} {abbr} ({off})"
+        )
+
+        while self.sec_list_lay.count():
+            it = self.sec_list_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        t = get_theme_tokens(self._theme)
+        if not sec_ids:
+            empty = QLabel("Single time zone view. Add up to 3 extra zones to compare side-by-side in Week & Day views.")
+            empty.setObjectName("onbSub")
+            empty.setWordWrap(True)
+            self.sec_list_lay.addWidget(empty)
+        else:
+            now_utc = datetime.now(timezone.utc)
+            for tid in sec_ids:
+                row_f = QFrame()
+                row_f.setObjectName("tzPopRowCard")
+                rl = QHBoxLayout(row_f)
+                rl.setContentsMargins(12, 7, 8, 7)
+                rl.setSpacing(8)
+
+                city = get_tz_city_label(tid)
+                s_abbr = get_tz_short_label(tid, ref_dt=now_utc)
+                s_off = get_tz_offset_str(tid, ref_dt=now_utc)
+                col_now = convert_to_tz(now_utc, tid)
+                now_str = col_now.strftime("%I:%M %p").lstrip("0")
+
+                lbl_info = QLabel(f"<b>{html.escape(city)}</b> ({html.escape(s_abbr)}) · {html.escape(now_str)}")
+                lbl_info.setToolTip(f"{city} ({s_off})")
+                lbl_info.setStyleSheet(f"font-size: 12.5px; color: {t['text_primary']}; background: transparent; border: none;")
+                rl.addWidget(lbl_info, 1)
+
+                btn_make = QPushButton("Make Primary")
+                btn_make.setObjectName("tzPopPrimaryBtn")
+                btn_make.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_make.setFixedHeight(26)
+                btn_make.clicked.connect(lambda _=False, target=tid: self._on_make_primary(target))
+                rl.addWidget(btn_make)
+
+                btn_rm = QPushButton("×")
+                btn_rm.setObjectName("tzPopRemoveBtn")
+                btn_rm.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_rm.setFixedSize(26, 26)
+                btn_rm.setToolTip(f"Remove {city}")
+                btn_rm.clicked.connect(lambda _=False, target=tid: self._on_remove_secondary(target))
+                rl.addWidget(btn_rm)
+
+                self.sec_list_lay.addWidget(row_f)
+
+        self.cmb_add_sec.setEnabled(len(sec_ids) < 3)
+
+    def _on_primary_changed(self) -> None:
+        tz_id = str(self.cmb_primary.currentData() or "local")
+        if hasattr(self.controller, "set_display_timezone"):
+            self.controller.set_display_timezone(tz_id)
+        self._sync_state()
+
+    def _on_reset_local(self) -> None:
+        if hasattr(self.controller, "set_display_timezone"):
+            self.controller.set_display_timezone("local")
+        self._sync_state()
+
+    def _on_add_secondary(self) -> None:
+        tz_id = str(self.cmb_add_sec.currentData() or "").strip()
+        if not tz_id:
+            return
+        cfg = getattr(self.controller, "config", None)
+        cur = list(getattr(cfg, "calendar_secondary_timezones", []) or []) if cfg else []
+        if tz_id not in cur:
+            cur.append(tz_id)
+        if hasattr(self.controller, "set_secondary_timezones"):
+            self.controller.set_secondary_timezones(cur)
+        self.cmb_add_sec.blockSignals(True)
+        self.cmb_add_sec.setCurrentIndex(0)
+        self.cmb_add_sec.blockSignals(False)
+        self._sync_state()
+
+    def _on_remove_secondary(self, tz_id: str) -> None:
+        cfg = getattr(self.controller, "config", None)
+        cur = [x for x in (list(getattr(cfg, "calendar_secondary_timezones", []) or []) if cfg else []) if x != tz_id]
+        if hasattr(self.controller, "set_secondary_timezones"):
+            self.controller.set_secondary_timezones(cur)
+        self._sync_state()
+
+    def _on_make_primary(self, tz_id: str) -> None:
+        if hasattr(self.controller, "promote_secondary_timezone_to_primary"):
+            self.controller.promote_secondary_timezone_to_primary(tz_id)
+        elif hasattr(self.controller, "set_display_timezone"):
+            self.controller.set_display_timezone(tz_id)
+        self._sync_state()
+
+    def _on_apply_preset(self) -> None:
+        if hasattr(self.controller, "set_secondary_timezones"):
+            self.controller.set_secondary_timezones(["America/Los_Angeles", "Asia/Kolkata", "America/New_York"])
+        self._sync_state()
+
+    def apply_theme(self, theme_name: str) -> None:
+        self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
+        t = get_theme_tokens(self._theme)
+        self.setStyleSheet(
+            get_dialog_stylesheet(self._theme)
+            + f"""
+            QFrame#tzPopSep {{
+                background: {t['outline_variant']};
+                border: none;
+            }}
+            QFrame#tzPopRowCard {{
+                background: {t['surface_container_low']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 10px;
+            }}
+            QPushButton#tzPopMiniBtn {{
+                background: {t['surface_container']};
+                color: {t['text_secondary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 12px;
+                padding: 3px 11px;
+                min-height: 20px;
+                font-size: 11.5px;
+                font-weight: 600;
+            }}
+            QPushButton#tzPopMiniBtn:hover {{
+                background: {t['surface_hover']};
+                color: {t['text_primary']};
+                border-color: {t['border']};
+            }}
+            QPushButton#tzPopPrimaryBtn {{
+                background: {t['accent_dawn']};
+                color: {t['accent_dawn_text']};
+                border: 1px solid {t['accent_dawn']};
+                border-radius: 13px;
+                padding: 0px 12px;
+                min-height: 0px;
+                font-size: 11.5px;
+                font-weight: 600;
+            }}
+            QPushButton#tzPopPrimaryBtn:hover {{
+                background: {t['primary_btn_bg']};
+                color: {t['primary_btn_text']};
+                border-color: {t['primary_btn_bg']};
+            }}
+            QPushButton#tzPopRemoveBtn {{
+                background: transparent;
+                color: {t['text_secondary']};
+                border: 1px solid transparent;
+                border-radius: 13px;
+                padding: 0px;
+                min-width: 0px;
+                min-height: 0px;
+                font-size: 15px;
+                font-weight: 700;
+            }}
+            QPushButton#tzPopRemoveBtn:hover {{
+                background: {t['surface_hover']};
+                color: {t['text_primary']};
+                border-color: {t['outline_variant']};
+            }}
+            """
+        )
+        if hasattr(self, "cmb_primary"):
+            self.cmb_primary.set_theme(self._theme)
+        if hasattr(self, "cmb_add_sec"):
+            self.cmb_add_sec.set_theme(self._theme)
+        self._sync_state()
 
 
 class CalendarMeetingDetailsDialog(QDialog):
@@ -621,7 +936,7 @@ class CalendarPage(QWidget):
         self._search_text: str = ""
         self._filter_buttons: Dict[str, QPushButton] = {}
         self._current_spotlight: Optional[CalendarMeeting] = None
-        self._anchor_date: date = datetime.now().astimezone().date()
+        self._anchor_date: date = today_in_display_tz()
         self._week_show_weekends: bool = False
         self._inspected_meeting: Optional[CalendarMeeting] = None
         self._inspected_recording_id: Optional[int] = None
@@ -646,6 +961,10 @@ class CalendarPage(QWidget):
             controller.calendar_upcoming_changed.connect(lambda *_: self.refresh())
         if hasattr(controller, "calendar_accounts_changed"):
             controller.calendar_accounts_changed.connect(lambda *_: self.refresh())
+        if hasattr(controller, "meetings_updated"):
+            controller.meetings_updated.connect(lambda *_: self.refresh())
+        if hasattr(controller, "timezone_changed"):
+            controller.timezone_changed.connect(self._on_timezone_changed)
         engine = getattr(controller, "calendar_engine", None)
         if engine is not None:
             if hasattr(engine, "sync_started"):
@@ -656,7 +975,18 @@ class CalendarPage(QWidget):
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(60000)
         self._tick_timer.timeout.connect(self.refresh)
-        self._tick_timer.start()
+        if self.isVisible():
+            self._tick_timer.start()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if hasattr(self, "_tick_timer") and not self._tick_timer.isActive():
+            self._tick_timer.start()
+
+    def hideEvent(self, event: Any) -> None:
+        if hasattr(self, "_tick_timer") and self._tick_timer.isActive():
+            self._tick_timer.stop()
+        super().hideEvent(event)
 
     def closeEvent(self, event: Any) -> None:
         for tmr_attr in ("_tick_timer", "_search_debounce_timer"):
@@ -803,6 +1133,16 @@ class CalendarPage(QWidget):
         hdr.addWidget(self.date_nav_bar)
 
         hdr.addStretch(1)
+
+        # Calm M3 Time Zone Switcher Pill (click -> switch global TZ or add Week/Day parallel zones)
+        self.btn_timezone_pill = QPushButton("IST")
+        self.btn_timezone_pill.setObjectName("calTzPillBtn")
+        self.btn_timezone_pill.setFixedHeight(30)
+        self.btn_timezone_pill.setIconSize(QSize(13, 13))
+        self.btn_timezone_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_timezone_pill.setAccessibleName("Switch display time zone and multi-time-zone view")
+        self.btn_timezone_pill.clicked.connect(self._open_timezone_popover)
+        hdr.addWidget(self.btn_timezone_pill)
 
         # Honest Live Sync Health Pill (clickable -> Accounts / Retry)
         self.btn_sync_status_pill = QPushButton("Not Connected")
@@ -1138,6 +1478,8 @@ class CalendarPage(QWidget):
         self.time_grid = VoxTimeGridWidget(theme=self._theme)
         self.time_grid.meeting_clicked.connect(self._on_grid_meeting_clicked)
         self.time_grid.day_header_clicked.connect(self._on_day_header_clicked)
+        self.time_grid.timezone_promoted.connect(self._on_promote_timezone)
+        self.time_grid.timezone_manage_requested.connect(self._open_timezone_popover)
         self.center_stack.addWidget(self.time_grid)
 
         # Stack 2: Full Month Matrix
@@ -1422,7 +1764,7 @@ class CalendarPage(QWidget):
             filter_id = "upcoming"
         self._active_filter = filter_id
         self._upcoming_limit = 35
-        today_d = datetime.now().astimezone().date()
+        today_d = today_in_display_tz()
         if filter_id == "tomorrow":
             self._anchor_date = today_d + timedelta(days=1)
         else:
@@ -1484,8 +1826,69 @@ class CalendarPage(QWidget):
         self._refresh_meetings_only()
 
     def _reset_anchor_today(self) -> None:
-        self._anchor_date = datetime.now().astimezone().date()
+        self._anchor_date = today_in_display_tz()
         self._refresh_meetings_only()
+
+    def _get_timezone_config(self) -> Tuple[str, List[str]]:
+        cfg = getattr(self.controller, "config", None)
+        prim_id = canonicalize_timezone_id(getattr(cfg, "display_timezone", "local") if cfg else get_display_timezone_id())
+        sec_ids = normalize_secondary_timezones(
+            list(getattr(cfg, "calendar_secondary_timezones", []) or []) if cfg else [],
+            primary_tz_id=prim_id,
+            max_secondary=3,
+        )
+        return prim_id, sec_ids
+
+    def _update_timezone_pill(self) -> None:
+        if not hasattr(self, "btn_timezone_pill"):
+            return
+        prim_id, sec_ids = self._get_timezone_config()
+        now_p = now_in_display_tz()
+        abbr = get_tz_short_label(prim_id, ref_dt=now_p)
+        label = f" {abbr} · +{len(sec_ids)}" if sec_ids else f" {abbr}"
+        self.btn_timezone_pill.setText(label)
+
+        now_utc = datetime.now(timezone.utc)
+        tip_lines = [
+            f"Primary: {get_tz_display_name(prim_id, ref_dt=now_p)} — {now_p.strftime('%I:%M %p').lstrip('0')}"
+        ]
+        for tid in sec_ids:
+            t_dt = convert_to_tz(now_utc, tid)
+            tip_lines.append(
+                f"Also showing: {get_tz_city_label(tid)} ({get_tz_short_label(tid, ref_dt=t_dt)}) — {t_dt.strftime('%I:%M %p').lstrip('0')}"
+            )
+        tip_lines.append("Click to switch primary time zone or manage Week & Day time zones")
+        self.btn_timezone_pill.setToolTip("\n".join(tip_lines))
+
+        t = get_theme_tokens(self._theme)
+        is_custom = (prim_id != "local") or bool(sec_ids)
+        bg = t["accent_dawn"] if is_custom else t["surface_container_low"]
+        fg = t["accent_dawn_text"] if is_custom else t["text_secondary"]
+        bdr = t["primary_btn_bg"] if prim_id != "local" else t["outline_variant"]
+        self.btn_timezone_pill.setIcon(get_icon("clock", fg, 13))
+        self.btn_timezone_pill.setStyleSheet(
+            f"QPushButton#calTzPillBtn {{ background: {bg}; color: {fg}; border: 1px solid {bdr}; "
+            "border-radius: 15px; padding: 0px 11px; font-size: 11.5px; font-weight: 600; }"
+            f"QPushButton#calTzPillBtn:hover {{ border-color: {t['primary_btn_bg']}; }}"
+        )
+
+    def _open_timezone_popover(self) -> None:
+        dlg = VoxTimezonePopoverDialog(self.controller, theme=self._theme, parent=self)
+        dlg.exec()
+        self._update_timezone_pill()
+        self.refresh()
+
+    def _on_promote_timezone(self, tz_id: str) -> None:
+        if hasattr(self.controller, "promote_secondary_timezone_to_primary"):
+            self.controller.promote_secondary_timezone_to_primary(tz_id)
+        elif hasattr(self.controller, "set_display_timezone"):
+            self.controller.set_display_timezone(tz_id)
+        self._update_timezone_pill()
+        self.refresh()
+
+    def _on_timezone_changed(self, *_args: Any) -> None:
+        self._update_timezone_pill()
+        self.refresh()
 
     def _toggle_week_weekends(self) -> None:
         if hasattr(self, "btn_week_weekend"):
@@ -1634,7 +2037,24 @@ class CalendarPage(QWidget):
 
         time_str, rel_str = _format_time_window(meeting)
         date_str = meeting.local_start_time.strftime("%A, %b %d, %Y")
-        self.lbl_insp_time.setText(f"{date_str}\n{time_str}")
+        extra_tz_line = ""
+        if not meeting.is_all_day:
+            _prim_tz, sec_tzs = self._get_timezone_config()
+            if sec_tzs:
+                conv_parts: List[str] = []
+                for tid in sec_tzs:
+                    s_dt = convert_to_tz(meeting.start_time, tid)
+                    e_dt = convert_to_tz(meeting.end_time, tid)
+                    s_abbr = get_tz_short_label(tid, ref_dt=s_dt)
+                    day_note = ""
+                    if s_dt.date() != meeting.local_start_time.date():
+                        day_note = f" ({s_dt.strftime('%a')})"
+                    conv_parts.append(
+                        f"{s_dt.strftime('%I:%M %p').lstrip('0')}–{e_dt.strftime('%I:%M %p').lstrip('0')} {s_abbr}{day_note}"
+                    )
+                if conv_parts:
+                    extra_tz_line = "\n" + " · ".join(conv_parts)
+        self.lbl_insp_time.setText(f"{date_str}\n{time_str}{extra_tz_line}")
 
         src_parts = []
         src_acc = meeting.provider_account or (meeting.source_accounts[0] if meeting.source_accounts else "") or meeting.calendar_provider_label
@@ -1848,7 +2268,7 @@ class CalendarPage(QWidget):
         # When browsing months/dates outside the default cached range, dynamically expand ICS range
         if hasattr(engine, "get_meetings_in_range"):
             anchor = self._anchor_date
-            today = datetime.now().astimezone().date()
+            today = today_in_display_tz()
             if abs((anchor - today).days) > 35 or self._view_mode == "month":
                 try:
                     start_dt = datetime(anchor.year, anchor.month, 1, tzinfo=timezone.utc) - timedelta(days=10)
@@ -1929,11 +2349,11 @@ class CalendarPage(QWidget):
                     break
         if target_insp is None:
             target_insp = self._current_spotlight or (meetings[0] if meetings else None)
-        resolved_rid = (
-            recording_map.get(target_insp.id, preserved_rid if target_insp is self._inspected_meeting else None)
-            if target_insp
-            else None
-        )
+        resolved_rid = recording_map.get(target_insp.id) if target_insp else None
+        if resolved_rid is None and target_insp is self._inspected_meeting and preserved_rid is not None:
+            db = getattr(self.controller, "db", None)
+            if db is None or not hasattr(db, "get_meeting") or db.get_meeting(int(preserved_rid)) is not None:
+                resolved_rid = preserved_rid
         resolved_info = rec_info_map.get(target_insp.id) if target_insp else None
         self._populate_inspector(target_insp, resolved_rid, resolved_info)
 
@@ -1953,7 +2373,7 @@ class CalendarPage(QWidget):
             return
         today_m = [m for m in meetings if m.is_today and not m.is_cancelled]
         timed_today = sorted([m for m in today_m if not m.is_all_day], key=lambda m: m.local_start_time)
-        now_local = datetime.now().astimezone()
+        now_local = now_in_display_tz()
         cur_hour = now_local.hour
 
         if not today_m:
@@ -2142,7 +2562,7 @@ class CalendarPage(QWidget):
             )
 
         # Spotlight true next upcoming or live meeting (never ended events)
-        now_local = datetime.now().astimezone()
+        now_local = now_in_display_tz()
         candidates = [
             m for m in meetings
             if not m.is_cancelled and not m.is_all_day and _as_local(m.local_end_time) >= now_local
@@ -2488,11 +2908,11 @@ class CalendarPage(QWidget):
 
     def _filter_meetings(self, meetings: List[CalendarMeeting]) -> List[CalendarMeeting]:
         """Filter meetings by active focus lens, account filter, and search query."""
-        today_d = datetime.now().astimezone().date()
+        today_d = today_in_display_tz()
         tomorrow_d = today_d + timedelta(days=1)
         week_start = self._anchor_date - timedelta(days=self._anchor_date.weekday())
         week_end = week_start + timedelta(days=6)
-        now_local = datetime.now().astimezone()
+        now_local = now_in_display_tz()
         out: List[CalendarMeeting] = []
         for m in meetings:
             if m.is_cancelled or not self._matches_account_and_search(m):
@@ -2525,6 +2945,8 @@ class CalendarPage(QWidget):
     ) -> None:
         info_map = rec_info_map if rec_info_map is not None else self._latest_recording_info_map
         self._week_day_columns = []
+        self._update_timezone_pill()
+        prim_tz_id, sec_tz_ids = self._get_timezone_config()
         t = get_theme_tokens(self._theme)
         matched = [m for m in meetings if not m.is_cancelled and self._matches_account_and_search(m)]
         sel_id = self._inspected_meeting.id if self._inspected_meeting else None
@@ -2542,7 +2964,7 @@ class CalendarPage(QWidget):
             )
             return
 
-        # 2. WEEK TIME-GRID VIEW (Proportional 5-day or 7-day hourly grid)
+        # 2. WEEK TIME-GRID VIEW (Proportional 5-day or 7-day hourly grid with multi-TZ gutters)
         if self._view_mode == "week" or (self._view_mode == "timeline" and self._active_filter == "week"):
             self.center_stack.setCurrentIndex(1)
             week_start = self._anchor_date - timedelta(days=self._anchor_date.weekday())
@@ -2554,15 +2976,29 @@ class CalendarPage(QWidget):
             num_days = 7 if (self._week_show_weekends or has_weekend_mtg) else 5
             days = [week_start + timedelta(days=i) for i in range(num_days)]
             self.lbl_nav_range.setText(f"{days[0].strftime('%b %d')} – {days[-1].strftime('%b %d, %Y')}")
-            self.time_grid.set_data(days, matched, info_map, selected_meeting_id=sel_id)
+            self.time_grid.set_data(
+                days,
+                matched,
+                info_map,
+                selected_meeting_id=sel_id,
+                primary_tz_id=prim_tz_id,
+                secondary_tz_ids=sec_tz_ids,
+            )
             self._week_day_columns = list(self.time_grid.day_columns)
             return
 
-        # 3. DAY TIME-GRID VIEW (Proportional single-day hourly timeline)
+        # 3. DAY TIME-GRID VIEW (Proportional single-day hourly timeline with multi-TZ gutters)
         if self._view_mode == "timeline":
             self.center_stack.setCurrentIndex(1)
             self.lbl_nav_range.setText(self._anchor_date.strftime("%a, %b %d, %Y"))
-            self.time_grid.set_data([self._anchor_date], matched, info_map, selected_meeting_id=sel_id)
+            self.time_grid.set_data(
+                [self._anchor_date],
+                matched,
+                info_map,
+                selected_meeting_id=sel_id,
+                primary_tz_id=prim_tz_id,
+                secondary_tz_ids=sec_tz_ids,
+            )
             self._week_day_columns = list(self.time_grid.day_columns)
             return
 
@@ -2570,7 +3006,7 @@ class CalendarPage(QWidget):
         self.center_stack.setCurrentIndex(0)
         self._clear_layout(self.meetings_lay)
 
-        today_d = datetime.now().astimezone().date()
+        today_d = today_in_display_tz()
         tomorrow_d = today_d + timedelta(days=1)
 
         if self._active_filter == "today":
@@ -2775,7 +3211,7 @@ class CalendarPage(QWidget):
             self._add_empty_card(accounts, "No meetings this week", "Use ← / → to browse other weeks or open Month View.")
             return
 
-        today_d = datetime.now().astimezone().date()
+        today_d = today_in_display_tz()
         for i in range(7):
             d = week_start + timedelta(days=i)
             day_list = sorted(
@@ -2810,7 +3246,7 @@ class CalendarPage(QWidget):
         today_d: date,
         tomorrow_d: date,
     ) -> None:
-        now_local = datetime.now().astimezone()
+        now_local = now_in_display_tz()
         # Keep today's ended meetings (shown clearly at bottom of Today) + all upcoming events
         relevant = [
             m for m in matched
@@ -3210,6 +3646,7 @@ class CalendarPage(QWidget):
             self.time_grid.apply_theme(self._theme)
         if hasattr(self, "month_grid"):
             self.month_grid.apply_theme(self._theme)
+        self._update_timezone_pill()
         if hasattr(self, "btn_toggle_mini_rail"):
             self.btn_toggle_mini_rail.setIcon(get_icon("calendar", t["text_secondary"], 15))
         if hasattr(self, "btn_nav_prev"):

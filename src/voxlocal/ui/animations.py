@@ -208,11 +208,15 @@ class AnimatedPushButton(QPushButton):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if abs(self._y_offset) > 0.01:
+            from PyQt6.QtWidgets import QStyle, QStyleOptionButton, QStylePainter
+            opt = QStyleOptionButton()
+            self.initStyleOption(opt)
+            painter = QStylePainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.translate(0.0, self._y_offset)
-        painter.end()
+            painter.drawControl(QStyle.ControlElement.CE_PushButton, opt)
+            return
         super().paintEvent(event)
 
 

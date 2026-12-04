@@ -8,9 +8,14 @@ from __future__ import annotations
 from datetime import datetime
 import html
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+from voxlocal.core.logger import get_logger
+
+logger = get_logger("storage.exporter")
 
 try:
     from voxlocal.engine.intelligence_verifier import (
@@ -57,6 +62,26 @@ def format_meeting_local_datetime(created_at: Any, tz_label: str = "") -> str:
                 break
             except Exception:
                 continue
+    try:
+        from voxlocal.core.timezone_service import (
+            convert_to_display_tz,
+            get_display_timezone_id,
+            get_system_local_tzinfo,
+            get_tz_short_label,
+            resolve_tzinfo,
+        )
+
+        active_tz_id = get_display_timezone_id()
+        if parsed is not None and active_tz_id != "local":
+            if parsed.tzinfo is None:
+                src_tz = resolve_tzinfo(tz_label) if (tz_label and str(tz_label).strip().upper() not in ("LOCAL",)) else get_system_local_tzinfo()
+                parsed = parsed.replace(tzinfo=src_tz)
+            projected = convert_to_display_tz(parsed)
+            abbr = get_tz_short_label(active_tz_id, ref_dt=projected)
+            base = projected.strftime("%b %d, %Y · %I:%M %p").replace(" 0", " ")
+            return f"{base} ({abbr})" if abbr else base
+    except Exception:
+        pass
     local_tz = ""
     try:
         local_tz = datetime.now().astimezone().tzname() or ""
@@ -716,6 +741,16 @@ class TranscriptExporter:
         elif isinstance(actions_raw, str) and actions_raw.strip():
             actions_list.append({"description": actions_raw.strip(), "owner": None, "due_date": None, "status": "open"})
 
+        def _safe_json_list(raw_val: Any, fallback_val: Any) -> Any:
+            if isinstance(raw_val, str) and raw_val.strip().startswith("["):
+                try:
+                    parsed = json.loads(raw_val)
+                    if isinstance(parsed, list):
+                        return parsed
+                except Exception:
+                    pass
+            return fallback_val or []
+
         payload = {
             "version": "1.0",
             "id": meeting.get("id"),
@@ -735,10 +770,10 @@ class TranscriptExporter:
             "brief_summary": str(meeting.get("brief_summary") or "").strip(),
             "executive_summary": str(meeting.get("summary") or "").strip(),
             "detailed_summary": str(meeting.get("detailed_summary") or "").strip(),
-            "topics": json.loads(meeting["topics_json"]) if isinstance(meeting.get("topics_json"), str) and meeting.get("topics_json", "").strip().startswith("[") else (meeting.get("topics_structured") or []),
-            "key_discussion_points": json.loads(meeting["key_points_json"]) if isinstance(meeting.get("key_points_json"), str) and meeting.get("key_points_json", "").strip().startswith("[") else (meeting.get("key_discussion_points") or []),
-            "follow_ups": json.loads(meeting["follow_ups_json"]) if isinstance(meeting.get("follow_ups_json"), str) and meeting.get("follow_ups_json", "").strip().startswith("[") else (meeting.get("follow_ups") or []),
-            "open_questions": json.loads(meeting["open_questions_json"]) if isinstance(meeting.get("open_questions_json"), str) and meeting.get("open_questions_json", "").strip().startswith("[") else (meeting.get("open_questions") or []),
+            "topics": _safe_json_list(meeting.get("topics_json"), meeting.get("topics_structured")),
+            "key_discussion_points": _safe_json_list(meeting.get("key_points_json"), meeting.get("key_discussion_points")),
+            "follow_ups": _safe_json_list(meeting.get("follow_ups_json"), meeting.get("follow_ups")),
+            "open_questions": _safe_json_list(meeting.get("open_questions_json"), meeting.get("open_questions")),
             "risks_and_blockers": meeting.get("risks_and_blockers_list") or meeting.get("risks") or [],
             "decisions": decisions_list,
             "action_items": actions_list,
@@ -2184,7 +2219,7 @@ class TranscriptExporter:
                 "conditional": "Conditional",
                 "deliverable": "Deliverable",
             }.get(ckind, "Deliverable")
-            tp_parts = [f"<b>{kind_lbl}</b>"] + ([prio] if prio else [])
+            tp_parts = [f"<b>{cls._rl_escape(kind_lbl)}</b>"] + ([cls._rl_escape(prio)] if prio else [])
             act_data.append([
                 Paragraph(f"{cls._rl_escape(prefix + desc)}{ts_tag}{ctx_sub}", st_td),
                 Paragraph(own_html, st_td),

@@ -640,8 +640,29 @@ def parse_ics_events(
 
         if ":" not in stripped:
             continue
-        prop_part, raw_val = stripped.split(":", 1)
-        prop_segs = prop_part.split(";")
+        # RFC 5545 quote-aware ':' split so TZID="(UTC+05:30) Chennai, Kolkata" parses cleanly
+        colon_idx = -1
+        in_quotes = False
+        for ci, ch in enumerate(stripped):
+            if ch == '"':
+                in_quotes = not in_quotes
+            elif ch == ":" and not in_quotes:
+                colon_idx = ci
+                break
+        if colon_idx < 0:
+            continue
+        prop_part, raw_val = stripped[:colon_idx], stripped[colon_idx + 1:]
+        # Quote-aware ';' parameter split
+        prop_segs: List[str] = []
+        seg_start = 0
+        in_q = False
+        for si, ch in enumerate(prop_part):
+            if ch == '"':
+                in_q = not in_q
+            elif ch == ";" and not in_q:
+                prop_segs.append(prop_part[seg_start:si])
+                seg_start = si + 1
+        prop_segs.append(prop_part[seg_start:])
         prop_name = prop_segs[0].upper()
         params: Dict[str, str] = {}
         for p in prop_segs[1:]:
@@ -934,7 +955,11 @@ def _expand_rrule_occurrences(
         interval = max(1, int(parts.get("INTERVAL", "1") or "1"))
     except ValueError:
         interval = 1
-    until_dt = _parse_ics_datetime(parts["UNTIL"], vtz_offsets=vtz_offsets) if "UNTIL" in parts else None
+    raw_until = parts.get("UNTIL", "").strip()
+    until_dt = _parse_ics_datetime(raw_until, vtz_offsets=vtz_offsets) if raw_until else None
+    if until_dt is not None and len(raw_until) == 8 and raw_until.isdigit():
+        # RFC 5545 DATE-only UNTIL is inclusive through the end of that calendar day (+24h - 1us preserves timezone shift)
+        until_dt = until_dt + timedelta(days=1) - timedelta(microseconds=1)
     max_count = int(parts["COUNT"]) if "COUNT" in parts and parts["COUNT"].isdigit() else None
 
     if dtstart > search_end:
@@ -1254,7 +1279,11 @@ class IcsCalendarProvider(BaseCalendarProvider):
             req.add_header("User-Agent", "VOX-Desktop/2.9 (Calendar Sync)")
             req.add_header("Accept", "text/calendar, text/plain, */*")
             with urllib.request.urlopen(req, timeout=20) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
+                max_bytes = 25 * 1024 * 1024  # 25 MB safety cap
+                raw_bytes = resp.read(max_bytes + 1)
+                if len(raw_bytes) > max_bytes:
+                    raise ValueError("Calendar feed exceeds maximum supported size (25 MB).")
+                body = raw_bytes.decode("utf-8", errors="replace")
             if "BEGIN:VCALENDAR" not in body.upper():
                 raise ValueError("Calendar server did not return a valid iCalendar (.ics) feed.")
             return body
@@ -1352,7 +1381,8 @@ class IcsCalendarProvider(BaseCalendarProvider):
         """Return True if this ICS provider is backed by a local .ics file rather than a remote HTTP/webcal feed."""
         if not self._feed_url:
             return False
-        return not (self._feed_url.startswith("http://") or self._feed_url.startswith("https://") or self._feed_url.startswith("webcal://"))
+        low = self._feed_url.strip().lower()
+        return not low.startswith(("http://", "https://", "webcal://"))
 
     def is_authenticated(self) -> bool:
         return bool(self._authenticated and self._feed_url)

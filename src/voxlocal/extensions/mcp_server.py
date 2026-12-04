@@ -156,7 +156,10 @@ class VoxMcpServer:
         """Check if meeting allows external MCP query of Tab 1 ('My Thoughts'). Returns DENIED by default."""
         try:
             with self.db._lock, self.db._connect() as conn:
-                row = conn.execute("SELECT allow_external_mcp FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+                row = conn.execute(
+                    "SELECT allow_external_mcp FROM my_thoughts WHERE meeting_id = ? ORDER BY id DESC LIMIT 1",
+                    (int(meeting_id),),
+                ).fetchone()
                 if row and dict(row).get("allow_external_mcp"):
                     return AuthorizationDecision.ALLOW_SESSION
         except Exception:
@@ -176,11 +179,16 @@ class VoxMcpServer:
         return False
 
     def validate_auth_token(self, token: Optional[str]) -> bool:
-        """Validate bearer session token using constant-time comparison."""
-        if not token:
+        """Validate bearer session token using constant-time comparison with strict prefix stripping."""
+        if not token or not isinstance(token, str):
             return False
-        # Remove 'Bearer ' prefix if present
-        clean_token = token.replace("Bearer ", "").strip()
+        stripped = token.strip()
+        if stripped.lower().startswith("bearer "):
+            clean_token = stripped[7:].strip()
+        else:
+            clean_token = stripped
+        if not clean_token:
+            return False
         return secrets.compare_digest(clean_token, self.session_token)
 
     def verify_dictation_quarantine(self, tool_name: str, params: Dict[str, Any]) -> None:
@@ -502,10 +510,9 @@ class VoxMcpServer:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
-        # 3. Validate Bearer Authentication Token for operational tools
-        # If token was supplied in headers or params, validate
-        token_to_check = auth_header or params.get("_token")
-        if token_to_check and not self.validate_auth_token(token_to_check):
+        # 3. Fail-closed Bearer Authentication Token validation for operational tools
+        token_to_check = auth_header if auth_header is not None else params.get("_token")
+        if not token_to_check or not self.validate_auth_token(str(token_to_check)):
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

@@ -620,6 +620,8 @@ class VoxSetupWizard(QDialog):
         cur = self.stack.currentIndex()
         if cur == 1:
             self._go_to_page(0)
+        elif cur == 2 and (self._worker is None or not self._worker.isRunning()):
+            self._go_to_page(1)
 
     def _on_next_clicked(self) -> None:
         cur = self.stack.currentIndex()

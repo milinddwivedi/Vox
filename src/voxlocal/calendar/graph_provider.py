@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import base64
 import ctypes
+from ctypes import wintypes
 import hashlib
+import html
 import json
 import os
 import re
@@ -47,13 +49,30 @@ logger = get_logger("calendar.graph")
 
 
 def copy_to_clipboard_win32(text: str) -> bool:
-    """Safely copy plain text string to Windows system clipboard via Win32 API."""
-    if not text:
+    """Safely copy plain text string to Windows system clipboard via 64-bit safe Win32 API."""
+    if not text or os.name != "nt":
         return False
     try:
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        if not user32.OpenClipboard(0):
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = wintypes.LPVOID
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+        if not user32.OpenClipboard(None):
             return False
         try:
             user32.EmptyClipboard()
@@ -63,9 +82,16 @@ def copy_to_clipboard_win32(text: str) -> bool:
             if not h_mem:
                 return False
             p_mem = kernel32.GlobalLock(h_mem)
-            ctypes.memmove(p_mem, encoded, len(encoded))
-            kernel32.GlobalUnlock(h_mem)
-            user32.SetClipboardData(13, h_mem)  # CF_UNICODETEXT = 13
+            if not p_mem:
+                kernel32.GlobalFree(h_mem)
+                return False
+            try:
+                ctypes.memmove(p_mem, encoded, len(encoded))
+            finally:
+                kernel32.GlobalUnlock(h_mem)
+            if not user32.SetClipboardData(13, h_mem):  # CF_UNICODETEXT = 13
+                kernel32.GlobalFree(h_mem)
+                return False
             return True
         finally:
             user32.CloseClipboard()
@@ -787,14 +813,16 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
                     title_h = "VOX Calendar Connected!"
                     body_h = "Your Microsoft 365 calendar was successfully authorized. You may close this tab."
 
+                safe_title = html.escape(str(title_h))
+                safe_body = html.escape(str(body_h))
                 page = (
                     "<!doctype html><html><head><meta charset='utf-8'>"
-                    f"<title>{title_h}</title>"
+                    f"<title>{safe_title}</title>"
                     "<style>body{font-family:Segoe UI,Arial,sans-serif;background:#161513;color:#F5F2EC;"
                     "display:flex;align-items:center;justify-content:center;height:100vh;margin:0}"
                     ".card{background:#201E1B;border:1px solid #353028;border-radius:14px;padding:28px 34px;max-width:460px}"
                     "h2{margin:0 0 10px;font-weight:600}p{color:#B8B2A6;line-height:1.5;margin:0}</style></head>"
-                    f"<body><div class='card'><h2>{title_h}</h2><p>{body_h}</p></div>"
+                    f"<body><div class='card'><h2>{safe_title}</h2><p>{safe_body}</p></div>"
                     "<script>setTimeout(()=>window.close(), 1800);</script></body></html>"
                 ).encode("utf-8")
                 self.send_response(200)
@@ -1032,17 +1060,25 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
         return None, 401, "AUTH_REQUIRED"
 
     def list_calendars(self) -> List[Dict[str, Any]]:
-        """Fetch user's calendars via Microsoft Graph /me/calendars."""
+        """Fetch user's calendars via Microsoft Graph /me/calendars (with @odata.nextLink pagination)."""
         if not self.is_authenticated():
             return list(self._available_calendars)
-        url = f"{self.GRAPH_BASE_URL}/me/calendars?$select=id,name,isDefaultCalendar,canEdit,owner&$top=50"
-        data, code, _err = self._http_get_json_with_recovery(url)
-        if code == 200 and isinstance(data, dict):
-            cals: List[Dict[str, Any]] = []
+        url: Optional[str] = f"{self.GRAPH_BASE_URL}/me/calendars?$select=id,name,isDefaultCalendar,canEdit,owner&$top=50"
+        cals: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        fetched_any = False
+        pages = 0
+        while url and pages < 10:
+            pages += 1
+            data, code, _err = self._http_get_json_with_recovery(url)
+            if code != 200 or not isinstance(data, dict):
+                break
+            fetched_any = True
             for item in data.get("value", []):
                 cid = str(item.get("id") or "")
-                if not cid:
+                if not cid or cid in seen_ids:
                     continue
+                seen_ids.add(cid)
                 owner_info = item.get("owner") or {}
                 cals.append({
                     "id": cid,
@@ -1050,6 +1086,9 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
                     "primary": bool(item.get("isDefaultCalendar", False)),
                     "owner": str(owner_info.get("address") or owner_info.get("name") or ""),
                 })
+            next_link = data.get("@odata.nextLink")
+            url = str(next_link).strip() if isinstance(next_link, str) and next_link.strip() else None
+        if fetched_any:
             self._available_calendars = cals
             self._status["available_calendars"] = list(cals)
             self._save_credentials()

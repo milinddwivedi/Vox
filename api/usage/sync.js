@@ -77,6 +77,9 @@ module.exports = async function handler(req, res) {
     if (!Array.isArray(events) || events.length === 0) {
       return res.status(400).json({ error: 'Missing or empty events array' });
     }
+    if (events.length > 200) {
+      return res.status(400).json({ error: 'Batch size exceeds maximum of 200 usage events' });
+    }
 
     const ackedEventIds = [];
     const periodDeltas = {}; // periodKey -> { dictation_words_committed, meeting_duration_sec, meeting_count, ask_vox_queries }
@@ -90,11 +93,12 @@ module.exports = async function handler(req, res) {
       const clientTimestamp = evt.client_timestamp || evt.timestamp_utc || evt.timestamp || new Date().toISOString();
       const deviceId = evt.device_id || bodyDeviceId || 'unknown_device';
 
-      if (!eventId || !rawMetric || !periodKey || rawQuantity === undefined || isNaN(Number(rawQuantity))) {
+      const numQty = Number(rawQuantity);
+      if (!eventId || !rawMetric || !periodKey || rawQuantity === undefined || !Number.isFinite(numQty) || numQty <= 0) {
         continue;
       }
 
-      const metricMapping = normalizeMetric(rawMetric, rawQuantity);
+      const metricMapping = normalizeMetric(rawMetric, numQty);
       if (!metricMapping) {
         console.warn(`[usage/sync] Unrecognized metric: "${rawMetric}" for event: ${eventId}`);
         continue;

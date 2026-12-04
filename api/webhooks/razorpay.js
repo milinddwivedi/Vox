@@ -122,10 +122,11 @@ async function upsertSubscription(userId, fields) {
       .maybeSingle();
 
     if (existingSub) {
-      await supabase
+      const { error: updErr } = await supabase
         .from('subscriptions')
         .update({ ...fields, updated_at: new Date().toISOString() })
         .eq('id', existingSub.id);
+      if (updErr) throw updErr;
       return existingSub.id;
     }
   }
@@ -140,19 +141,21 @@ async function upsertSubscription(userId, fields) {
     .maybeSingle();
 
   if (userSub) {
-    await supabase
+    const { error: updErr } = await supabase
       .from('subscriptions')
       .update({ ...fields, updated_at: new Date().toISOString() })
       .eq('id', userSub.id);
+    if (updErr) throw updErr;
     return userSub.id;
   }
 
   // 3. Insert new row only if no subscription record exists
-  const { data: newSub } = await supabase
+  const { data: newSub, error: insSubErr } = await supabase
     .from('subscriptions')
     .insert({ user_id: userId, ...fields })
     .select('id')
     .single();
+  if (insSubErr) throw insSubErr;
 
   return newSub?.id;
 }
@@ -164,14 +167,15 @@ async function updateEntitlements(userId, isPro) {
   const limits = isPro ? PRO_LIMITS : FREE_LIMITS;
   const planId = isPro ? 'pro' : 'free';
 
-  const { data: existingEnt } = await supabase
+  const { data: existingEnt, error: fetchErr } = await supabase
     .from('entitlements')
     .select('*')
     .eq('user_id', userId)
     .maybeSingle();
+  if (fetchErr) throw fetchErr;
 
   if (existingEnt) {
-    await supabase
+    const { error: updErr } = await supabase
       .from('entitlements')
       .update({
         plan_id: planId,
@@ -181,8 +185,9 @@ async function updateEntitlements(userId, isPro) {
         updated_at: new Date().toISOString(),
       })
       .eq('id', existingEnt.id);
+    if (updErr) throw updErr;
   } else {
-    await supabase
+    const { error: insErr } = await supabase
       .from('entitlements')
       .insert({
         user_id: userId,
@@ -191,6 +196,7 @@ async function updateEntitlements(userId, isPro) {
         limits: limits,
         token_version: 1,
       });
+    if (insErr) throw insErr;
   }
 }
 
@@ -207,29 +213,34 @@ async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  let recordedEventId = null;
   try {
     const rawBuffer = await getRawBody(req);
     const signature = req.headers['x-razorpay-signature'] || req.headers['X-Razorpay-Signature'];
     const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
 
+    // Fail-closed: never accept unsigned webhooks when RAZORPAY_WEBHOOK_SECRET is missing
+    if (!secret) {
+      console.error('RAZORPAY_WEBHOOK_SECRET is not configured; refusing unverified webhook');
+      return res.status(500).json({ error: 'Webhook verification secret not configured' });
+    }
+
     // Constant-time HMAC-SHA256 signature verification
-    if (secret) {
-      if (!signature) {
-        return res.status(400).json({ error: 'Missing x-razorpay-signature header' });
-      }
+    if (!signature) {
+      return res.status(400).json({ error: 'Missing x-razorpay-signature header' });
+    }
 
-      const expectedSig = crypto
-        .createHmac('sha256', secret)
-        .update(rawBuffer)
-        .digest('hex');
+    const expectedSig = crypto
+      .createHmac('sha256', secret)
+      .update(rawBuffer)
+      .digest('hex');
 
-      const sigBuf = Buffer.from(signature, 'utf8');
-      const expBuf = Buffer.from(expectedSig, 'utf8');
+    const sigBuf = Buffer.from(signature, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
 
-      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-        console.error('Invalid Razorpay webhook signature');
-        return res.status(400).json({ error: 'Invalid signature' });
-      }
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      console.error('Invalid Razorpay webhook signature');
+      return res.status(400).json({ error: 'Invalid signature' });
     }
 
     const event = JSON.parse(rawBuffer.toString('utf-8'));
@@ -270,6 +281,7 @@ async function handler(req, res) {
       console.error('Error recording payment_event:', insErr);
       throw insErr;
     }
+    recordedEventId = eventId;
 
     // Reconcile user identity
     const userId = await reconcileUserId(event);
@@ -353,12 +365,33 @@ async function handler(req, res) {
       }
     } else if (eventType === 'payment.failed') {
       if (userId) {
-        await upsertSubscription(userId, {
-          status: 'past_due',
-          razorpay_payment_id: paymentEntity.id || null,
-          razorpay_subscription_id: subEntity.id || null,
-        });
-        await updateEntitlements(userId, false);
+        // Guard against a failed stray/one-off checkout downgrading an unrelated active Pro subscription
+        const { data: activeSub } = await supabase
+          .from('subscriptions')
+          .select('id, status, razorpay_subscription_id, razorpay_payment_id, current_period_end')
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        const hasUnrelatedActiveSub = Boolean(
+          activeSub &&
+          activeSub.status === 'active' &&
+          (!activeSub.current_period_end || Date.parse(activeSub.current_period_end) > Date.now()) &&
+          (
+            (subEntity.id && activeSub.razorpay_subscription_id && activeSub.razorpay_subscription_id !== subEntity.id) ||
+            (!subEntity.id && activeSub.razorpay_payment_id && paymentEntity.id && activeSub.razorpay_payment_id !== paymentEntity.id)
+          )
+        );
+
+        if (!hasUnrelatedActiveSub) {
+          await upsertSubscription(userId, {
+            status: 'past_due',
+            razorpay_payment_id: paymentEntity.id || null,
+            razorpay_subscription_id: subEntity.id || null,
+          });
+          await updateEntitlements(userId, false);
+        }
       }
     } else if (eventType === 'refund.processed' || eventType === 'refund.created') {
       if (userId) {
@@ -377,6 +410,12 @@ async function handler(req, res) {
 
     return res.status(200).json({ ok: true, status: 'processed', event_id: eventId, user_id: userId });
   } catch (err) {
+    // Roll back idempotency ledger entry on processing failure so Razorpay retries cleanly
+    if (recordedEventId) {
+      try {
+        await supabase.from('payment_events').delete().eq('event_id', recordedEventId);
+      } catch (_) {}
+    }
     console.error('Error handling Razorpay webhook:', err);
     return res.status(500).json({ error: 'Webhook processing error', details: err.message });
   }

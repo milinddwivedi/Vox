@@ -8,15 +8,17 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import os
-from dataclasses import asdict, dataclass
+import threading
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from voxlocal.core.logger import get_app_root, get_logger, get_user_data_root, get_user_models_root
 
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 
 logger = get_logger("config")
+_CONFIG_SAVE_LOCK = threading.RLock()
 
 
 def get_local_timezone_name() -> str:
@@ -188,6 +190,8 @@ class AppConfig:
     calendar_sync_interval_sec: int = 60
     calendar_sync_horizon_days: int = 30
     calendar_auto_join: bool = False
+    display_timezone: str = "local"  # "local" or canonical IANA ID (e.g. "America/Los_Angeles", "Asia/Kolkata")
+    calendar_secondary_timezones: List[str] = field(default_factory=list)  # Up to 3 secondary timezones for Day/Week grid
     hide_in_screen_share: bool = False
     current_user_id: str = "default"
     auth_backend_url: str = ""
@@ -323,34 +327,58 @@ class AppConfig:
             return Path(custom_env)
         return get_user_data_root() / "config.json"
 
+    @staticmethod
+    def _is_test_or_temp_dir(path_str: str) -> bool:
+        """Check path components (not arbitrary substrings) to detect pytest/temp storage paths."""
+        if not path_str:
+            return False
+        parts = [p.lower() for p in Path(path_str).parts]
+        for p in parts:
+            if p in ("temp", "tmp", "pytest", "scratch") or p.startswith(("test_", "pytest-", "pytest_of_")):
+                return True
+        return False
+
     def config_file_path(self) -> Path:
         custom_env = os.environ.get("VOXLOCAL_CONFIG_PATH")
         if custom_env:
             return Path(custom_env)
-        if self.storage_dir and any(
-            tok in str(self.storage_dir).lower()
-            for tok in ("temp", "tmp", "test_", "pytest", "scratch")
-        ):
+        if self.storage_dir and self._is_test_or_temp_dir(str(self.storage_dir)):
             return Path(self.storage_dir) / "config.json"
         return get_user_data_root() / "config.json"
 
     def save(self) -> None:
-        try:
-            path = self.config_file_path()
-            os.makedirs(path.parent, exist_ok=True)
-            data = asdict(self)
-            # Ensure Path instances are serialized cleanly as strings
-            for k, v in list(data.items()):
-                if isinstance(v, Path):
-                    data[k] = str(v)
-            # Never serialize client secrets to plaintext config.json
-            data["google_calendar_client_secret"] = ""
-            data["zoom_client_secret"] = ""
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-            os.replace(tmp, path)  # atomic: never leaves a half-written config
-        except Exception as exc:
-            logger.error("Failed to save config: %s", exc)
+        with _CONFIG_SAVE_LOCK:
+            tmp: Optional[Path] = None
+            try:
+                path = self.config_file_path()
+                os.makedirs(path.parent, exist_ok=True)
+                data = asdict(self)
+                # Ensure Path instances are serialized cleanly as strings
+                for k, v in list(data.items()):
+                    if isinstance(v, Path):
+                        data[k] = str(v)
+                # Never serialize client secrets to plaintext config.json
+                data["google_calendar_client_secret"] = ""
+                data["zoom_client_secret"] = ""
+                payload = json.dumps(data, indent=2, default=str)
+                tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp, path)  # atomic: never leaves a half-written config
+                tmp = None
+            except Exception as exc:
+                logger.error("Failed to save config: %s", exc)
+            finally:
+                if tmp is not None and tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
 
     @classmethod
     def load(cls) -> "AppConfig":
@@ -385,8 +413,7 @@ class AppConfig:
                     cfg.timezone = "local"
                 # Self-heal if primary data/config.json was previously polluted by a test_mtg_* storage_dir
                 if not os.environ.get("VOXLOCAL_CONFIG_PATH") and cfg.storage_dir:
-                    s_low = str(cfg.storage_dir).lower()
-                    if any(tok in s_low for tok in ("temp", "tmp", "test_", "pytest", "scratch")):
+                    if cls._is_test_or_temp_dir(str(cfg.storage_dir)):
                         cfg.storage_dir = str(get_user_data_root())
                         cfg.save()
                 return cfg

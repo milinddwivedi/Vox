@@ -123,122 +123,123 @@ class DictationRecorder:
             )
 
             if not mic_dev and not loop_devs:
-                msg = "No working microphone or system audio device found."
-                logger.error(msg)
-                if self.on_error:
-                    self.on_error(msg)
-                return False, msg
-
-            # Retain pre-speech rolling frames to avoid clipping initial speech onsets
-            pre_speech_frames = list(self._pre_buffer)
-            self._mic_frames.clear()
-            self._mic_frames.extend(pre_speech_frames)
-            self._loop_frames.clear()
-            self._mic_device = mic_dev
-            self._loop_devices = loop_devs
-            self.last_mic_16k = np.zeros(0, dtype=np.float32)
-            self.last_sys_16k = np.zeros(0, dtype=np.float32)
-            self._accumulated_16k.clear()
-            self._last_interim_time = time.monotonic()
-            if mic_dev is not None:
-                self._resampler = StreamResampler(mic_dev.sample_rate, mic_dev.channels)
-                if pre_speech_frames:
-                    try:
-                        raw_pre = b"".join(pre_speech_frames)
-                        pre_pcm16 = np.frombuffer(raw_pre, dtype=np.int16)
-                        pre_16k = self._resampler.process(pre_pcm16)
-                        if pre_16k.size > 0:
-                            if self.mic_gain != 1.0:
-                                pre_16k = np.clip(pre_16k * float(self.mic_gain), -1.0, 1.0)
-                            self._accumulated_16k.append(pre_16k)
-                    except Exception as pre_exc:
-                        logger.debug("Failed pre-buffering audio in resampler: %s", pre_exc)
+                no_dev_msg = "No working microphone or system audio device found."
             else:
-                self._resampler = None
+                no_dev_msg = ""
 
-            try:
-                self._pa = pyaudio.PyAudio()
-
-                # 1. Open Microphone Stream
+            if no_dev_msg:
+                fail_exc = None
+            else:
+                # Never carry stale cross-session pre-buffer audio across closed streams
+                self._pre_buffer.clear()
+                self._mic_frames.clear()
+                self._loop_frames.clear()
+                self._mic_device = mic_dev
+                self._loop_devices = loop_devs
+                self.last_mic_16k = np.zeros(0, dtype=np.float32)
+                self.last_sys_16k = np.zeros(0, dtype=np.float32)
+                self._accumulated_16k.clear()
+                self._last_interim_time = time.monotonic()
                 if mic_dev is not None:
-                    frames_per_buffer = max(512, int(mic_dev.sample_rate * self.FRAME_DURATION_SEC))
+                    self._resampler = StreamResampler(mic_dev.sample_rate, mic_dev.channels)
+                else:
+                    self._resampler = None
 
-                    def _mic_cb(in_data, frame_count, time_info, status):
-                        if status:
-                            if status & getattr(pyaudio, "paInputOverflow", 2):
-                                logger.debug("PortAudio mic input overflow")
-                            if status & getattr(pyaudio, "paInputUnderflow", 1):
-                                logger.debug("PortAudio mic input underflow")
+            if not no_dev_msg:
+                try:
+                    self._pa = pyaudio.PyAudio()
 
-                        with self._lock:
-                            if not self._is_recording or not in_data:
-                                if in_data:
-                                    self._pre_buffer.append(in_data)
-                                return (None, pyaudio.paContinue)
-                            self._mic_frames.append(in_data)
-                            self._pre_buffer.append(in_data)
-                            if self._resampler is not None:
-                                pcm16 = np.frombuffer(in_data, dtype=np.int16)
-                                ch_16k = self._resampler.process(pcm16)
-                                if ch_16k.size > 0:
-                                    if self.mic_gain != 1.0:
-                                        ch_16k = np.clip(ch_16k * float(self.mic_gain), -1.0, 1.0)
-                                    self._accumulated_16k.append(ch_16k)
+                    # 1. Open Microphone Stream
+                    if mic_dev is not None:
+                        frames_per_buffer = max(512, int(mic_dev.sample_rate * self.FRAME_DURATION_SEC))
 
-                        if self.on_level_change and in_data:
-                            try:
-                                samples = np.frombuffer(in_data, dtype=np.int16)
-                                boosted = samples.astype(np.float32) / 32768.0 * float(self.mic_gain)
-                                lvl = compute_rms_level(boosted)
-                                self.on_level_change(lvl)
-                            except Exception:
-                                pass
-
-                        now = time.monotonic()
-                        if self.on_interim_audio and (now - self._last_interim_time) >= 0.22:
-                            self._last_interim_time = now
-                            with self._lock:
-                                snapshot = (
-                                    np.concatenate(self._accumulated_16k)
-                                    if self._accumulated_16k
-                                    else np.zeros(0, dtype=np.float32)
-                                )
-                            if snapshot.size >= int(0.35 * 16000):
-                                dur = float(snapshot.size / 16000.0)
-                                try:
-                                    self.on_interim_audio(snapshot, dur)
-                                except Exception as exc:
-                                    logger.debug("DictationRecorder interim callback error: %s", exc)
-                        return (None, pyaudio.paContinue)
-
-                    try:
-                        self._mic_stream = self._pa.open(
-                            format=pyaudio.paInt16,
-                            channels=mic_dev.channels,
-                            rate=mic_dev.sample_rate,
-                            input=True,
-                            input_device_index=mic_dev.index,
-                            frames_per_buffer=frames_per_buffer,
-                            stream_callback=_mic_cb,
-                        )
-                        self._mic_stream.start_stream()
-                    except Exception as mic_exc:
-                        logger.warning("Could not open mic '%s': %s", mic_dev.name, mic_exc)
-                        self._mic_stream = None
-
-                # 2. Open WASAPI Loopback Stream(s) to capture any playing video/meeting audio
-                for lb_dev in loop_devs:
-                    self._loop_frames[lb_dev.index] = []
-                    lb_fpb = max(512, int(lb_dev.sample_rate * self.FRAME_DURATION_SEC))
-
-                    def _make_lb_cb(dev_idx: int):
-                        def _lb_cb(in_data, frame_count, time_info, status):
+                        def _mic_cb(in_data, frame_count, time_info, status):
                             if status:
-                                logger.debug("PortAudio loopback %s status: %s", dev_idx, status)
+                                if status & getattr(pyaudio, "paInputOverflow", 2):
+                                    logger.debug("PortAudio mic input overflow")
+                                if status & getattr(pyaudio, "paInputUnderflow", 1):
+                                    logger.debug("PortAudio mic input underflow")
+
                             with self._lock:
-                                if self._is_recording and in_data:
-                                    self._loop_frames[dev_idx].append(in_data)
+                                if not self._is_recording or not in_data:
+                                    if in_data:
+                                        self._pre_buffer.append(in_data)
+                                    return (None, pyaudio.paContinue)
+                                self._mic_frames.append(in_data)
+                                self._pre_buffer.append(in_data)
+                                if self._resampler is not None:
+                                    pcm16 = np.frombuffer(in_data, dtype=np.int16)
+                                    ch_16k = self._resampler.process(pcm16)
+                                    if ch_16k.size > 0:
+                                        if self.mic_gain != 1.0:
+                                            ch_16k = np.clip(ch_16k * float(self.mic_gain), -1.0, 1.0)
+                                        self._accumulated_16k.append(ch_16k)
+
                             if self.on_level_change and in_data:
+                                try:
+                                    samples = np.frombuffer(in_data, dtype=np.int16)
+                                    boosted = samples.astype(np.float32) / 32768.0 * float(self.mic_gain)
+                                    lvl = compute_rms_level(boosted)
+                                    self.on_level_change(lvl)
+                                except Exception:
+                                    pass
+
+                            now = time.monotonic()
+                            if self.on_interim_audio and (now - self._last_interim_time) >= 0.22:
+                                self._last_interim_time = now
+                                # Bound interim snapshot to trailing 15s (O(1) callback work instead of O(N^2))
+                                max_interim_samples = 15 * 16000
+                                with self._lock:
+                                    if self._accumulated_16k:
+                                        tail_chunks: List[np.ndarray] = []
+                                        total_s = 0
+                                        for ch in reversed(self._accumulated_16k):
+                                            tail_chunks.append(ch)
+                                            total_s += ch.size
+                                            if total_s >= max_interim_samples:
+                                                break
+                                        tail_chunks.reverse()
+                                        snapshot = np.concatenate(tail_chunks)
+                                        if snapshot.size > max_interim_samples:
+                                            snapshot = snapshot[-max_interim_samples:]
+                                    else:
+                                        snapshot = np.zeros(0, dtype=np.float32)
+                                if snapshot.size >= int(0.35 * 16000):
+                                    dur = float(snapshot.size / 16000.0)
+                                    try:
+                                        self.on_interim_audio(snapshot, dur)
+                                    except Exception as exc:
+                                        logger.debug("DictationRecorder interim callback error: %s", exc)
+                            return (None, pyaudio.paContinue)
+
+                        try:
+                            self._mic_stream = self._pa.open(
+                                format=pyaudio.paInt16,
+                                channels=mic_dev.channels,
+                                rate=mic_dev.sample_rate,
+                                input=True,
+                                input_device_index=mic_dev.index,
+                                frames_per_buffer=frames_per_buffer,
+                                stream_callback=_mic_cb,
+                            )
+                            self._mic_stream.start_stream()
+                        except Exception as mic_exc:
+                            logger.warning("Could not open mic '%s': %s", mic_dev.name, mic_exc)
+                            self._mic_stream = None
+
+                    # 2. Open WASAPI Loopback Stream(s) to capture any playing video/meeting audio
+                    for lb_dev in loop_devs:
+                        self._loop_frames[lb_dev.index] = []
+                        lb_fpb = max(512, int(lb_dev.sample_rate * self.FRAME_DURATION_SEC))
+
+                        def _make_lb_cb(dev_idx: int):
+                            def _lb_cb(in_data, frame_count, time_info, status):
+                                if status:
+                                    logger.debug("PortAudio loopback %s status: %s", dev_idx, status)
+                                with self._lock:
+                                    if self._is_recording and in_data:
+                                        self._loop_frames[dev_idx].append(in_data)
+                                if self.on_level_change and in_data:
                                     try:
                                         samples = np.frombuffer(in_data, dtype=np.int16)
                                         lvl = compute_rms_level(samples.astype(np.float32) / 32768.0)
@@ -246,53 +247,66 @@ class DictationRecorder:
                                             self.on_level_change(lvl)
                                     except Exception:
                                         pass
-                            return (None, pyaudio.paContinue)
+                                return (None, pyaudio.paContinue)
 
-                        return _lb_cb
+                            return _lb_cb
 
-                    try:
-                        st = self._pa.open(
-                            format=pyaudio.paInt16,
-                            channels=lb_dev.channels,
-                            rate=lb_dev.sample_rate,
-                            input=True,
-                            input_device_index=lb_dev.index,
-                            frames_per_buffer=lb_fpb,
-                            stream_callback=_make_lb_cb(lb_dev.index),
-                        )
-                        st.start_stream()
-                        self._loop_streams.append((lb_dev, st))
-                    except Exception as lb_exc:
-                        logger.debug("Loopback '%s' skipped: %s", lb_dev.name, lb_exc)
+                        try:
+                            st = self._pa.open(
+                                format=pyaudio.paInt16,
+                                channels=lb_dev.channels,
+                                rate=lb_dev.sample_rate,
+                                input=True,
+                                input_device_index=lb_dev.index,
+                                frames_per_buffer=lb_fpb,
+                                stream_callback=_make_lb_cb(lb_dev.index),
+                            )
+                            st.start_stream()
+                            self._loop_streams.append((lb_dev, st))
+                        except Exception as lb_exc:
+                            logger.debug("Loopback '%s' skipped: %s", lb_dev.name, lb_exc)
 
-                if self._mic_stream is None and not self._loop_streams:
-                    raise RuntimeError("Could not open microphone or system audio stream.")
+                    if self._mic_stream is None and not self._loop_streams:
+                        raise RuntimeError("Could not open microphone or system audio stream.")
 
-                self._start_time = time.perf_counter()
-                self._is_recording = True
-                mic_name = mic_dev.name if self._mic_stream and mic_dev else "Off"
-                sys_count = len(self._loop_streams)
-                logger.info(
-                    "Started dictation capture (mic='%s', loopback_endpoints=%d)",
-                    mic_name,
-                    sys_count,
-                )
-                status_desc = (
-                    f"Listening on {mic_name} + System Audio"
-                    if sys_count > 0
-                    else f"Listening on {mic_name}"
-                )
-                return True, status_desc
-            except Exception as exc:
-                fail_exc = exc
+                    self._start_time = time.perf_counter()
+                    self._is_recording = True
+                    mic_name = mic_dev.name if self._mic_stream and mic_dev else "Off"
+                    sys_count = len(self._loop_streams)
+                    logger.info(
+                        "Started dictation capture (mic='%s', loopback_endpoints=%d)",
+                        mic_name,
+                        sys_count,
+                    )
+                    status_desc = (
+                        f"Listening on {mic_name} + System Audio"
+                        if sys_count > 0
+                        else f"Listening on {mic_name}"
+                    )
+                    return True, status_desc
+                except Exception as exc:
+                    fail_exc = exc
+
+        if no_dev_msg:
+            logger.error(no_dev_msg)
+            if self.on_error:
+                try:
+                    self.on_error(no_dev_msg)
+                except Exception:
+                    pass
+            return False, no_dev_msg
 
         if fail_exc is not None:
             self._cleanup_resources()
             msg = f"Failed to start audio capture: {fail_exc}"
             logger.error(msg)
             if self.on_error:
-                self.on_error(msg)
+                try:
+                    self.on_error(msg)
+                except Exception:
+                    pass
             return False, msg
+        return False, "Audio capture could not be started."
 
     def stop(self) -> Tuple[np.ndarray, float]:
         """
@@ -318,6 +332,16 @@ class DictationRecorder:
 
             self._mic_frames.clear()
             self._loop_frames.clear()
+            self._pre_buffer.clear()
+            if self._resampler is not None:
+                try:
+                    flushed = self._resampler.flush()
+                    if flushed.size > 0:
+                        if self.mic_gain != 1.0:
+                            flushed = np.clip(flushed * float(self.mic_gain), -1.0, 1.0)
+                        self._accumulated_16k.append(flushed)
+                except Exception:
+                    pass
             cached_mic_16k = (
                 np.concatenate(self._accumulated_16k)
                 if self._accumulated_16k
@@ -385,9 +409,9 @@ class DictationRecorder:
                 norm_sys = np.pad(norm_sys, (0, target_len - norm_sys.size))
             final_16k = np.clip(norm_mic * 0.75 + norm_sys * 0.75, -1.0, 1.0)
         else:
-            # Fallback to whichever buffer is non-empty with normalization
-            chosen = mic_16k if mic_16k.size >= sys_16k.size else sys_16k
-            final_16k = normalize_speech_audio(chosen) if chosen.size > 0 else chosen
+            # Neither mic nor system audio exceeded the silence floor: return empty audio
+            # so Whisper doesn't hallucinate on +46 dB amplified noise floor.
+            final_16k = np.zeros(0, dtype=np.float32)
 
         logger.info(
             "Stopped dictation capture (duration=%.2fs, mic_samples=%d [peak=%.4f], sys_samples=%d [peak=%.4f])",

@@ -590,6 +590,52 @@ class HardwareProfiler:
         )
 
     @classmethod
+    def select_dictation_profile(
+        cls,
+        config: Any = None,
+        profile: Optional[HardwareProfile] = None,
+    ) -> Dict[str, Any]:
+        """Select hardware-adaptive Whisper dictation model & threads independently of post-call meeting ASR."""
+        prof = profile or cls.detect_profile()
+        free_vram = cls._query_free_vram_mb() if prof.cuda_available else None
+        if prof.ram_total_gb < 11.5 or (not prof.cuda_available and prof.cpu_threads <= 4):
+            threads = max(2, min(4, prof.cpu_threads - 1 if prof.cpu_threads > 2 else prof.cpu_threads))
+            return {
+                "tier_id": "tier1_minimum",
+                "model": "base",
+                "device": "cpu",
+                "compute_type": "int8",
+                "cpu_threads": threads,
+                "reason": f"Tier 1 CPU-safe dictation profile ({prof.ram_total_gb:.1f} GB RAM, {threads} threads)",
+            }
+        has_gpu = bool(
+            prof.ram_total_gb >= 15.0
+            and prof.cpu_threads >= 6
+            and prof.cuda_available
+            and free_vram is not None
+            and free_vram >= 2600
+        )
+        if has_gpu:
+            threads = max(4, min(8, prof.cpu_threads - 2))
+            return {
+                "tier_id": "tier3_performance",
+                "model": "large-v3-turbo",
+                "device": "cuda",
+                "compute_type": "int8",
+                "cpu_threads": threads,
+                "reason": f"Tier 3 CUDA GPU dictation profile ({free_vram} MB free VRAM)",
+            }
+        threads = max(4, min(6, prof.cpu_threads - 2 if prof.cpu_threads > 4 else prof.cpu_threads))
+        return {
+            "tier_id": "tier2_standard",
+            "model": "small",
+            "device": "cpu",
+            "compute_type": "int8",
+            "cpu_threads": threads,
+            "reason": f"Tier 2 standard CPU dictation profile ({threads} threads)",
+        }
+
+    @classmethod
     def run_hardware_diagnostics(
         cls,
         run_short_benchmark: bool = False,

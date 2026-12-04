@@ -163,6 +163,7 @@ class UsageMeteringEngine:
         self._local = threading.local()
         self._conn_registry_lock = threading.Lock()
         self._thread_conns: List[sqlite3.Connection] = []
+        self._thread_conn_owners: List[Tuple[threading.Thread, sqlite3.Connection]] = []
         self._mem_conn: Optional[sqlite3.Connection] = None
 
         if self._is_memory:
@@ -174,6 +175,7 @@ class UsageMeteringEngine:
             self._local.db_path = str(self.db_path)
             with self._conn_registry_lock:
                 self._thread_conns.append(init_con)
+                self._thread_conn_owners.append((threading.current_thread(), init_con))
 
         self._plan_code: str = "free"  # "free", "pro_monthly", "pro_annual"
         self._user_id: str = "default"
@@ -192,9 +194,31 @@ class UsageMeteringEngine:
         con.execute("PRAGMA temp_store=MEMORY;")
         return con
 
+    def _prune_dead_thread_conns(self) -> None:
+        dead: List[sqlite3.Connection] = []
+        with self._conn_registry_lock:
+            alive: List[Tuple[threading.Thread, sqlite3.Connection]] = []
+            for th, c in self._thread_conn_owners:
+                try:
+                    if th.is_alive():
+                        alive.append((th, c))
+                    else:
+                        dead.append(c)
+                        if c in self._thread_conns:
+                            self._thread_conns.remove(c)
+                except Exception:
+                    dead.append(c)
+            self._thread_conn_owners = alive
+        for c in dead:
+            try:
+                c.close()
+            except Exception:
+                pass
+
     def _get_thread_conn(self) -> sqlite3.Connection:
         if self._is_memory and self._mem_conn is not None:
             return self._mem_conn
+        self._prune_dead_thread_conns()
         con = getattr(self._local, "conn", None)
         bound = getattr(self._local, "db_path", None)
         if con is not None and bound == str(self.db_path):
@@ -209,12 +233,14 @@ class UsageMeteringEngine:
                 with self._conn_registry_lock:
                     if con in self._thread_conns:
                         self._thread_conns.remove(con)
+                    self._thread_conn_owners = [(th, c) for th, c in self._thread_conn_owners if c is not con]
                 con = None
         con = self._open_disk_connection(enable_wal=False)
         self._local.conn = con
         self._local.db_path = str(self.db_path)
         with self._conn_registry_lock:
             self._thread_conns.append(con)
+            self._thread_conn_owners.append((threading.current_thread(), con))
         return con
 
     def close(self) -> None:
@@ -229,6 +255,7 @@ class UsageMeteringEngine:
             with self._conn_registry_lock:
                 conns = list(self._thread_conns)
                 self._thread_conns.clear()
+                self._thread_conn_owners.clear()
             for con in conns:
                 try:
                     con.close()
@@ -304,6 +331,9 @@ class UsageMeteringEngine:
                     session_ref TEXT DEFAULT '',
                     is_synced INTEGER NOT NULL DEFAULT 0
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_usage_events_user_period_sync
+                    ON local_usage_events(user_id, period_id, is_synced, timestamp_utc);
             """)
 
     def set_user_context(self, user_id: str, plan_code: str = "free", email: Optional[str] = None) -> None:

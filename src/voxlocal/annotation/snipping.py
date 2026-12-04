@@ -10,7 +10,7 @@ import ctypes
 from ctypes import wintypes
 from typing import Optional
 
-from PyQt6.QtCore import QPoint, QRect, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QRect, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -29,15 +29,6 @@ from PyQt6.QtWidgets import QApplication, QWidget
 from voxlocal.core.logger import get_logger
 
 logger = get_logger("annotation.snipping")
-
-
-class RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", wintypes.LONG),
-        ("top", wintypes.LONG),
-        ("right", wintypes.LONG),
-        ("bottom", wintypes.LONG),
-    ]
 
 
 class SnippingOverlay(QWidget):
@@ -83,11 +74,32 @@ class SnippingOverlay(QWidget):
     @staticmethod
     def _grab_full_desktop() -> QPixmap:
         """Grabs the full virtual desktop across all connected monitors."""
+        screens = QApplication.screens()
         screen = QGuiApplication.primaryScreen()
         if not screen:
             return QPixmap(1920, 1080)
-        # Using winId=0 grabs all desktop windows
+        if screens and len(screens) > 1:
+            total = screens[0].geometry()
+            for s in screens[1:]:
+                total = total.united(s.geometry())
+            return screen.grabWindow(0, total.left(), total.top(), total.width(), total.height())
         return screen.grabWindow(0)
+
+    def _crop_logical_rect(self, logical_rect: QRect) -> Optional[QPixmap]:
+        """Crop a widget-local logical QRect from `_screen_pixmap`, honoring HiDPI devicePixelRatio."""
+        dpr = max(1.0, float(self._screen_pixmap.devicePixelRatio() or 1.0))
+        phys_rect = QRect(
+            int(round(logical_rect.left() * dpr)),
+            int(round(logical_rect.top() * dpr)),
+            int(round(logical_rect.width() * dpr)),
+            int(round(logical_rect.height() * dpr)),
+        )
+        bounded = phys_rect.intersected(self._screen_pixmap.rect())
+        if bounded.isValid() and bounded.width() >= 10 and bounded.height() >= 10:
+            cropped = self._screen_pixmap.copy(bounded)
+            cropped.setDevicePixelRatio(dpr)
+            return cropped
+        return None
 
     # ------------------------------------------------------------------
     # Mouse & Keyboard Handlers
@@ -100,10 +112,8 @@ class SnippingOverlay(QWidget):
                 self._is_dragging = True
                 self.update()
             elif self.mode == "window" and self._hover_win_rect:
-                # Capture highlighted window bounded to screen pixmap
-                win_crop_rect = self._hover_win_rect.intersected(self._screen_pixmap.rect())
-                if win_crop_rect.isValid() and win_crop_rect.width() > 10 and win_crop_rect.height() > 10:
-                    cropped = self._screen_pixmap.copy(win_crop_rect)
+                cropped = self._crop_logical_rect(self._hover_win_rect)
+                if cropped is not None:
                     self.snipped.emit(cropped)
                     self.close()
 
@@ -128,10 +138,8 @@ class SnippingOverlay(QWidget):
             if self._start_pt and self._current_pt:
                 sel_rect = QRect(self._start_pt, self._current_pt).normalized()
                 if sel_rect.width() >= 10 and sel_rect.height() >= 10:
-                    # Clip selection to bounds of full screen pixmap
-                    bounded_rect = sel_rect.intersected(self._screen_pixmap.rect())
-                    if bounded_rect.isValid() and bounded_rect.width() >= 10 and bounded_rect.height() >= 10:
-                        cropped = self._screen_pixmap.copy(bounded_rect)
+                    cropped = self._crop_logical_rect(sel_rect)
+                    if cropped is not None:
                         self.snipped.emit(cropped)
                         self.close()
                         return
@@ -149,40 +157,54 @@ class SnippingOverlay(QWidget):
 
     def _detect_window_at(self, pt: QPoint) -> None:
         user32 = ctypes.windll.user32
-        class POINT(ctypes.Structure):
-            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+        dwmapi = getattr(ctypes.windll, "dwmapi", None)
+        own_hwnd = int(self.winId())
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
         global_pt = self.mapToGlobal(pt)
-        p = POINT(global_pt.x(), global_pt.y())
-        hwnd = user32.WindowFromPoint(p)
-        if hwnd:
-            # Climb up to top level window
-            root_hwnd = user32.GetAncestor(hwnd, 2)  # GA_ROOT
-            if root_hwnd:
-                hwnd = root_hwnd
-            r = RECT()
-            dwmapi = getattr(ctypes.windll, "dwmapi", None)
+        gx_phys = int(round(global_pt.x() * dpr))
+        gy_phys = int(round(global_pt.y() * dpr))
+
+        found_rect: Optional[wintypes.RECT] = None
+        ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            nonlocal found_rect
+            if not hwnd or int(hwnd) == own_hwnd:
+                return True
+            if not user32.IsWindowVisible(wintypes.HWND(hwnd)) or user32.IsIconic(wintypes.HWND(hwnd)):
+                return True
+            r = wintypes.RECT()
             ok = False
             if dwmapi:
                 try:
-                    res = dwmapi.DwmGetWindowAttribute(
-                        wintypes.HWND(hwnd),
-                        wintypes.DWORD(9),  # DWMWA_EXTENDED_FRAME_BOUNDS
-                        ctypes.byref(r),
-                        ctypes.sizeof(r),
-                    )
-                    if res == 0:
+                    cloaked = ctypes.c_int(0)
+                    if dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), wintypes.DWORD(14), ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                        return True
+                    if dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), wintypes.DWORD(9), ctypes.byref(r), ctypes.sizeof(r)) == 0:
                         ok = True
                 except Exception:
                     ok = False
             if not ok:
-                user32.GetWindowRect(hwnd, ctypes.byref(r))
-
+                user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
             w = r.right - r.left
             h = r.bottom - r.top
-            if w > 30 and h > 30:
-                local_left = r.left - self.geometry().left()
-                local_top = r.top - self.geometry().top()
-                self._hover_win_rect = QRect(local_left, local_top, w, h)
+            if w > 30 and h > 30 and r.left <= gx_phys <= r.right and r.top <= gy_phys <= r.bottom:
+                found_rect = r
+                return False
+            return True
+
+        try:
+            user32.EnumWindows(ENUM_PROC(_enum_cb), 0)
+        except Exception:
+            found_rect = None
+
+        if found_rect is not None:
+            local_left = int(round(found_rect.left / dpr)) - self.geometry().left()
+            local_top = int(round(found_rect.top / dpr)) - self.geometry().top()
+            local_w = int(round((found_rect.right - found_rect.left) / dpr))
+            local_h = int(round((found_rect.bottom - found_rect.top) / dpr))
+            if local_w > 30 and local_h > 30:
+                self._hover_win_rect = QRect(local_left, local_top, local_w, local_h)
 
     # ------------------------------------------------------------------
     # Rendering
@@ -206,7 +228,7 @@ class SnippingOverlay(QWidget):
             if selected_rect and selected_rect.isValid():
                 # Cut out the selected region from the dark scrim so it is bright
                 cut_path = QPainterPath()
-                cut_path.addRect(selected_rect)
+                cut_path.addRect(QRectF(selected_rect))
                 scrim_path = full_path.subtracted(cut_path)
                 painter.fillPath(scrim_path, QBrush(QColor(0, 0, 0, 110)))
 

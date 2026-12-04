@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
 import os
 import secrets
@@ -360,14 +361,16 @@ class ZoomCalendarProvider(BaseCalendarProvider):
                     title = "Zoom Connected to VOX!"
                     body = "Your Zoom meetings are now synchronized with VOX. You may close this tab."
 
+                safe_title = html.escape(str(title))
+                safe_body = html.escape(str(body))
                 page = (
                     "<!doctype html><html><head><meta charset='utf-8'>"
-                    f"<title>{title}</title>"
+                    f"<title>{safe_title}</title>"
                     "<style>body{font-family:Segoe UI,Arial,sans-serif;background:#161513;color:#F5F2EC;"
                     "display:flex;align-items:center;justify-content:center;height:100vh;margin:0}"
                     ".card{background:#201E1B;border:1px solid #353028;border-radius:14px;padding:28px 34px;max-width:460px}"
                     "h2{margin:0 0 10px;font-weight:600}p{color:#B8B2A6;line-height:1.5;margin:0}</style></head>"
-                    f"<body><div class='card'><h2>{title}</h2><p>{body}</p></div>"
+                    f"<body><div class='card'><h2>{safe_title}</h2><p>{safe_body}</p></div>"
                     "<script>setTimeout(()=>window.close(), 1800);</script></body></html>"
                 ).encode("utf-8")
                 self.send_response(200)

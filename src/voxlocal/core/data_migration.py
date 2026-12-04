@@ -23,6 +23,14 @@ from pathlib import Path
 import shutil
 import sqlite3
 from typing import Any, Callable, Dict, Iterable, List, Optional
+import urllib.parse
+
+
+def _sqlite_ro_uri(db_path: Path) -> str:
+    """Build a percent-encoded SQLite read-only file: URI safe for paths with #, ?, %, or spaces."""
+    norm = str(Path(db_path).resolve()).replace("\\", "/")
+    encoded = urllib.parse.quote(norm, safe="/:")
+    return f"file:{encoded}?mode=ro"
 
 CORE_AUDIT_TABLES = (
     "meetings",
@@ -249,7 +257,7 @@ def migrate_legacy_install_data(
     try:
         # 1. Database backup, online clone, integrity/row verification & path rewriting
         if src_db.is_file() and not dst_db.is_file():
-            sconn = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
+            sconn = sqlite3.connect(_sqlite_ro_uri(src_db), uri=True)
             try:
                 src_integ = sconn.execute("PRAGMA integrity_check").fetchone()[0]
                 if src_integ != "ok":
@@ -296,7 +304,7 @@ def migrate_legacy_install_data(
                 f"{rewritten_paths} recording paths updated) -> {dst_db}"
             )
         elif dst_db.is_file():
-            dconn = sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True)
+            dconn = sqlite3.connect(_sqlite_ro_uri(dst_db), uri=True)
             try:
                 row_counts = _collect_table_counts(dconn)
             finally:
@@ -348,7 +356,7 @@ def migrate_legacy_install_data(
 
         # 5. Final DB sanity verify & commit completion marker BEFORE cleaning legacy_data
         if dst_db.is_file():
-            chk = sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True)
+            chk = sqlite3.connect(_sqlite_ro_uri(dst_db), uri=True)
             try:
                 if chk.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise RuntimeError("Post-migration final DB integrity verification failed")
@@ -372,9 +380,17 @@ def migrate_legacy_install_data(
         tmp_marker.write_text(json.dumps(marker_payload, indent=2), encoding="utf-8")
         os.replace(tmp_marker, marker)
 
-        # 6. Decouple legacy data folder from application binaries directory
-        shutil.rmtree(legacy_data, ignore_errors=False)
-        return {"migrated": True, **marker_payload}
+        # 6. Decouple legacy data folder from application binaries directory (tolerate AV/OS handle locks)
+        cleanup_warning = ""
+        try:
+            shutil.rmtree(legacy_data, ignore_errors=False)
+        except OSError as rm_exc:
+            cleanup_warning = str(rm_exc)
+            _log(f"Migration succeeded; deferred legacy folder cleanup due to lock: {rm_exc}")
+        res = {"migrated": True, **marker_payload}
+        if cleanup_warning:
+            res["cleanup_warning"] = cleanup_warning
+        return res
     except Exception as exc:
         staging_db.unlink(missing_ok=True)
         return {"migrated": False, "error": f"{type(exc).__name__}: {exc}"}

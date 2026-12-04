@@ -278,6 +278,8 @@ class PostCallSubprocessRunner:
         last_tick = time.monotonic()
 
         try:
+            if self._cancelled or (cancel_check and cancel_check()):
+                return []
             stdio_fh = open(stdio_log_path, "w", encoding="utf-8", errors="replace")
             self._proc = subprocess.Popen(
                 cmd,
@@ -362,10 +364,17 @@ class PostCallSubprocessRunner:
 
             _drain_progress()
 
+            if self._cancelled or (cancel_check and cancel_check()):
+                return []
+
             if checkpoint_path.exists():
                 try:
                     ck = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-                    self.last_checkpoint_segments = list(ck.get("segments") or [])
+                    ck_segs = list(ck.get("segments") or [])
+                    ck_segs.sort(key=lambda s: (float(s.get("start_time", 0.0)), float(s.get("end_time", 0.0))))
+                    for idx, s in enumerate(ck_segs):
+                        s["segment_index"] = idx
+                    self.last_checkpoint_segments = ck_segs
                 except Exception:
                     self.last_checkpoint_segments = []
 
@@ -373,7 +382,7 @@ class PostCallSubprocessRunner:
                 res = json.loads(result_path.read_text(encoding="utf-8"))
                 self.last_track_stats = dict(res.get("track_stats") or {})
                 self.last_diarization_stats = dict(res.get("diarization_stats") or {})
-                if res.get("cancelled"):
+                if res.get("cancelled") or self._cancelled:
                     return []
                 if res.get("ok"):
                     return list(res.get("segments") or [])
@@ -388,8 +397,16 @@ class PostCallSubprocessRunner:
                         "enabled": False,
                         "fallback_reason": f"Recovered ASR checkpoint after worker failure: {err_msg}",
                     }
+                    self.last_track_stats = {
+                        "pipeline": "post_call_checkpoint_recovery",
+                        "decoded_segments": len(self.last_checkpoint_segments),
+                        "diarization": self.last_diarization_stats,
+                    }
                     return list(self.last_checkpoint_segments)
                 raise RuntimeError(str(res.get("error") or "Post-call worker reported failure."))
+
+            if self._cancelled or (cancel_check and cancel_check()):
+                return []
 
             if self.last_checkpoint_segments and not self._cancelled:
                 logger.warning(
@@ -400,6 +417,11 @@ class PostCallSubprocessRunner:
                 self.last_diarization_stats = {
                     "enabled": False,
                     "fallback_reason": f"Recovered ASR checkpoint after unexpected exit (code={self._proc.returncode})",
+                }
+                self.last_track_stats = {
+                    "pipeline": "post_call_checkpoint_recovery",
+                    "decoded_segments": len(self.last_checkpoint_segments),
+                    "diarization": self.last_diarization_stats,
                 }
                 return list(self.last_checkpoint_segments)
 
@@ -426,4 +448,12 @@ class PostCallSubprocessRunner:
                     stdio_fh.close()
                 except Exception:
                     pass
+            # Retry IPC directory cleanup briefly on Windows in case subprocess file handles are closing
+            for _ in range(3):
+                try:
+                    if ipc_dir.exists():
+                        shutil.rmtree(ipc_dir, ignore_errors=False)
+                    break
+                except OSError:
+                    time.sleep(0.05)
             shutil.rmtree(ipc_dir, ignore_errors=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
@@ -712,9 +713,13 @@ class MainWindow(QMainWindow):
         self.navigate_to_workspace("notetaker")
         if hasattr(self.notetaker_page, "set_workspace_context"):
             self.notetaker_page.set_workspace_context("overall")
-        if sub_tab and hasattr(self.notetaker_page, "overall_view") and hasattr(self.notetaker_page.overall_view, "select_tab"):
+        if sub_tab and hasattr(self.notetaker_page, "overall_view"):
+            ov = self.notetaker_page.overall_view
             try:
-                self.notetaker_page.overall_view.select_tab(sub_tab)
+                if hasattr(ov, "set_subview"):
+                    ov.set_subview(sub_tab)
+                elif hasattr(ov, "select_tab"):
+                    ov.select_tab(sub_tab)
             except Exception:
                 pass
 
@@ -1795,17 +1800,6 @@ class MainWindow(QMainWindow):
             if timer is not None and timer.isActive():
                 timer.stop()
         nt = getattr(self, "notetaker_page", None)
-        if nt is not None and hasattr(nt, "teardown"):
-            try:
-                nt.teardown()
-            except Exception:
-                pass
-        sp = getattr(self, "settings_page", None)
-        if sp is not None and hasattr(sp, "teardown"):
-            try:
-                sp.teardown()
-            except Exception:
-                pass
         studio = getattr(nt, "studio", None) if nt is not None else None
         if studio is not None:
             tab_sum = getattr(studio, "tab_summary", None)
@@ -1821,6 +1815,18 @@ class MainWindow(QMainWindow):
                     if hasattr(tab_th, "_persist_thoughts"):
                         tab_th._persist_thoughts()
         if self._force_quit:
+            # Only tear down pages on real app quit — clicking X minimizes to tray and must keep pages live
+            if nt is not None and hasattr(nt, "teardown"):
+                try:
+                    nt.teardown()
+                except Exception:
+                    pass
+            sp = getattr(self, "settings_page", None)
+            if sp is not None and hasattr(sp, "teardown"):
+                try:
+                    sp.teardown()
+                except Exception:
+                    pass
             event.accept()
             return
         event.ignore()

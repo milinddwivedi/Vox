@@ -928,7 +928,6 @@ class VoxOnboardingWizard(QDialog):
             ("Bottom", "bottom"),
             ("Right", "right"),
             ("Left", "left"),
-            ("Top", "top"),
         ):
             self.combo_edge.addItem(label, val)
             ebtn = QPushButton(label)

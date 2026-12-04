@@ -165,7 +165,8 @@ class LocalDatabase:
         try:
             yield conn
         finally:
-            if getattr(conn, "in_transaction", False):
+            # Never roll back an active outer _connect() write transaction on this thread
+            if getattr(self._local, "write_depth", 0) == 0 and getattr(conn, "in_transaction", False):
                 with contextlib.suppress(Exception):
                     conn.rollback()
 
@@ -174,28 +175,35 @@ class LocalDatabase:
         """Serialized writer/general connection context using persistent thread-local WAL handles."""
         if self._is_memory and self._mem_conn is not None:
             with self._lock:
+                depth = int(getattr(self._local, "mem_write_depth", 0))
+                self._local.mem_write_depth = depth + 1
                 try:
                     yield self._mem_conn
                 except Exception:
-                    if getattr(self._mem_conn, "in_transaction", False):
+                    if depth == 0 and getattr(self._mem_conn, "in_transaction", False):
                         with contextlib.suppress(Exception):
                             self._mem_conn.rollback()
                     raise
+                finally:
+                    self._local.mem_write_depth = depth
             return
 
         with self._write_lock:
             conn = self._get_thread_conn()
+            depth = int(getattr(self._local, "write_depth", 0))
+            self._local.write_depth = depth + 1
             try:
                 yield conn
             except Exception:
-                if getattr(conn, "in_transaction", False):
+                if depth == 0 and getattr(conn, "in_transaction", False):
                     with contextlib.suppress(Exception):
                         conn.rollback()
                 raise
             else:
-                if getattr(conn, "in_transaction", False):
-                    with contextlib.suppress(Exception):
-                        conn.commit()
+                if depth == 0 and getattr(conn, "in_transaction", False):
+                    conn.commit()
+            finally:
+                self._local.write_depth = depth
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -661,7 +669,11 @@ class LocalDatabase:
                 "CREATE INDEX IF NOT EXISTS idx_meetings_status ON meetings(status);",
                 "CREATE INDEX IF NOT EXISTS idx_meetings_created_at ON meetings(created_at DESC);",
                 "CREATE INDEX IF NOT EXISTS idx_meetings_folder_id ON meetings(folder_id);",
+                "CREATE INDEX IF NOT EXISTS idx_meetings_calendar_event_id ON meetings(calendar_event_id);",
                 "CREATE INDEX IF NOT EXISTS idx_finalization_jobs_state ON finalization_jobs(state, updated_at);",
+                "CREATE INDEX IF NOT EXISTS idx_ask_vox_meeting_id ON ask_vox_messages(meeting_id);",
+                "CREATE INDEX IF NOT EXISTS idx_scratchpad_versions_note ON scratchpad_versions(note_id, created_at DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_dictation_history_created ON dictation_history(created_at DESC);",
             ]:
                 try:
                     conn.execute(idx_sql)
@@ -1311,6 +1323,7 @@ class LocalDatabase:
             return
         allowed = {
             "title",
+            "created_at",
             "ended_at",
             "duration_sec",
             "audio_path",
@@ -2279,9 +2292,15 @@ class LocalDatabase:
         prio_val = str(priority or "").strip().capitalize()
         if prio_val not in ("High", "Medium", "Low"):
             prio_val = ""
-        conf_val = str(confirmation_state or "confirmed").strip().lower()
-        if conf_val not in ("confirmed", "suggested", "needs_confirmation"):
-            conf_val = "confirmed"
+        conf_raw = str(confirmation_state or "confirmed").strip().lower()
+        conf_aliases = {
+            "confirmed": "confirmed",
+            "confirmed_commitment": "confirmed",
+            "suggested": "suggested",
+            "suggested_action": "suggested",
+            "needs_confirmation": "needs_confirmation",
+        }
+        conf_val = conf_aliases.get(conf_raw, "confirmed")
         otype_val = str(owner_type or "").strip().lower()
         if otype_val not in ("person", "team", "unassigned"):
             otype_val = "person" if owner_val else "unassigned"
@@ -2615,6 +2634,11 @@ class LocalDatabase:
 
     def delete_decision(self, decision_id: int) -> bool:
         with self._lock, self._connect() as conn:
+            # Break self-referencing supersedes_id links before deleting to avoid FK violation
+            conn.execute(
+                "UPDATE decisions SET supersedes_id = NULL WHERE supersedes_id = ?",
+                (decision_id,),
+            )
             cur = conn.execute("DELETE FROM decisions WHERE id = ?", (decision_id,))
             conn.commit()
             return cur.rowcount > 0
@@ -3820,15 +3844,46 @@ class LocalDatabase:
             if "notes" in categories:
                 removed["notes"] = conn.execute("DELETE FROM scratchpad_notes").rowcount
             if "meetings" in categories:
+                # Break self-referencing decision FKs and clean dependent memory/RAG tables cleanly
+                for cleanup_sql in (
+                    "UPDATE decisions SET supersedes_id = NULL",
+                    "DELETE FROM decisions",
+                    "DELETE FROM action_items",
+                    "DELETE FROM meeting_markers",
+                    "DELETE FROM risks_and_blockers",
+                    "DELETE FROM speaker_aliases",
+                    "DELETE FROM my_thoughts",
+                    "DELETE FROM ask_vox_messages",
+                    "DELETE FROM rag_chunks",
+                    "DELETE FROM rag_chunks_fts",
+                    "DELETE FROM knowledge_sources",
+                    "DELETE FROM knowledge_items",
+                    "DELETE FROM meeting_links",
+                    "DELETE FROM transcript_segments",
+                ):
+                    with contextlib.suppress(sqlite3.OperationalError):
+                        conn.execute(cleanup_sql)
                 removed["meetings"] = conn.execute("DELETE FROM meetings").rowcount
-                conn.execute("DELETE FROM transcript_segments")
+            screen_files_to_remove: List[Path] = []
             if "screen_recordings" in categories:
+                try:
+                    rows = conn.execute("SELECT file_path FROM screen_recordings").fetchall()
+                    for r in rows:
+                        fp = str(r["file_path"] or "").strip()
+                        if fp:
+                            screen_files_to_remove.append(Path(fp))
+                except sqlite3.OperationalError:
+                    pass
                 removed["screen_recordings"] = conn.execute("DELETE FROM screen_recordings").rowcount
             if "calendar" in categories or "calendar_events" in categories:
                 removed["calendar_events"] = conn.execute("DELETE FROM calendar_events").rowcount
                 removed["calendar_accounts"] = conn.execute("DELETE FROM calendar_accounts").rowcount
                 conn.execute("DELETE FROM calendar_credentials_vault")
             conn.commit()
+        for fp in screen_files_to_remove:
+            with contextlib.suppress(Exception):
+                if fp.is_file():
+                    fp.unlink(missing_ok=True)
         if "meetings" in categories and recordings_dir and recordings_dir.exists():
             for child in recordings_dir.iterdir():
                 try:
@@ -4948,6 +5003,7 @@ class LocalDatabase:
         self,
         query: str,
         meeting_id: Optional[int] = None,
+        meeting_ids: Optional[List[int]] = None,
         limit: int = 40,
     ) -> List[Dict[str, Any]]:
         tokens = [w for w in re.findall(r"[^\W_]{2,}", str(query or ""), re.UNICODE) if len(w) >= 2]
@@ -4971,6 +5027,25 @@ class LocalDatabase:
                         """,
                         (fts_query, int(meeting_id), int(limit)),
                     ).fetchall()
+                elif meeting_ids is not None:
+                    clean_ids = [int(mid) for mid in meeting_ids]
+                    if not clean_ids:
+                        return []
+                    placeholders = ",".join("?" for _ in clean_ids)
+                    rows = conn.execute(
+                        f"""
+                        SELECT rc.id AS chunk_id, rc.meeting_id, rc.start_time, rc.end_time,
+                               rc.speakers_json, rc.text, m.title AS meeting_title, m.created_at AS meeting_date,
+                               bm25(rag_chunks_fts) AS bm25_rank
+                        FROM rag_chunks_fts
+                        JOIN rag_chunks rc ON rc.id = rag_chunks_fts.chunk_id
+                        JOIN meetings m ON m.id = rc.meeting_id
+                        WHERE rag_chunks_fts MATCH ? AND rc.meeting_id IN ({placeholders})
+                        ORDER BY bm25_rank ASC
+                        LIMIT ?
+                        """,
+                        [fts_query, *clean_ids, int(limit)],
+                    ).fetchall()
                 else:
                     rows = conn.execute(
                         """
@@ -4991,7 +5066,11 @@ class LocalDatabase:
                 logger.debug("FTS5 search fallback (%s)", exc)
                 return []
 
-    def list_rag_chunks(self, meeting_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    def list_rag_chunks(
+        self,
+        meeting_id: Optional[int] = None,
+        meeting_ids: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
         with self._read_connect() as conn:
             if meeting_id is not None:
                 rows = conn.execute(
@@ -5003,6 +5082,21 @@ class LocalDatabase:
                     ORDER BY rc.chunk_index ASC
                     """,
                     (int(meeting_id),),
+                ).fetchall()
+            elif meeting_ids is not None:
+                clean_ids = [int(mid) for mid in meeting_ids]
+                if not clean_ids:
+                    return []
+                placeholders = ",".join("?" for _ in clean_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT rc.*, m.title AS meeting_title, m.created_at AS meeting_date
+                    FROM rag_chunks rc
+                    JOIN meetings m ON m.id = rc.meeting_id
+                    WHERE rc.meeting_id IN ({placeholders})
+                    ORDER BY rc.meeting_id DESC, rc.chunk_index ASC
+                    """,
+                    clean_ids,
                 ).fetchall()
             else:
                 rows = conn.execute(

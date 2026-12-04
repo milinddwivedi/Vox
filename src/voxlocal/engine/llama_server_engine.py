@@ -14,6 +14,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 from ctypes import wintypes
+import http.client
 import json
 import os
 import re
@@ -32,9 +33,86 @@ from voxlocal.engine.meeting_model_manager import resolve_llama_server_bin
 
 logger = get_logger("engine.llama_server")
 
+_JOB_OBJECT_HANDLE: Optional[int] = None
+_JOB_OBJECT_LOCK = threading.Lock()
+
+
+def _assign_process_to_kill_on_close_job(proc: subprocess.Popen) -> None:
+    """Bind child `llama-server.exe` to a Windows Job Object with KILL_ON_JOB_CLOSE so
+    an unexpected crash/kill of VOX never strands a multi-GB orphan server process."""
+    global _JOB_OBJECT_HANDLE
+    if os.name != "nt" or proc is None or not getattr(proc, "_handle", None):
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        with _JOB_OBJECT_LOCK:
+            if _JOB_OBJECT_HANDLE is None:
+                kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+                kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+                kernel32.SetInformationJobObject.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_int,
+                    wintypes.LPVOID,
+                    wintypes.DWORD,
+                ]
+                kernel32.SetInformationJobObject.restype = wintypes.BOOL
+                kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+                kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+                hjob = kernel32.CreateJobObjectW(None, None)
+                if hjob:
+                    class _IO_COUNTERS(ctypes.Structure):
+                        _fields_ = [(n, ctypes.c_ulonglong) for n in (
+                            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+                        )]
+
+                    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                        _fields_ = [
+                            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                            ("PerJobUserTimeLimit", ctypes.c_longlong),
+                            ("LimitFlags", wintypes.DWORD),
+                            ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t),
+                            ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t),
+                            ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD),
+                        ]
+
+                    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                        _fields_ = [
+                            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                            ("IoInfo", _IO_COUNTERS),
+                            ("ProcessMemoryLimit", ctypes.c_size_t),
+                            ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                            ("PeakJobMemoryUsed", ctypes.c_size_t),
+                        ]
+
+                    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+                    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    if kernel32.SetInformationJobObject(
+                        wintypes.HANDLE(hjob), 9, ctypes.byref(info), ctypes.sizeof(info)
+                    ):
+                        _JOB_OBJECT_HANDLE = int(hjob)
+            if _JOB_OBJECT_HANDLE:
+                kernel32.AssignProcessToJobObject(
+                    wintypes.HANDLE(_JOB_OBJECT_HANDLE), wintypes.HANDLE(int(proc._handle))
+                )
+    except Exception:
+        pass
+
 
 def _strip_think_blocks(text: str) -> str:
-    s = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL)
+    """Strip closed, unclosed, case-variant, and orphan </think> reasoning blocks."""
+    s = str(text or "")
+    s = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL | re.IGNORECASE)
+    # Handle truncated unclosed <think>...
+    s = re.sub(r"<think>.*$", "", s, flags=re.DOTALL | re.IGNORECASE)
+    # Handle orphan leading reasoning ending with </think>
+    if re.search(r"</think>", s, flags=re.IGNORECASE):
+        s = re.split(r"</think>", s, flags=re.IGNORECASE)[-1]
     return s.strip()
 
 
@@ -80,6 +158,8 @@ class LlamaServerManager:
         self._shutting_down: bool = False
         self._active_requests: int = 0
         self._active_stream_resp: Optional[Any] = None
+        self._active_stream_conn: Optional[http.client.HTTPConnection] = None
+        self._vulkan_runtime_failed: bool = False
 
         atexit.register(self.stop)
 
@@ -183,9 +263,55 @@ class LlamaServerManager:
             )
             if res.returncode == 0 and res.stdout.strip():
                 vals = [int(ln.strip()) for ln in res.stdout.strip().splitlines() if ln.strip().isdigit()]
-                return max(vals) if vals else None
+                if vals:
+                    return max(vals)
         except Exception:
             pass
+        # Non-NVIDIA discrete GPU fallback (AMD Radeon / Intel Arc Vulkan adapters via Windows display registry)
+        if os.name == "nt":
+            try:
+                import winreg
+
+                best_mb = 0
+                base_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_key) as root:
+                    for idx in range(16):
+                        try:
+                            sub_name = winreg.EnumKey(root, idx)
+                        except OSError:
+                            break
+                        if not sub_name.isdigit():
+                            continue
+                        try:
+                            with winreg.OpenKey(root, sub_name) as sk:
+                                desc = ""
+                                try:
+                                    desc = str(winreg.QueryValueEx(sk, "DriverDesc")[0] or "").lower()
+                                except OSError:
+                                    pass
+                                # Skip pure integrated/virtual display adapters
+                                if any(ig in desc for ig in ("microsoft basic", "virtual", "uhd graphics", "hd graphics", "iris")):
+                                    continue
+                                qw = None
+                                try:
+                                    qw, _ = winreg.QueryValueEx(sk, "HardwareInformation.qwMemorySize")
+                                except OSError:
+                                    try:
+                                        qw, _ = winreg.QueryValueEx(sk, "HardwareInformation.MemorySize")
+                                    except OSError:
+                                        pass
+                                if isinstance(qw, bytes):
+                                    qw = int.from_bytes(qw, "little", signed=False)
+                                if isinstance(qw, int) and qw >= 2 * 1024 * 1024 * 1024:
+                                    # Conservative 75% usable estimate since total adapter RAM != free VRAM
+                                    est_mb = int((qw // (1024 * 1024)) * 0.75)
+                                    best_mb = max(best_mb, est_mb)
+                        except OSError:
+                            continue
+                if best_mb > 0:
+                    return best_mb
+            except Exception:
+                pass
         return None
 
     @staticmethod
@@ -293,6 +419,7 @@ class LlamaServerManager:
                 env=env,
                 creationflags=creationflags,
             )
+            _assign_process_to_kill_on_close_job(proc)
         except Exception as exc:
             if self._log_file_handle is not None:
                 try:
@@ -306,6 +433,12 @@ class LlamaServerManager:
         health_url = f"http://127.0.0.1:{port}/health"
         while time.monotonic() < deadline:
             if proc.poll() is not None:
+                if self._log_file_handle is not None:
+                    try:
+                        self._log_file_handle.close()
+                    except Exception:
+                        pass
+                    self._log_file_handle = None
                 return False, f"llama-server ({variant}) exited immediately with code {proc.returncode}"
             try:
                 with urllib.request.urlopen(health_url, timeout=1.5) as resp:
@@ -326,6 +459,12 @@ class LlamaServerManager:
             proc.wait(timeout=2.0)
         except Exception:
             proc.kill()
+        if self._log_file_handle is not None:
+            try:
+                self._log_file_handle.close()
+            except Exception:
+                pass
+            self._log_file_handle = None
         return False, f"llama-server ({variant}) health-check timed out after 45s"
 
     def ensure_started(self) -> bool:
@@ -347,7 +486,12 @@ class LlamaServerManager:
             self._pending_ngl = 99
             self._pending_ctx = None
             is_large = self._is_large_tier_model()
-            want_gpu = self.requested_device in ("auto", "gpu", "vulkan", "cuda")
+            want_gpu = (
+                self.requested_device in ("auto", "gpu", "vulkan", "cuda")
+                and not self._vulkan_runtime_failed
+            )
+            if self._vulkan_runtime_failed and self.requested_device != "cpu":
+                self._fallback_reason = "Previous Vulkan GPU runtime OOM/error detected; running safely on CPU."
             if want_gpu and self.requested_device == "auto":
                 free_mb = self._get_free_vram_mb()
                 min_vram_full = 6400 if is_large else 3800
@@ -441,13 +585,20 @@ class LlamaServerManager:
                 self._log_file_handle = None
 
     def cancel_active_stream(self) -> None:
-        """Close any active streaming HTTP response so llama-server aborts immediately."""
+        """Close any active streaming HTTP connection/response so llama-server aborts immediately even during prefill."""
         with self._lock:
             resp = self._active_stream_resp
             self._active_stream_resp = None
+            conn = self._active_stream_conn
+            self._active_stream_conn = None
         if resp is not None:
             try:
                 resp.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
             except Exception:
                 pass
 
@@ -599,6 +750,13 @@ class LlamaServerManager:
                         payload["response_format"] = {"type": "json_object"}
                         logger.warning("%s", schema_fallback_reason)
                         continue
+                    # Never kill a healthy server on HTTP 4xx client/context-size errors
+                    if 400 <= int(getattr(exc, "code", 0) or 0) < 500:
+                        return None
+                    if self._active_device == "vulkan_gpu" and any(
+                        tok in low_err for tok in ("vulkan", "vk::", "out of memory", "oom", "device lost")
+                    ):
+                        self._vulkan_runtime_failed = True
                     self.stop()
                     if not self.ensure_started():
                         return None
@@ -608,6 +766,8 @@ class LlamaServerManager:
                 self._last_error = str(exc)
                 logger.warning("llama-server chat error (attempt %d): %s", attempt, exc)
                 if attempt == 1:
+                    if self._active_device == "vulkan_gpu" and (self._proc is None or self._proc.poll() is not None):
+                        self._vulkan_runtime_failed = True
                     self.stop()
                     if not self.ensure_started():
                         return None
@@ -650,33 +810,51 @@ class LlamaServerManager:
         eff_timeout = max(int(timeout_sec), 900) if self._active_device == "cpu" else int(timeout_sec)
         with self._lock:
             self._active_requests += 1
+        conn: Optional[http.client.HTTPConnection] = None
         try:
             resp = None
             for attempt in (1, 2):
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
+                if cancel_check and cancel_check():
+                    return
+                body_bytes = json.dumps(payload).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=eff_timeout)
+                with self._lock:
+                    self._active_stream_conn = conn
                 try:
-                    resp = urllib.request.urlopen(req, timeout=eff_timeout)
-                    break
-                except urllib.error.HTTPError as exc:
-                    err_body = ""
-                    try:
-                        err_body = exc.read().decode("utf-8", errors="ignore")[:300]
-                    except Exception:
-                        pass
+                    conn.request(
+                        "POST",
+                        "/v1/chat/completions",
+                        body=body_bytes,
+                        headers={"Content-Type": "application/json"},
+                    )
+                    http_resp = conn.getresponse()
+                    if http_resp.status == 200:
+                        resp = http_resp
+                        break
+                    err_body = http_resp.read(300).decode("utf-8", errors="ignore")
+                    conn.close()
+                    conn = None
                     if attempt == 1 and "chat_template_kwargs" in err_body and "chat_template_kwargs" in payload:
                         payload.pop("chat_template_kwargs", None)
                         continue
+                    raise urllib.error.HTTPError(url, http_resp.status, err_body, {}, None)
+                except urllib.error.HTTPError:
+                    raise
+                except Exception:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                    if cancel_check and cancel_check():
+                        return
                     raise
             if resp is None:
                 return
             with self._lock:
                 self._active_stream_resp = resp
-            with resp:
+            try:
                 pending_buf = ""
                 open_tag = "<think>"
                 close_tag = "</think>"
@@ -741,6 +919,16 @@ class LlamaServerManager:
                 if pending_buf and not in_think:
                     self._last_used_mono = time.monotonic()
                     yield pending_buf
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
         except Exception as exc:
             was_cancelled = self._shutting_down or bool(cancel_check and cancel_check())
             if not was_cancelled:
@@ -750,6 +938,8 @@ class LlamaServerManager:
             with self._lock:
                 if self._active_stream_resp is resp:
                     self._active_stream_resp = None
+                if self._active_stream_conn is conn:
+                    self._active_stream_conn = None
                 if self._active_requests > 0:
                     self._active_requests -= 1
                 self._last_used_mono = time.monotonic()

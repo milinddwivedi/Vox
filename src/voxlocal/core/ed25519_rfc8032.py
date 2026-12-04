@@ -96,13 +96,23 @@ def _to_affine(P: Tuple[int, int, int, int]) -> Tuple[int, int]:
 
 
 def _decodepoint(s: bytes) -> Tuple[int, int, int, int]:
-    """Decodes 32-byte representation into extended projective point."""
+    """Decodes 32-byte representation into extended projective point with strict RFC 8032 validation."""
     if len(s) != 32:
         raise ValueError("Invalid point length")
     y = int.from_bytes(s, "little") & ((1 << 255) - 1)
+    if y >= q:
+        raise ValueError("Point y-coordinate out of field range")
+    xx = ((y * y - 1) * _inv(d * y * y + 1)) % q
     x = _xrecover(y)
-    if (x & 1) != ((s[31] >> 7) & 1):
-        x = q - x
+    if (x * x - xx) % q != 0:
+        raise ValueError("Encoded point is not on the Ed25519 curve")
+    sign = (s[31] >> 7) & 1
+    if x == 0 and sign == 1:
+        raise ValueError("Non-canonical negative zero x-coordinate")
+    if (x & 1) != sign:
+        x = (q - x) % q
+    if (-x * x + y * y - 1 - d * x * x * y * y) % q != 0:
+        raise ValueError("Decoded point failed Edwards curve equation")
     return (x, y, 1, (x * y) % q)
 
 

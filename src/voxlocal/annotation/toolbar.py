@@ -11,7 +11,7 @@ import os
 import sys
 from typing import Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QColor,
@@ -51,14 +51,17 @@ class DragGripWidget(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(148, 163, 184, 160))  # Slate 400
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(148, 163, 184, 160))  # Slate 400
 
-        # Draw 2 columns of 3 grip dots
-        for col in (3, 9):
-            for row in (6, 14, 22):
-                painter.drawEllipse(col, row, 2.5, 2.5)
+            # Draw 2 columns of 3 grip dots
+            for col in (3.0, 9.0):
+                for row in (6.0, 14.0, 22.0):
+                    painter.drawEllipse(QRectF(col, row, 2.5, 2.5))
+        finally:
+            painter.end()
 
 
 class ToolButton(QPushButton):

@@ -235,8 +235,10 @@ def suppress_mic_echo_bleed(
 
     kept_chunks: List[Dict[str, Any]] = []
     suppressed = 0
-    pad_before = int(0.15 * SR)
-    pad_after = int(0.35 * SR)
+    # Causal acoustic echo delay: audio leaves speakers (sys_audio) BEFORE reaching the mic,
+    # so search further BEFORE s_idx in sys_audio (0.35s before, 0.15s after).
+    pad_before = int(0.35 * SR)
+    pad_after = int(0.15 * SR)
 
     for ch in mic_chunks:
         s_idx = int(ch["start_sample"])
@@ -247,7 +249,10 @@ def suppress_mic_echo_bleed(
         sys_sl = sys_audio[sys_s:sys_e]
 
         is_bleed = False
-        if mic_sl.size >= int(0.15 * SR) and sys_sl.size >= mic_sl.size + 160:
+        if mic_sl.size >= int(0.15 * SR) and sys_sl.size > 0:
+            # Zero-pad sys_sl near EOF so trailing acoustic bleed still aligns cleanly
+            if sys_sl.size < mic_sl.size + 160:
+                sys_sl = np.pad(sys_sl, (0, (mic_sl.size + 160) - sys_sl.size), mode="constant")
             # Evaluate RMS on direct aligned overlap inside system track
             ov_s = min(s_idx, sys_audio.size)
             ov_e = min(e_idx, sys_audio.size)
@@ -257,7 +262,23 @@ def suppress_mic_echo_bleed(
             if sys_rms >= 0.003 and mic_rms > 0.0:
                 xcorr = _max_normalized_xcorr(mic_sl, sys_sl)
                 if (xcorr >= xcorr_threshold and mic_rms <= 1.8 * sys_rms) or (xcorr >= 0.45 and mic_rms <= 2.4 * sys_rms):
-                    is_bleed = True
+                    # Sub-window double-talk preservation: if any 0.4s sub-window has strong near-end speech
+                    # without strong bleed correlation, keep the chunk!
+                    has_double_talk = False
+                    if mic_sl.size >= int(0.8 * SR):
+                        sub_n = int(0.4 * SR)
+                        for off in range(0, mic_sl.size - sub_n + 1, sub_n):
+                            m_sub = mic_sl[off : off + sub_n]
+                            s_off_s = max(0, (s_idx + off) - pad_before)
+                            s_off_e = min(sys_audio.size, (s_idx + off + sub_n) + pad_after)
+                            s_sub = sys_audio[s_off_s:s_off_e]
+                            m_sub_rms = float(np.sqrt(np.mean(np.square(m_sub))))
+                            s_sub_rms = float(np.sqrt(np.mean(np.square(s_sub)))) if s_sub.size else 0.0
+                            if m_sub_rms >= 0.015 and (s_sub_rms < 0.002 or m_sub_rms > 2.5 * s_sub_rms):
+                                has_double_talk = True
+                                break
+                    if not has_double_talk:
+                        is_bleed = True
 
         if is_bleed:
             suppressed += 1
@@ -339,10 +360,10 @@ def apply_meeting_glossary(
                 seen_low.add(al_s.lower())
 
     corrected = immutable_raw
-    # Sort longest spoken phrase first to avoid partial collisions
+    # Sort longest spoken phrase first to avoid partial collisions; use lambda to escape backslashes
     for sp, rep in sorted(rules, key=lambda r: -len(r[0])):
         pat = re.compile(rf"(?<!\w){re.escape(sp)}(?!\w)", re.IGNORECASE)
-        corrected = pat.sub(rep, corrected)
+        corrected = pat.sub(lambda _m, r=rep: r, corrected)
 
     corrected = re.sub(r"\s+", " ", corrected).strip()
     return immutable_raw, corrected
@@ -374,20 +395,28 @@ def consolidate_diarization_turns(
         major = {top_s}
 
     if len(major) < len(dur_by_spk):
-        for idx, t in enumerate(turns):
+        # Snapshot immutable major turns BEFORE mutating micro-cluster labels so reassigned
+        # micro-clusters never cascade into false nearest neighbors, and use interval-edge distance!
+        major_turns = [
+            (float(cand["start_sec"]), float(cand["end_sec"]), str(cand["speaker"]))
+            for cand in turns
+            if str(cand["speaker"]) in major
+        ]
+        for t in turns:
             spk = str(t["speaker"])
             if spk in major:
                 continue
-            mid_t = 0.5 * (float(t["start_sec"]) + float(t["end_sec"]))
+            ts, te = float(t["start_sec"]), float(t["end_sec"])
             best_spk = None
             best_gap = 1e12
-            # Search nearest major turn temporally
-            for j, cand in enumerate(turns):
-                cspk = str(cand["speaker"])
-                if cspk not in major:
-                    continue
-                cmid = 0.5 * (float(cand["start_sec"]) + float(cand["end_sec"]))
-                gap = abs(cmid - mid_t)
+            for cs, ce, cspk in major_turns:
+                # Exact interval-edge distance (0.0 if overlapping)
+                if te < cs:
+                    gap = cs - te
+                elif ts > ce:
+                    gap = ts - ce
+                else:
+                    gap = 0.0
                 if gap < best_gap:
                     best_gap = gap
                     best_spk = cspk
@@ -515,8 +544,11 @@ class PostCallEnglishASRPipeline:
 
     def _transcribe_chunk(self, audio_f32: np.ndarray) -> str:
         rec = self._ensure_asr_loaded()
+        clean_f32 = np.asarray(audio_f32, dtype=np.float32)
+        if not np.all(np.isfinite(clean_f32)):
+            clean_f32 = np.nan_to_num(clean_f32, nan=0.0, posinf=1.0, neginf=-1.0)
         st = rec.create_stream()
-        st.accept_waveform(SR, audio_f32.astype(np.float32))
+        st.accept_waveform(SR, clean_f32)
         rec.decode_stream(st)
         raw = _strip_cohere_special_tokens(getattr(st.result, "text", "") or "")
         return raw
@@ -745,7 +777,18 @@ class PostCallEnglishASRPipeline:
 
         if asr_checkpoint_callback is not None and raw_segments:
             try:
-                asr_checkpoint_callback(raw_segments)
+                # Save chronologically sorted, indexed, alias-mapped segments so checkpoint recovery is clean
+                ck_aliases = dict(speaker_aliases or {})
+                ck_segs = sorted(
+                    [
+                        dict(s, speaker=ck_aliases.get(str(s.get("speaker", "")), str(s.get("speaker", ""))))
+                        for s in raw_segments
+                    ],
+                    key=lambda s: (float(s["start_time"]), float(s["end_time"])),
+                )
+                for ck_i, ck_s in enumerate(ck_segs):
+                    ck_s["segment_index"] = ck_i
+                asr_checkpoint_callback(ck_segs)
             except Exception as ck_exc:
                 logger.debug("ASR checkpoint callback skipped: %s", ck_exc)
 
@@ -777,7 +820,13 @@ class PostCallEnglishASRPipeline:
                         default_speaker=remote_speaker_label or "Speaker 1",
                     )
                     # If 1 remote speaker & caller passed an explicit person name (1-on-1 call), keep explicit name
-                    if diar_stats.get("num_clusters_final", 0) == 1 and remote_speaker_label and remote_speaker_label != "Speaker 1":
+                    # ONLY when the user hasn't already defined a custom speaker_alias for this cluster.
+                    if (
+                        diar_stats.get("num_clusters_final", 0) == 1
+                        and spk not in aliases
+                        and remote_speaker_label
+                        and remote_speaker_label != "Speaker 1"
+                    ):
                         spk = remote_speaker_label
                 else:
                     spk = remote_speaker_label or "Speaker 1"

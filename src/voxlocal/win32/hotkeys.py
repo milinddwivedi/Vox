@@ -121,17 +121,20 @@ def normalize_vk(vk: int) -> int:
 
 
 def parse_hotkey_string(hotkey_str: str) -> Set[int]:
-    """Parse a human-readable hotkey like 'ctrl+shift+space' into a set of canonical VK codes."""
+    """Parse a human-readable hotkey like 'ctrl+shift+space' into a set of canonical VK codes.
+    Rejects strings containing unknown tokens rather than silently shrinking them to a bare modifier.
+    """
     if not hotkey_str or not hotkey_str.strip():
         return set()
-    parts = [p.strip().lower() for p in hotkey_str.replace(" ", "").split("+") if p.strip()]
-    # Special case if 'space' was stripped by replace(" ", "") when written as 'ctrl + shift + space'
     raw_parts = [p.strip().lower() for p in hotkey_str.split("+") if p.strip()]
+    if not raw_parts:
+        return set()
     vks: Set[int] = set()
     for part in raw_parts:
         vk = VK_MAP.get(part)
-        if vk is not None:
-            vks.add(normalize_vk(vk))
+        if vk is None:
+            return set()
+        vks.add(normalize_vk(vk))
     return vks
 
 
@@ -190,8 +193,10 @@ class GlobalHotkeyManager:
 
         self._dictation_latch: bool = False
         self._ptt_active: bool = False
+        self._hybrid_was_active_on_press: bool = False
         self._meeting_latch: bool = False
         self._utility_latches: Dict[str, bool] = {}
+        self._mode_latches: Dict[int, bool] = {}
 
         # Tap timing for double/triple tap detection on PTT chord
         self._ptt_press_time: float = 0.0
@@ -264,8 +269,10 @@ class GlobalHotkeyManager:
             self._pressed_vks.clear()
             self._dictation_latch = False
             self._ptt_active = False
+            self._hybrid_was_active_on_press = False
             self._meeting_latch = False
             self._utility_latches.clear()
+            self._mode_latches.clear()
             self._ptt_tap_timestamps.clear()
 
             logger.info(
@@ -426,7 +433,7 @@ class GlobalHotkeyManager:
             if self._utility_latches.get(key_name) and not chord.issubset(self._pressed_vks):
                 self._utility_latches[key_name] = False
 
-    def _handle_key_event(self, vk: int, is_down: bool, is_up: bool) -> None:
+    def _handle_key_event(self, vk: int, is_down: bool, is_up: bool) -> bool:
         with self._lock:
             # Physical watchdog: if PTT was active, verify keys are still physically down
             if self._ptt_active:
@@ -445,17 +452,22 @@ class GlobalHotkeyManager:
                 if was_ptt_down and vk not in self._ptt_vks:
                     self._ptt_had_other_key = True
 
-                # Esc cancels active dictation cleanly without hijacking idle apps
+                # Esc cancels active dictation cleanly and swallows Esc so target modals stay open
                 if vk == 0x1B:
                     is_active_now = self._ptt_active or bool(self.is_dictation_active_fn and self.is_dictation_active_fn())
                     if is_active_now and self.on_cancel_dictation:
                         self._ptt_active = False
                         threading.Thread(target=self.on_cancel_dictation, daemon=True).start()
-                        return
+                        return True
 
                 if self._enable_voice_typing_hotkey:
                     ptt_now_down = bool(self._ptt_vks and self._ptt_vks.issubset(self._pressed_vks))
                     dict_now_down = bool(self._dictation_vks and self._dictation_vks.issubset(self._pressed_vks))
+
+                    # Always timestamp PTT chord press across ALL modes so double/triple-tap works in toggle mode too
+                    if ptt_now_down and not was_ptt_down:
+                        self._ptt_press_time = time.monotonic()
+                        self._ptt_had_other_key = False
 
                     if self._dictation_mode == "toggle":
                         # Toggle Mode: Pressing either the configured dictation key or PTT key switches dictation on/off
@@ -481,8 +493,10 @@ class GlobalHotkeyManager:
                             self._ptt_press_time = time.monotonic()
                             self._ptt_had_other_key = False
                             if not self._ptt_active:
+                                was_running = bool(self.is_dictation_active_fn and self.is_dictation_active_fn())
+                                self._hybrid_was_active_on_press = was_running
                                 self._ptt_active = True
-                                if self.on_ptt_start:
+                                if not was_running and self.on_ptt_start:
                                     threading.Thread(target=self.on_ptt_start, daemon=True).start()
 
                 # Meeting Recording Toggle
@@ -495,7 +509,7 @@ class GlobalHotkeyManager:
                 # Secondary utility shortcuts (Scratchpad, Transform, Paste Last, Copy Last)
                 self._fire_utility_shortcuts_down()
 
-                # Mode switching shortcuts (Win+F1 through Win+F5)
+                # Mode switching shortcuts (Win+F1 through Win+F5), latched against key-repeat floods
                 is_win_down = (0x5B in self._pressed_vks) or self._is_vk_physically_down(0x5B)
                 if is_win_down and self.on_mode_switch:
                     mode_map = {
@@ -505,7 +519,8 @@ class GlobalHotkeyManager:
                         0x73: "structured",
                         0x74: "email",
                     }
-                    if vk in mode_map:
+                    if vk in mode_map and not self._mode_latches.get(vk, False):
+                        self._mode_latches[vk] = True
                         threading.Thread(target=self.on_mode_switch, args=(mode_map[vk],), daemon=True).start()
 
             elif is_up:
@@ -513,20 +528,31 @@ class GlobalHotkeyManager:
                 self._pressed_vks.discard(vk)
                 still_ptt_down = bool(self._ptt_vks and self._ptt_vks.issubset(self._pressed_vks))
 
+                if vk in self._mode_latches:
+                    self._mode_latches[vk] = False
+                if vk == 0x5B:
+                    self._mode_latches.clear()
+
+                multi_tap_consumed = False
+                now = time.monotonic()
+                hold_dur = (now - self._ptt_press_time) if self._ptt_press_time > 0.0 else 999.0
+
                 # Detect crisp double-tap / triple-tap on PTT chord
                 if self._enable_voice_typing_hotkey and was_ptt_down and not still_ptt_down and not self._ptt_had_other_key:
-                    now = time.monotonic()
-                    hold_dur = now - self._ptt_press_time
                     if hold_dur <= 0.35:
                         self._ptt_tap_timestamps = [t for t in self._ptt_tap_timestamps if (now - t) <= 0.65]
                         self._ptt_tap_timestamps.append(now)
                         if self._notetaker_triple_tap and len(self._ptt_tap_timestamps) >= 3:
                             self._ptt_tap_timestamps.clear()
+                            multi_tap_consumed = True
+                            self._ptt_active = False
                             if self.on_meeting_toggle:
                                 threading.Thread(target=self.on_meeting_toggle, daemon=True).start()
                         elif self._hands_free_double_tap and len(self._ptt_tap_timestamps) >= 2:
                             if not self._notetaker_triple_tap:
                                 self._ptt_tap_timestamps.clear()
+                            multi_tap_consumed = True
+                            self._ptt_active = False
                             cb = self.on_hands_free_toggle or self.on_dictation_toggle
                             if cb:
                                 threading.Thread(target=cb, daemon=True).start()
@@ -539,13 +565,21 @@ class GlobalHotkeyManager:
 
                 self._release_utility_latches()
 
-                if self._ptt_active:
+                if self._ptt_active and not multi_tap_consumed:
                     chord1 = self._ptt_vks and self._ptt_vks.issubset(self._pressed_vks)
                     chord2 = (self._dictation_mode in ("push_to_talk", "hybrid")) and bool(self._dictation_vks and self._dictation_vks.issubset(self._pressed_vks))
                     if not chord1 and not chord2:
                         self._ptt_active = False
-                        if self.on_ptt_stop:
-                            threading.Thread(target=self.on_ptt_stop, daemon=True).start()
+                        if self._dictation_mode == "hybrid" and hold_dur <= 0.35 and not self._ptt_had_other_key:
+                            # Quick tap in hybrid mode toggles dictation on/off instead of stopping immediately
+                            if self._hybrid_was_active_on_press:
+                                if self.on_ptt_stop:
+                                    threading.Thread(target=self.on_ptt_stop, daemon=True).start()
+                            # Otherwise leave the newly started dictation active until next tap
+                        else:
+                            if self.on_ptt_stop:
+                                threading.Thread(target=self.on_ptt_stop, daemon=True).start()
+                        self._hybrid_was_active_on_press = False
 
             is_standalone_ptt = bool(
                 self._enable_voice_typing_hotkey

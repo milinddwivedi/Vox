@@ -365,8 +365,8 @@ class ScreenRecorder:
                     win_rect = (r.left, r.top, w, h)
 
             if win_rect:
-                self._capture_x = max(0, win_rect[0])
-                self._capture_y = max(0, win_rect[1])
+                self._capture_x = int(win_rect[0])
+                self._capture_y = int(win_rect[1])
                 self._width = win_rect[2]
                 self._height = win_rect[3]
                 self._is_window_capture = True
@@ -376,6 +376,10 @@ class ScreenRecorder:
                 self._width = int(user32.GetSystemMetrics(0))
                 self._height = int(user32.GetSystemMetrics(1))
                 self._is_window_capture = False
+
+            # Preserve native source dimensions BEFORE output scaling so StretchBlt downscales instead of cropping
+            self._src_width = max(128, int(self._width))
+            self._src_height = max(128, int(self._height))
 
             # Resolution scaling if requested (e.g., 1080p, 720p)
             res_lower = (resolution or "native").lower()
@@ -642,8 +646,8 @@ class ScreenRecorder:
                 # Dynamically track window origin & bounds if capturing specific call window
                 cur_x = self._capture_x
                 cur_y = self._capture_y
-                src_w = self._width
-                src_h = self._height
+                src_w = int(getattr(self, "_src_width", self._width) or self._width)
+                src_h = int(getattr(self, "_src_height", self._height) or self._height)
 
                 if self._is_window_capture and self.target_hwnd and user32.IsWindow(self.target_hwnd):
                     r = RECT()
@@ -691,14 +695,17 @@ class ScreenRecorder:
                     gdi32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR
                     gdi32.StretchBlt(hdc_mem, 0, 0, self._width, self._height, hdc_screen, cur_x, cur_y, src_w, src_h, SRCCOPY)
 
+                scale_w = float(self._width) / float(max(1, src_w)) if src_w != self._width else 1.0
+                scale_h = float(self._height) / float(max(1, src_h)) if src_h != self._height else 1.0
+
                 # 2. Render Animated Click Ripples (fading expanding circular waves)
-                self._render_ripples(hdc_mem, now, offset_x=cur_x, offset_y=cur_y)
+                self._render_ripples(hdc_mem, now, offset_x=cur_x, offset_y=cur_y, scale_x=scale_w, scale_y=scale_h)
 
                 # 3. Render Animated Scroll Badges (fading directional indicators)
-                self._render_scrolls(hdc_mem, now, offset_x=cur_x, offset_y=cur_y)
+                self._render_scrolls(hdc_mem, now, offset_x=cur_x, offset_y=cur_y, scale_x=scale_w, scale_y=scale_h)
 
                 # 4. Render Windows Mouse Cursor
-                self._render_cursor(hdc_mem, ci, offset_x=cur_x, offset_y=cur_y)
+                self._render_cursor(hdc_mem, ci, offset_x=cur_x, offset_y=cur_y, scale_x=scale_w, scale_y=scale_h)
 
                 # 5. Extract frame pixels directly into 32-bit BGRA buffer
                 lines = gdi32.GetDIBits(
@@ -712,8 +719,6 @@ class ScreenRecorder:
                     ann_engine = self._annotation_engine
                 if ann_engine is not None and getattr(ann_engine, "is_visible", lambda: True)():
                     try:
-                        scale_w = float(self._width) / float(max(1, src_w)) if src_w != self._width else 1.0
-                        scale_h = float(self._height) / float(max(1, src_h)) if src_h != self._height else 1.0
                         ann_engine.render_to_bgra(
                             bgra_buf,
                             offset_x=cur_x,
@@ -724,11 +729,14 @@ class ScreenRecorder:
                     except Exception:
                         pass
 
-                # 6. Pass BGRA directly to PyAV with wall-clock PTS synchronization
+                # 6. Pass BGRA directly to PyAV with atomic pause-safe wall-clock PTS synchronization
                 with self._lock:
+                    if self._state != "recording" or self._pause_evt.is_set():
+                        continue
                     base_elapsed = self._elapsed
                     resume_ts = self._resume_ts
-                active_elapsed = base_elapsed + max(0.0, now - resume_ts)
+                    sample_now = time.perf_counter()
+                active_elapsed = base_elapsed + max(0.0, sample_now - resume_ts)
                 target_pts = int(round(active_elapsed * self.fps))
                 if target_pts <= last_pts:
                     target_pts = last_pts + 1
@@ -769,12 +777,20 @@ class ScreenRecorder:
                 except Exception:
                     pass
 
-    def _render_cursor(self, hdc_mem, ci: CURSORINFO, offset_x: int = 0, offset_y: int = 0) -> None:
+    def _render_cursor(
+        self,
+        hdc_mem,
+        ci: CURSORINFO,
+        offset_x: int = 0,
+        offset_y: int = 0,
+        scale_x: float = 1.0,
+        scale_y: float = 1.0,
+    ) -> None:
         """Render live mouse pointer icon onto the memory DC."""
         try:
             if user32.GetCursorInfo(ctypes.byref(ci)) and (ci.flags & CURSOR_SHOWING):
-                cx = int(ci.ptScreenPos.x) - offset_x
-                cy = int(ci.ptScreenPos.y) - offset_y
+                cx = int(round((int(ci.ptScreenPos.x) - offset_x) * scale_x))
+                cy = int(round((int(ci.ptScreenPos.y) - offset_y) * scale_y))
                 if 0 <= cx < self._width and 0 <= cy < self._height:
                     drawn = user32.DrawIconEx(
                         hdc_mem,
@@ -814,7 +830,15 @@ class ScreenRecorder:
             gdi32.DeleteObject(pen)
             gdi32.DeleteObject(brush)
 
-    def _render_ripples(self, hdc_mem, now: float, offset_x: int = 0, offset_y: int = 0) -> None:
+    def _render_ripples(
+        self,
+        hdc_mem,
+        now: float,
+        offset_x: int = 0,
+        offset_y: int = 0,
+        scale_x: float = 1.0,
+        scale_y: float = 1.0,
+    ) -> None:
         """Draw smooth, expanding faded rings at mouse click locations."""
         with self._anim_lock:
             remaining = []
@@ -823,8 +847,8 @@ class ScreenRecorder:
                 dt = now - start_t
                 if dt < 0.45:
                     remaining.append((x, y, start_t, kind))
-                    rx = x - offset_x
-                    ry = y - offset_y
+                    rx = int(round((x - offset_x) * scale_x))
+                    ry = int(round((y - offset_y) * scale_y))
                     if -50 <= rx <= self._width + 50 and -50 <= ry <= self._height + 50:
                         progress = dt / 0.45
                         radius = 8 + int(24 * progress)
@@ -846,7 +870,15 @@ class ScreenRecorder:
             gdi32.SelectObject(hdc_mem, old_brush)
             self._active_ripples = remaining
 
-    def _render_scrolls(self, hdc_mem, now: float, offset_x: int = 0, offset_y: int = 0) -> None:
+    def _render_scrolls(
+        self,
+        hdc_mem,
+        now: float,
+        offset_x: int = 0,
+        offset_y: int = 0,
+        scale_x: float = 1.0,
+        scale_y: float = 1.0,
+    ) -> None:
         """Draw a sleek, translucent directional scroll badge near the cursor."""
         with self._anim_lock:
             remaining = []
@@ -860,7 +892,8 @@ class ScreenRecorder:
                     alpha = 1.0 - progress
 
                     # Badge dimensions offset from cursor
-                    bx, by = (x - offset_x) + 20, (y - offset_y) - 10
+                    bx = int(round((x - offset_x) * scale_x)) + 20
+                    by = int(round((y - offset_y) * scale_y)) - 10
                     if 0 <= bx <= self._width and 0 <= by <= self._height:
                         bw, bh = 22, 22
                         border_color = (int(215 * alpha)) | (int(175 * alpha) << 8) | (int(90 * alpha) << 16)
@@ -928,48 +961,47 @@ class ScreenRecorder:
 
             resampler = av.AudioResampler(format="fltp", layout="mono", rate=48000)
 
-            # 1. Encode broadcast-grade 48 kHz AAC audio packets
-            audio_packets = []
-            pts_a = 0
-            for a_frame in in_a.decode(audio=0):
-                for r_frame in resampler.resample(a_frame):
+            # 1. Stream-encode broadcast-grade 48 kHz AAC audio packets lazily (O(1) RAM even on multi-hour calls)
+            def _iter_audio_packets():
+                pts_a = 0
+                for a_frame in in_a.decode(audio=0):
+                    for r_frame in resampler.resample(a_frame):
+                        r_frame.pts = pts_a
+                        pts_a += r_frame.samples
+                        for packet in out_a.encode(r_frame):
+                            pts_sec = float(packet.pts * packet.time_base) if packet.pts is not None else 0.0
+                            yield pts_sec, packet
+
+                for r_frame in resampler.resample(None):
                     r_frame.pts = pts_a
                     pts_a += r_frame.samples
                     for packet in out_a.encode(r_frame):
                         pts_sec = float(packet.pts * packet.time_base) if packet.pts is not None else 0.0
-                        audio_packets.append((pts_sec, packet))
+                        yield pts_sec, packet
 
-            for r_frame in resampler.resample(None):
-                r_frame.pts = pts_a
-                pts_a += r_frame.samples
-                for packet in out_a.encode(r_frame):
+                for packet in out_a.encode():
                     pts_sec = float(packet.pts * packet.time_base) if packet.pts is not None else 0.0
-                    audio_packets.append((pts_sec, packet))
+                    yield pts_sec, packet
 
-            for packet in out_a.encode():
-                pts_sec = float(packet.pts * packet.time_base) if packet.pts is not None else 0.0
-                audio_packets.append((pts_sec, packet))
-
-            # 2. Interleave audio and video packets:
-            # Video packets must preserve their natural demuxed DTS stream order (zero re-encoding)
-            # while audio packets are injected chronologically based on presentation timestamp.
-            a_idx = 0
+            # 2. Interleave audio and video packets chronologically without buffering the whole audio stream in RAM
+            audio_gen = _iter_audio_packets()
+            next_audio = next(audio_gen, None)
             for v_pkt in in_v.demux(v_in_stream):
                 if v_pkt.dts is None:
                     continue
                 v_pkt.stream = out_v
                 v_pts_sec = float(v_pkt.pts * v_pkt.time_base) if v_pkt.pts is not None else 0.0
 
-                while a_idx < len(audio_packets) and audio_packets[a_idx][0] <= v_pts_sec:
-                    out_c.mux(audio_packets[a_idx][1])
-                    a_idx += 1
+                while next_audio is not None and next_audio[0] <= v_pts_sec:
+                    out_c.mux(next_audio[1])
+                    next_audio = next(audio_gen, None)
 
                 out_c.mux(v_pkt)
 
             # Flush any remaining audio packets
-            while a_idx < len(audio_packets):
-                out_c.mux(audio_packets[a_idx][1])
-                a_idx += 1
+            while next_audio is not None:
+                out_c.mux(next_audio[1])
+                next_audio = next(audio_gen, None)
 
             in_v.close()
             in_a.close()

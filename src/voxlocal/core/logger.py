@@ -27,21 +27,34 @@ from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 class WindowsSafeRotatingFileHandler(RotatingFileHandler):
     """
     RotatingFileHandler with Windows file-locking guard against [WinError 32].
-    Guarantees that log emissions never crash or spam unhandled exceptions if another
-    thread or process temporarily holds a lock on the active log file during rollover.
+    Guarantees that log emissions never crash, retries briefly on transient Windows locks,
+    and always ensures `self.stream` is reopened so subsequent logs are never silently dropped.
     """
 
     def doRollover(self) -> None:
-        try:
-            super().doRollover()
-        except PermissionError:
-            # File is locked by an active handle on Windows; defer rollover safely
-            pass
-        except OSError as exc:
-            if getattr(exc, "winerror", None) == 32:
+        import time as _time
+
+        last_err: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                super().doRollover()
+                return
+            except PermissionError as exc:
+                last_err = exc
+                _time.sleep(0.025 * (attempt + 1))
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 32:
+                    last_err = exc
+                    _time.sleep(0.025 * (attempt + 1))
+                else:
+                    raise
+        # Rollover deferred because another process/AV holds a handle; recover stream if super() closed it
+        if self.stream is None and not self.delay:
+            try:
+                self.stream = self._open()
+            except OSError:
                 pass
-            else:
-                raise
+        _ = last_err
 
 
 class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -252,6 +265,7 @@ class InMemoryLogHandler(logging.Handler):
 
 _memory_handler: InMemoryLogHandler | None = None
 _initialized = False
+_init_lock = threading.Lock()
 _migration_lock = threading.Lock()
 _migration_attempted = False
 
@@ -352,59 +366,63 @@ def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> log
     if _initialized:
         return logger
 
-    logger.setLevel(level)
-    logger.propagate = False
+    with _init_lock:
+        if _initialized:
+            return logger
 
-    if log_dir is None:
-        log_dir = get_user_data_root() / "logs"
-    os.makedirs(log_dir, exist_ok=True)
+        logger.setLevel(level)
+        logger.propagate = False
 
-    corr_filter = StructuredCorrelationFilter()
-    logger.addFilter(corr_filter)
+        if log_dir is None:
+            log_dir = get_user_data_root() / "logs"
+        os.makedirs(log_dir, exist_ok=True)
 
-    formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)-7s | %(name)s | [%(corr_tag)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+        corr_filter = StructuredCorrelationFilter()
+        logger.addFilter(corr_filter)
 
-    # 1. Rotating file handler (5 MB x 3 backups) with Windows file lock safety
-    log_file = log_dir / "voxlocal.log"
-    file_handler = WindowsSafeRotatingFileHandler(
-        log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
-    )
-    file_handler.setFormatter(formatter)
-    file_handler.addFilter(corr_filter)
-    logger.addHandler(file_handler)
+        formatter = logging.Formatter(
+            "%(asctime)s | %(levelname)-7s | %(name)s | [%(corr_tag)s] %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
 
-    # 2. Console handler (if stdout is available)
-    if sys.stdout is not None:
-        if hasattr(sys.stdout, "reconfigure"):
-            try:
-                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
-        console_handler = logging.StreamHandler(sys.stdout)
-        console_handler.setFormatter(formatter)
-        console_handler.addFilter(corr_filter)
-        logger.addHandler(console_handler)
+        # 1. Rotating file handler (5 MB x 3 backups) with Windows file lock safety
+        log_file = log_dir / "voxlocal.log"
+        file_handler = WindowsSafeRotatingFileHandler(
+            log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+        file_handler.setFormatter(formatter)
+        file_handler.addFilter(corr_filter)
+        logger.addHandler(file_handler)
 
-    # 3. In-memory ring handler for Diagnostics UI
-    _memory_handler = InMemoryLogHandler(maxlen=600)
-    _memory_handler.setFormatter(formatter)
-    _memory_handler.addFilter(corr_filter)
-    logger.addHandler(_memory_handler)
+        # 2. Console handler (if stdout is available)
+        if sys.stdout is not None:
+            if hasattr(sys.stdout, "reconfigure"):
+                try:
+                    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+            console_handler = logging.StreamHandler(sys.stdout)
+            console_handler.setFormatter(formatter)
+            console_handler.addFilter(corr_filter)
+            logger.addHandler(console_handler)
 
-    _initialized = True
-    snap = get_system_resource_snapshot(log_dir)
-    logger.info(
-        "VoxLocal logging initialized at %s (RAM=%.1fMB, handles=%d, threads=%d, free_disk=%.0fMB)",
-        log_file,
-        snap["working_set_mb"],
-        snap["handle_count"],
-        snap["thread_count"],
-        snap["free_disk_mb"],
-    )
-    return logger
+        # 3. In-memory ring handler for Diagnostics UI
+        _memory_handler = InMemoryLogHandler(maxlen=600)
+        _memory_handler.setFormatter(formatter)
+        _memory_handler.addFilter(corr_filter)
+        logger.addHandler(_memory_handler)
+
+        _initialized = True
+        snap = get_system_resource_snapshot(log_dir)
+        logger.info(
+            "VoxLocal logging initialized at %s (RAM=%.1fMB, handles=%d, threads=%d, free_disk=%.0fMB)",
+            log_file,
+            snap["working_set_mb"],
+            snap["handle_count"],
+            snap["thread_count"],
+            snap["free_disk_mb"],
+        )
+        return logger
 
 
 def get_logger(name: str = "voxlocal") -> logging.Logger:

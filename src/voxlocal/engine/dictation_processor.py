@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import html as _html
 import re
 from typing import Any, Dict, List, Optional
 
@@ -67,13 +68,11 @@ class DictationProcessor:
         (r"\ball cats\b", "all caps"),
         (r"\btell you step back\b", "tell you step by step"),
         (r"\bvoice type\b", "voice typing"),
-        # "Hawaii" misheard when user says "how I" (standalone or before verbs/clauses)
+        # Only rewrite 'hawaii' when immediately followed by a first-person verb (never touches 'Welcome to Hawaii' or standalone 'Hawaii')
         (
             r"\bhawaii\b(?=\s+(?:express|speak|say|talk|do|can|will|should|would|could|want|need|am|was|have|think|feel|work|type|write|use|make|get|see|know)\b)",
             "how I",
         ),
-        (r"\b(totally|exactly|that is|this is|like|about)\s+hawaii\b", r"\1 how I"),
-        (r"^\s*hawaii[\.\!\?,\s]*$", "how I"),
     ]
 
     # Built-in domain & Indian-English phonetic normalization rules shared across meetings and dictation
@@ -94,8 +93,7 @@ class DictationProcessor:
         (r"\bstand\s+up\s+(?:call|meeting)\b", "standup meeting"),
         (r"\b(?:scrum|kram)\s+call\b", "Scrum call"),
         (r"\b(?:daily|dailyes|dailies)\s+(?:scrum|kram)\b", "Daily Scrum"),
-        (r"\bamerican\s+(?:tall|towels?|doll)\b", "American Tall"),
-        (r"\bamerican\s+top\s*guns?\b", "American Tall"),
+        (r"\bamerican\s+tall\b", "American Tall"),
         (r"\btroy\s+le+a?\b", "Troy Lee"),
         (r"\b(?:heman|hemant|hemanth)\s+kumar\b", "Hemanth Kumar"),
         (r"\brum\s*j+h?u+m\b", "Rumjhum"),
@@ -576,15 +574,12 @@ class DictationProcessor:
         (r"\bसिस्टम\b", "system"),
         (r"\bसेटिंग्स\b", "settings"),
         (r"\bसेटिंग\b", "setting"),
-        # Domain name and team entity phonetic corrections
-        (r"\b(?:Achilles|Achillesha|achillesha|A\s+village)\b", "Abhilash"),
-        (r"\b(?:Hey\s+man|Hey\s+manth|K-month|Hiemont|k-month)\b", "Hemanth"),
-        (r"\b(?:punkers|Punkers)\b", "Pankaj"),
+        # Domain name and team entity phonetic corrections (avoiding common English greetings like 'hey man')
+        (r"\b(?:Achillesha|achillesha)\b", "Abhilash"),
+        (r"\b(?:Hey\s+manth|Hiemont)\b", "Hemanth"),
         (r"\b(?:Rungjom|rungjom)\b", "Rumjhum"),
-        (r"\bWFS\b", "WFX"),
         (r"\bAazitit\b", "as it is"),
         (r"\bVoonone\b", "Unhone"),
-        (r"\b(?:two\s+PU|to\s+a\s+few)\b", "2 PU"),
     ]
 
     # Empty initial_prompt prevents Whisper from echoing prompt tokens during silence/pauses;
@@ -720,20 +715,20 @@ class DictationProcessor:
     )
 
     CONVERSATIONAL_FILLER_PATTERNS = [
-        re.compile(r"\bso\s+basically\b[,\s]*", re.IGNORECASE),
-        re.compile(r"\byou\s+know\s+what\b[,\s]*", re.IGNORECASE),
-        re.compile(r"\byou\s+know\b[,\s]*", re.IGNORECASE),
-        re.compile(r"\bbasically\b[,\s]*", re.IGNORECASE),
-        re.compile(r"\b(um+|uh+|erm+|er+|hmm+)\b[,\s]*", re.IGNORECASE),
+        (re.compile(r"\bso\s+basically\b[,\s]*", re.IGNORECASE), " "),
+        (re.compile(r"\byou\s+know\s+what\b[,\s]*", re.IGNORECASE), " "),
+        (re.compile(r"\byou\s+know\b[,\s]*", re.IGNORECASE), " "),
+        (re.compile(r"\bbasically\b[,\s]*", re.IGNORECASE), " "),
+        (re.compile(r"\b(um+|uh+|erm+|er+|hmm+)\b[,\s]*", re.IGNORECASE), " "),
         # Conversational 'like' as filler:
         # 1. Enclosed in commas: e.g. ", like, "
-        re.compile(r"(?<=,)\s*like\s*(?=,)[,\s]*", re.IGNORECASE),
-        # 2. Leading filler 'like' at beginning of sentence or after clause punctuation: "Like, we need..."
-        re.compile(r"(?:^|[.!?।\n])\s*like[,\s]+", re.IGNORECASE),
+        (re.compile(r"(?<=,)\s*like\s*(?=,)[,\s]*", re.IGNORECASE), " "),
+        # 2. Leading filler 'like' at beginning of sentence or after clause punctuation (PRESERVE punctuation!)
+        (re.compile(r"(^|[.!?।\n])\s*like[,\s]+", re.IGNORECASE), r"\1 "),
         # 3. Double filler e.g. "like basically", "basically like"
-        re.compile(r"\b(?:like\s+basically|basically\s+like)\b[,\s]*", re.IGNORECASE),
-        # 4. Phrase-level conversational filler: "was like really", "is like totally"
-        re.compile(r"\b(was|is|are|were)\s+like\s+(really|actually|just|pretty|super)\b", re.IGNORECASE),
+        (re.compile(r"\b(?:like\s+basically|basically\s+like)\b[,\s]*", re.IGNORECASE), " "),
+        # 4. Phrase-level conversational filler: "was like really" -> "was really" (PRESERVE verb & adverb!)
+        (re.compile(r"\b(was|is|are|were)\s+like\s+(really|actually|just|pretty|super)\b", re.IGNORECASE), r"\1 \2"),
     ]
 
     CORRECTION_MARKER_PATTERN = re.compile(
@@ -1237,7 +1232,7 @@ class DictationProcessor:
                 spoken = str(item.get("spoken_phrase", "")).strip()
                 replacement = str(item.get("replacement", "")).strip()
                 if spoken and replacement:
-                    text = re.sub(rf"\b{re.escape(spoken)}\b", replacement, text, flags=re.IGNORECASE)
+                    text = re.sub(rf"\b{re.escape(spoken)}\b", lambda _m, r=replacement: r, text, flags=re.IGNORECASE)
 
         # 2. Apply built-in accent correction rules (domain-only in meeting context)
         rules = cls.MEETING_DOMAIN_CORRECTION_RULES if ctx == "meeting" else cls.ACCENT_CORRECTION_RULES
@@ -1341,8 +1336,8 @@ class DictationProcessor:
             return text
 
         result = text
-        for pat in cls.CONVERSATIONAL_FILLER_PATTERNS:
-            result = pat.sub(" ", result)
+        for pat, repl in cls.CONVERSATIONAL_FILLER_PATTERNS:
+            result = pat.sub(repl, result)
 
         # Cleanup resulting multiple spaces, duplicate commas, and spaces before punctuation
         result = re.sub(r"[ \t]{2,}", " ", result)
@@ -1423,12 +1418,16 @@ class DictationProcessor:
                     )
                 )
 
-                # Linguistic guard: "I actually like it", "is actually pretty good"
+                # Linguistic guard: bare 'actually' used adverbially ("I actually like it", "is actually pretty good",
+                # "that works actually when...", "we actually shipped...") must NOT retract preceding prose.
+                is_bare_actually = bool(re.fullmatch(r"actually", matched_marker.strip(), re.IGNORECASE))
                 is_adverbial_actually = (
-                    bool(re.search(r"^actually\b", matched_marker, re.IGNORECASE))
+                    is_bare_actually
                     and (
-                        bool(re.search(r"\b(?:i|you|he|she|we|they|it|that|this)\s*$", pre, re.IGNORECASE))
-                        or bool(re.match(r"^(?:like|prefer|want|need|think|know|feel|see|saw|is|are|was|were|did|does|do|good|bad|fine|great|pretty|super|have|had|has|work|works|enjoy)\b", post, re.IGNORECASE))
+                        not pre.strip()
+                        or bool(re.search(r"\b(?:i|you|he|she|we|they|it|that|this|is|are|was|were|be|been|has|have|had|do|does|did|can|could|will|would|should|might|may|must|not|never|works|worked|means|saw|made|got)\s*$", pre, re.IGNORECASE))
+                        or bool(re.match(r"^(?:like|prefer|want|need|think|know|feel|see|saw|is|are|was|were|did|does|do|good|bad|fine|great|pretty|super|have|had|has|work|works|enjoy|not|never|always|only|just|also|still|even|already|really|very|quite|too|so|in|on|at|to|for|with|from|when|where|if|that|how|why|going|working|running|using|trying|getting|making|doing)\b", post, re.IGNORECASE))
+                        or (not raw_matched.lstrip().startswith((",", ";")) and len(post.split()) > 3)
                     )
                 )
 
@@ -1506,6 +1505,17 @@ class DictationProcessor:
                     search_pos = 0
 
             elif m.group("term_marker"):
+                # Guard against noun uses of 'correction' ("the market correction", "a color correction", "bug correction")
+                if re.fullmatch(r"correction", matched_marker.strip(), re.IGNORECASE):
+                    is_noun_correction = (
+                        not post
+                        or bool(re.search(r"\b(?:a|an|the|this|that|my|our|your|their|his|her|market|price|stock|color|gamma|error|bug|minor|major|small|big|course|self|auto|manual|for|of|in|with|without|needs|needed|requires)\s*$", pre, re.IGNORECASE))
+                        or bool(re.match(r"^(?:is|was|are|were|will|would|has|have|had|in|of|to|for|on|at|by|from|that|which|hurt|helped|happened|occurred|took|came|made)\b", post, re.IGNORECASE))
+                    )
+                    if is_noun_correction:
+                        search_pos = m.end()
+                        continue
+
                 # Term-level substitution: e.g. "Meeting is on Tuesday I mean Wednesday"
                 sent_splits = list(re.finditer(r"[.!?।\n]\s*", pre))
                 clause_prefix = pre[sent_splits[-1].end():].strip() if sent_splits else pre
@@ -1552,18 +1562,20 @@ class DictationProcessor:
                 curr = f"{retained_prefix} {new_clause}".strip() if retained_prefix else new_clause
                 search_pos = 0
 
-        # Build annotated HTML with red strikethrough for retracted segments
-        html = text
+        # Build HTML-escaped annotated markup with red strikethrough for retracted segments
+        html = _html.escape(text, quote=False)
         for seg in retracted_segments:
             if not seg:
                 continue
-            if seg in html:
+            esc_seg = _html.escape(seg, quote=False)
+            if esc_seg in html:
                 html = html.replace(
-                    seg,
-                    f'<span style="color:#D32F2F; text-decoration:line-through; font-weight:500;">{seg}</span>',
+                    esc_seg,
+                    f'<span style="color:#D32F2F; text-decoration:line-through; font-weight:500;">{esc_seg}</span>',
+                    1,
                 )
             else:
-                seg_tokens = [re.escape(tok) for tok in seg.split()]
+                seg_tokens = [re.escape(tok) for tok in esc_seg.split()]
                 seg_pattern = re.compile(r"\b" + r"[,;]?\s+".join(seg_tokens) + r"\b", re.IGNORECASE)
                 html = seg_pattern.sub(
                     lambda m: f'<span style="color:#D32F2F; text-decoration:line-through; font-weight:500;">{m.group(0)}</span>',
@@ -1628,8 +1640,10 @@ class DictationProcessor:
                 cleaned,
                 flags=re.IGNORECASE,
             )
+            # Only treat '-' or '*' as bullet delimiters when preceded by start-of-string/whitespace and followed by whitespace,
+            # so hyphenated words like 'real-time' or 'cross-platform' are NEVER torn apart.
             raw_splits = re.split(
-                r"(?:^|\s*)(?:\b(?:firstly|secondly|thirdly|first|second|third|finally|next|also|bullet|item)\b|\d+\.|\-|\*)\s*[:,-]?\s*",
+                r"(?:^|\s+)(?:\b(?:firstly|secondly|thirdly|first|second|third|finally|next|also|bullet|item)\b\s*[:,-]?\s*|\d+\.\s+|[\-\*]\s+)",
                 protected,
                 flags=re.IGNORECASE,
             )
@@ -1932,9 +1946,25 @@ class DictationProcessor:
         elif output_script == "roman" and any("\u0600" <= ch <= "\u06FF" for ch in text):
             text = cls.devanagari_to_roman_hinglish(text)
 
-        # 0c. Expand user snippets before cleanup so long structured templates aren't mangled
+        # 0c. Expand user snippets into protected sentinels before cleanup/punctuation so
+        # long structured templates (containing URLs, punctuation words, or numbers) are never mangled.
+        snippet_placeholders: Dict[str, str] = {}
         if snippets and mode_str != "verbatim":
-            text, _ = cls.apply_snippets(text, snippets)
+            sorted_snips = sorted(
+                snippets,
+                key=lambda s: len(str(s.get("trigger_phrase", ""))),
+                reverse=True,
+            )
+            for idx, snip in enumerate(sorted_snips):
+                trig = str(snip.get("trigger_phrase", "")).strip()
+                exp = str(snip.get("expansion", "")).strip()
+                if not trig or not exp:
+                    continue
+                snip_pat = re.compile(rf"(?<!\w){re.escape(trig)}(?!\w)", re.IGNORECASE)
+                if snip_pat.search(text):
+                    token = f"VOXSNIPPETPLACEHOLDER{idx}END"
+                    snippet_placeholders[token] = exp
+                    text = snip_pat.sub(lambda _m, tok=token: tok, text)
 
         # 0d. Real-Time Verbal Self-Correction
         if cleanup_enabled:
@@ -1962,7 +1992,7 @@ class DictationProcessor:
                     continue
                 custom_replacements_lower.add(replacement.split()[0].lower())
                 pattern = re.compile(rf"(?<!\w){re.escape(spoken)}(?!\w)", re.IGNORECASE)
-                text = pattern.sub(replacement, text)
+                text = pattern.sub(lambda _m, r=replacement: r, text)
 
         # 3. Apply built-in accent & phonetic normalization rules
         rules = cls.MEETING_DOMAIN_CORRECTION_RULES if ctx == "meeting" else cls.ACCENT_CORRECTION_RULES
@@ -2035,6 +2065,9 @@ class DictationProcessor:
                 )
 
         text = text.strip()
+        # Restore protected snippet expansions verbatim after cleanup/punctuation/capitalization
+        for tok, exp in snippet_placeholders.items():
+            text = re.sub(re.escape(tok), lambda _m, r=exp: r, text, flags=re.IGNORECASE)
         if mode_str not in ("clean", "cleaned", "default", "verbatim"):
             text = cls.transform_mode(text, mode=mode_str)
         elif style_preferences and mode_str != "verbatim" and cleanup_enabled:

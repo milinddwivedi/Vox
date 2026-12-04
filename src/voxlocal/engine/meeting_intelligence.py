@@ -367,7 +367,17 @@ def resolve_relative_due_date(
         ts_clean = str(meeting_timestamp).strip()
         try:
             iso_candidate = ts_clean[:-1] + "+00:00" if ts_clean.endswith("Z") else ts_clean
-            anchor_dt = datetime.fromisoformat(iso_candidate).replace(tzinfo=None)
+            parsed_iso = datetime.fromisoformat(iso_candidate)
+            if parsed_iso.tzinfo is not None:
+                try:
+                    from voxlocal.core.timezone_service import get_display_timezone_id, resolve_tzinfo
+
+                    eff_tz = timezone or get_display_timezone_id()
+                    if eff_tz and str(eff_tz).strip().lower() != "local":
+                        parsed_iso = parsed_iso.astimezone(resolve_tzinfo(eff_tz))
+                except Exception:
+                    pass
+            anchor_dt = parsed_iso.replace(tzinfo=None)
         except Exception:
             anchor_dt = None
         if anchor_dt is None:
@@ -958,6 +968,9 @@ class MeetingIntelligenceEngine:
                     "cancelled": True,
                 }
 
+            # Snapshot retrieved knowledge into a request-local variable (eliminates concurrent Ask VOX race!)
+            local_retrieved_knowledge = list(self._last_retrieved_knowledge)
+
             # 4. Stream via Local LLM Engine (if available and has citations or structured context)
             accumulated_answer: List[str] = []
             has_llm_streamed = False
@@ -971,7 +984,34 @@ class MeetingIntelligenceEngine:
             )
 
             _emit_status("generating")
-            if not citations and not self._last_retrieved_knowledge and not structured_ctx:
+            # Absent-fact refusal guard: if specific query tokens have zero grounding in citations,
+            # knowledge memory, or structured intelligence, refuse cleanly instead of letting LLM hallucinate.
+            specific_q_tokens = [
+                t for t in (tokens or [])
+                if len(t) >= 4
+                and t.lower() not in {
+                    "meeting", "meetings", "summary", "summarize", "decisions", "decision",
+                    "action", "actions", "items", "item", "tasks", "task", "risks", "blockers",
+                    "questions", "follow", "email", "notes", "discussed", "discussion",
+                    "topic", "topics", "highlights", "overview", "recap", "compare",
+                    "comparison", "timeline", "owner", "owners", "deadline", "deadlines",
+                    "latest", "recent", "last", "today", "yesterday", "week", "tell", "give",
+                    "show", "list", "draft", "write", "explain", "everything", "anything",
+                }
+            ]
+            has_grounding_match = bool(citations or local_retrieved_knowledge)
+            if (
+                specific_q_tokens
+                and intent not in (QueryIntent.SUMMARY, QueryIntent.EMAIL, QueryIntent.ACTION_ITEMS, QueryIntent.DECISIONS, QueryIntent.RISKS)
+                and not citations
+                and not local_retrieved_knowledge
+            ):
+                ctx_low = (structured_ctx or "").lower()
+                if not any(re.search(rf"\b{re.escape(tok.lower())}\b", ctx_low) for tok in specific_q_tokens):
+                    has_grounding_match = False
+                    structured_ctx = ""
+
+            if not has_grounding_match and not structured_ctx:
                 refusal_msg = (
                     f"No matching transcript evidence or structured records were found in {effective_scope_label} "
                     "to answer this question accurately."
@@ -988,7 +1028,7 @@ class MeetingIntelligenceEngine:
                     "validation": {"grounded": True, "absent_fact_refusal": True},
                     "cancelled": False,
                 }
-            if self.llm_engine and getattr(self.llm_engine, "is_available", lambda: False)() and (citations or self._last_retrieved_knowledge or structured_ctx):
+            if self.llm_engine and getattr(self.llm_engine, "is_available", lambda: False)() and (citations or local_retrieved_knowledge or structured_ctx):
                 try:
                     meeting_title = scoped_meeting.get("title") if scoped_meeting else None
                     if hasattr(self.llm_engine, "answer_query_stream"):
@@ -997,7 +1037,7 @@ class MeetingIntelligenceEngine:
                                 question=cleaned_q,
                                 citations=citations,
                                 context_meeting_title=meeting_title,
-                                knowledge_items=self._last_retrieved_knowledge,
+                                knowledge_items=local_retrieved_knowledge,
                                 cancel_check=cancel_check,
                                 conversation_history=conversation_history,
                                 answer_depth=answer_depth,
@@ -1011,7 +1051,7 @@ class MeetingIntelligenceEngine:
                                     question=cleaned_q,
                                     citations=citations,
                                     context_meeting_title=meeting_title,
-                                    knowledge_items=self._last_retrieved_knowledge,
+                                    knowledge_items=local_retrieved_knowledge,
                                     cancel_check=cancel_check,
                                     conversation_history=conversation_history,
                                     answer_depth=answer_depth,
@@ -1124,7 +1164,7 @@ class MeetingIntelligenceEngine:
             }
 
 
-    def compare_meetings(self, meeting_id_a: int, meeting_id_b: int) -> Dict[str, Any]:
+    def compare_meetings(self, meeting_id_a: int, meeting_id_b: int, *, persist_links: bool = False) -> Dict[str, Any]:
         """
         Compare two meeting sessions side-by-side with canonical chronological normalization:
         - Meeting metadata (dates, durations, source platforms) strictly sorted (m_early vs m_later)
@@ -1239,8 +1279,8 @@ class MeetingIntelligenceEngine:
                 else:
                     evolution_rel = "superseded"
 
-                # Persist link to DB without overwriting earlier record or user edits
-                if lat_id and (not d_lat.get("supersedes_id") or d_lat.get("evolution_relationship") in (None, "new")):
+                # Only persist supersedes_id links to DB when caller explicitly requests mutation (read-only view by default)
+                if persist_links and lat_id and (not d_lat.get("supersedes_id") or d_lat.get("evolution_relationship") in (None, "new")):
                     try:
                         self.db.update_decision(
                             lat_id,
@@ -1619,10 +1659,14 @@ class MeetingIntelligenceEngine:
             except Exception:
                 pass
 
-        # 4. Extract participants
+        # 4. Extract participants (normalize both str and dict rows from get_meeting_speakers)
         participants: List[str] = []
         if meeting_id is not None and self.db is not None and hasattr(self.db, "get_meeting_speakers"):
-            participants = [s for s in self.db.get_meeting_speakers(meeting_id) if s]
+            participants = [
+                str(s.get("speaker") if isinstance(s, dict) else s).strip()
+                for s in self.db.get_meeting_speakers(meeting_id)
+                if (s.get("speaker") if isinstance(s, dict) else s)
+            ]
         if not participants:
             seen_speakers = set()
             for a in raw_actions:
@@ -1966,7 +2010,10 @@ class MeetingIntelligenceEngine:
                 dict(f) for f in (raw_fu if isinstance(raw_fu, list) else [])
                 if isinstance(f, dict) and ((f.get("owner") or "").strip() or "Unassigned") == pname
             ]
-            confirmed = [a for a in p_actions if str(a.get("confirmation_state") or "confirmed") == "confirmed"]
+            confirmed = [
+                a for a in p_actions
+                if str(a.get("confirmation_state") or "confirmed").strip().lower() in ("confirmed", "confirmed_commitment")
+            ]
             pending = [a for a in p_actions if str(a.get("status") or "pending").lower() != "completed"]
             participants_detail[pname] = {
                 "name": "Owner Unknown / Needs Confirmation" if pname == "Unassigned" else pname,
@@ -3109,6 +3156,11 @@ class MeetingMinutesPipeline:
     Outputs structured 10-section contract in Markdown and JSON.
     """
 
+    db: Optional[Any] = None
+
+    def __init__(self, db: Optional[Any] = None):
+        self.db = db
+
     CONFIRMED_DECISION_PATTERNS = re.compile(
         r"\b(we (decided|agreed|concluded|settled on)|it was decided|approved|consensus reached|let's go with|we will proceed with|final decision|aligned on)\b",
         re.IGNORECASE,
@@ -3180,12 +3232,16 @@ class MeetingMinutesPipeline:
         if not evidence_items:
             return 0.0, "Speaker"
 
-        # Try matching time_str e.g. "05:20" or "23:00"
+        # Try matching time_str e.g. "05:20", "23:00", or "01:05:20" (HH:MM:SS)
         if time_str and ":" in time_str:
             try:
-                parts = time_str.split(":")
+                parts = time_str.strip().split(":")
                 if len(parts) == 2:
                     target = float(parts[0]) * 60.0 + float(parts[1])
+                    closest = min(evidence_items, key=lambda it: abs(it["start"] - target))
+                    return closest["start"], closest["speaker"]
+                if len(parts) == 3:
+                    target = float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2])
                     closest = min(evidence_items, key=lambda it: abs(it["start"] - target))
                     return closest["start"], closest["speaker"]
             except Exception:
@@ -3229,13 +3285,22 @@ class MeetingMinutesPipeline:
         calendar_attendees = str(kwargs.get("calendar_attendees") or "").strip()
         calendar_organizer = str(kwargs.get("calendar_organizer") or "").strip()
 
-        # Check for Local LLM Engine (when provided)
+        # Check for Local LLM Engine (when provided); synthesize segment dicts from full_transcript evidence if segments was empty
+        llm_segments = segments or [
+            {
+                "start_time": float(it.get("start", 0.0)),
+                "end_time": float(it.get("end", it.get("start", 0.0))),
+                "speaker": str(it.get("speaker") or "Speaker"),
+                "text": str(it.get("text") or ""),
+            }
+            for it in evidence_items
+        ]
         llm_analysis = None
         if llm_engine and getattr(llm_engine, "is_available", lambda: False)():
             try:
                 try:
                     llm_analysis = llm_engine.generate_meeting_analysis(
-                        segments=segments,
+                        segments=llm_segments,
                         title=title,
                         platform=platform,
                         duration_sec=calc_duration,
@@ -3247,7 +3312,7 @@ class MeetingMinutesPipeline:
                 except TypeError:
                     try:
                         llm_analysis = llm_engine.generate_meeting_analysis(
-                            segments=segments,
+                            segments=llm_segments,
                             title=title,
                             platform=platform,
                             duration_sec=calc_duration,
@@ -3256,7 +3321,7 @@ class MeetingMinutesPipeline:
                         )
                     except TypeError:
                         llm_analysis = llm_engine.generate_meeting_analysis(
-                            segments=segments,
+                            segments=llm_segments,
                             title=title,
                             platform=platform,
                             duration_sec=calc_duration,
@@ -4097,29 +4162,36 @@ class MeetingMinutesPipeline:
         risks: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         transcript_corpus = " ".join(it["text"].lower() for it in items)
+        corpus_words = set(re.findall(r"[a-z0-9]{2,}", transcript_corpus))
         total_claims = len(decisions) + len(actions) + len(risks)
         verified_count = 0
         audit_notes: List[str] = []
 
+        def _is_quote_grounded(quote: str) -> bool:
+            q_words = [w for w in re.findall(r"[a-z0-9]{2,}", str(quote or "").lower()) if w not in STOPWORDS]
+            if not q_words:
+                return False
+            sample = q_words[:8]
+            matched = sum(1 for tok in sample if tok in corpus_words)
+            min_req = 1 if len(sample) == 1 else max(2, int(round(len(sample) * 0.5)))
+            return matched >= min_req
+
         for d in decisions:
-            quote_tokens = [w.lower() for w in d["evidence_quote"].split() if w.lower() not in STOPWORDS]
-            if any(tok in transcript_corpus for tok in quote_tokens[:4]):
+            if _is_quote_grounded(d.get("evidence_quote", "")):
                 verified_count += 1
             else:
                 d["verified"] = False
                 audit_notes.append(f"Unverified claim in Decision {d['decision_id']}")
 
         for a in actions:
-            quote_tokens = [w.lower() for w in a["evidence_quote"].split() if w.lower() not in STOPWORDS]
-            if any(tok in transcript_corpus for tok in quote_tokens[:4]):
+            if _is_quote_grounded(a.get("evidence_quote", "")):
                 verified_count += 1
             else:
                 a["verified"] = False
                 audit_notes.append(f"Unverified claim in Action Item {a['action_id']}")
 
         for r in risks:
-            quote_tokens = [w.lower() for w in r["evidence_quote"].split() if w.lower() not in STOPWORDS]
-            if any(tok in transcript_corpus for tok in quote_tokens[:4]):
+            if _is_quote_grounded(r.get("evidence_quote", "")):
                 verified_count += 1
             else:
                 r["verified"] = False
@@ -4408,10 +4480,14 @@ class MeetingMinutesPipeline:
             except Exception:
                 pass
 
-        # 4. Extract participants
+        # 4. Extract participants (normalize both str and dict rows from get_meeting_speakers)
         participants: List[str] = []
         if meeting_id is not None and self.db is not None and hasattr(self.db, "get_meeting_speakers"):
-            participants = [s for s in self.db.get_meeting_speakers(meeting_id) if s]
+            participants = [
+                str(s.get("speaker") if isinstance(s, dict) else s).strip()
+                for s in self.db.get_meeting_speakers(meeting_id)
+                if (s.get("speaker") if isinstance(s, dict) else s)
+            ]
         if not participants:
             seen_speakers = set()
             for a in raw_actions:
@@ -4755,7 +4831,10 @@ class MeetingMinutesPipeline:
                 dict(f) for f in (raw_fu if isinstance(raw_fu, list) else [])
                 if isinstance(f, dict) and ((f.get("owner") or "").strip() or "Unassigned") == pname
             ]
-            confirmed = [a for a in p_actions if str(a.get("confirmation_state") or "confirmed") == "confirmed"]
+            confirmed = [
+                a for a in p_actions
+                if str(a.get("confirmation_state") or "confirmed").strip().lower() in ("confirmed", "confirmed_commitment")
+            ]
             pending = [a for a in p_actions if str(a.get("status") or "pending").lower() != "completed"]
             participants_detail[pname] = {
                 "name": "Owner Unknown / Needs Confirmation" if pname == "Unassigned" else pname,

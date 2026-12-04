@@ -17,6 +17,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 import urllib.error
@@ -115,8 +116,7 @@ def verify_manifest_signature(
     Verifies the Ed25519 signature of a release manifest.
     Returns True if valid, False otherwise.
     """
-    import os
-    if public_key_hex == DEFAULT_ENTITLEMENT_PUBLIC_KEY:
+    if public_key_hex == DEFAULT_ENTITLEMENT_PUBLIC_KEY and not getattr(sys, "frozen", False):
         env_key = os.environ.get("VOX_ENTITLEMENT_PUBLIC_KEY", os.environ.get("VOX_ENTITLEMENT_VERIFY_KEY"))
         if env_key:
             public_key_hex = env_key
@@ -340,6 +340,8 @@ class UpdateManager:
             return False, "", "Google sign-in is required to authorize and download this VOX update."
 
         if fallback:
+            if fallback.startswith("/"):
+                fallback = "https://vox-voice-assistant.vercel.app" + fallback
             return True, fallback, "Using manifest fallback URL"
         return False, "", "No download URL available"
 
@@ -369,7 +371,9 @@ class UpdateManager:
 
         dest = Path(dest_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.with_name(dest.name + ".part")
+        # Scope .part file by expected SHA-256 prefix so stale partial bytes from an older release never collide
+        sha_tag = "".join(ch for ch in str(manifest.get("sha256") or "")[:12].lower() if ch.isalnum())
+        part = dest.with_name(f"{dest.name}.{sha_tag}.part" if sha_tag else f"{dest.name}.part")
 
         expected_size = 0
         try:

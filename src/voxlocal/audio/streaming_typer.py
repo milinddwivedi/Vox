@@ -171,23 +171,35 @@ class StreamingVoiceTyper:
                     mic_dev.name,
                     self.pause_threshold_sec,
                 )
-                if self.on_state_change:
-                    self.on_state_change("listening")
-                return True, f"Listening on {mic_dev.name}"
+                started_name = mic_dev.name
             except Exception as exc:
-                self._cleanup()
-                msg = f"Failed to start voice typing microphone capture: {exc}"
-                logger.error(msg)
-                if self.on_error:
-                    self.on_error(msg)
-                return False, msg
+                mic_stream = self._mic_stream
+                pa = self._pa
+                self._mic_stream = None
+                self._pa = None
+                self._is_running = False
+                start_err = exc
+            else:
+                start_err = None
+
+        if start_err is not None:
+            self._cleanup_handles(mic_stream, pa)
+            msg = f"Failed to start voice typing microphone capture: {start_err}"
+            logger.error(msg)
+            if self.on_error:
+                self.on_error(msg)
+            return False, msg
+
+        if self.on_state_change:
+            self.on_state_change("listening")
+        return True, f"Listening on {started_name}"
 
     def cancel(self) -> None:
         """Abort voice typing capture and discard any buffered unprocessed audio."""
         self.stop(flush=False)
 
     def stop(self, flush: bool = True) -> None:
-        """Stop voice typing capture and optionally flush any pending spoken audio."""
+        """Stop voice typing capture and optionally flush any pending spoken audio (deadlock-free)."""
         with self._lock:
             if not self._is_running:
                 return
@@ -196,37 +208,62 @@ class StreamingVoiceTyper:
             frames_to_flush = list(self._current_utterance) if flush else []
             if flush and not frames_to_flush and self._all_unprocessed_frames:
                 frames_to_flush = list(self._all_unprocessed_frames)
+            if flush and self._pending_raw_samples.size > 0:
+                frames_to_flush.append(self._pending_raw_samples.copy())
 
-            if frames_to_flush:
-                combined = np.concatenate(frames_to_flush)
-                dur = len(combined) / self.TARGET_RATE
-                peak = float(np.max(np.abs(combined)))
-                rms = float(np.sqrt(np.mean(np.square(combined))))
-                if (
-                    dur >= self.min_speech_duration_sec
-                    and peak >= max(self._min_utterance_peak, 0.025)
-                    and (self._in_speech or self._voiced_frames_in_utterance >= 4)
-                    and rms >= 0.0050
-                ):
-                    cleaned = clean_speech_microphone_audio(combined, self.TARGET_RATE)
-                    norm_audio = normalize_speech_audio(cleaned)
-                    if self.on_segment_ready:
-                        try:
-                            logger.info(
-                                "Flushing pending speech on stop (%.2fs, peak=%.4f)",
-                                dur,
-                                peak,
-                            )
-                            self.on_segment_ready(norm_audio, dur)
-                        except Exception as cb_exc:
-                            logger.error("Error in on_segment_ready on stop: %s", cb_exc)
+            resampler = self._resampler if flush else None
+            was_in_speech = self._in_speech
+            voiced_count = self._voiced_frames_in_utterance
+            mic_stream = self._mic_stream
+            pa = self._pa
 
             self._current_utterance.clear()
             self._all_unprocessed_frames.clear()
             self._pre_buffer.clear()
+            self._pending_raw_samples = np.zeros(0, dtype=np.float32)
             self._consecutive_voiced_frames = 0
             self._voiced_frames_in_utterance = 0
-            self._cleanup()
+            self._in_speech = False
+            self._mic_stream = None
+            self._pa = None
+            self._resampler = None
+
+        # Always release PortAudio stream/context OUTSIDE self._lock to prevent ABBA deadlock with WASAPI callback
+        self._cleanup_handles(mic_stream, pa)
+
+        if flush and resampler is not None:
+            try:
+                tail = resampler.flush()
+                if tail.size > 0:
+                    if self.mic_gain != 1.0:
+                        tail = np.clip(tail * float(self.mic_gain), -1.0, 1.0)
+                    frames_to_flush.append(tail)
+            except Exception:
+                pass
+
+        if frames_to_flush:
+            combined = np.concatenate(frames_to_flush)
+            dur = len(combined) / self.TARGET_RATE
+            peak = float(np.max(np.abs(combined)))
+            rms = float(np.sqrt(np.mean(np.square(combined))))
+            if (
+                dur >= self.min_speech_duration_sec
+                and peak >= max(self._min_utterance_peak, 0.025)
+                and (was_in_speech or voiced_count >= 4)
+                and rms >= 0.0050
+            ):
+                cleaned = clean_speech_microphone_audio(combined, self.TARGET_RATE)
+                norm_audio = normalize_speech_audio(cleaned)
+                if self.on_segment_ready:
+                    try:
+                        logger.info(
+                            "Flushing pending speech on stop (%.2fs, peak=%.4f)",
+                            dur,
+                            peak,
+                        )
+                        self.on_segment_ready(norm_audio, dur)
+                    except Exception as cb_exc:
+                        logger.error("Error in on_segment_ready on stop: %s", cb_exc)
 
         if self.on_level_change:
             try:
@@ -428,22 +465,29 @@ class StreamingVoiceTyper:
             except Exception:
                 pass
 
-    def _cleanup(self) -> None:
-        if self._mic_stream is not None:
+    @staticmethod
+    def _cleanup_handles(mic_stream: Any, pa: Any) -> None:
+        if mic_stream is not None:
             try:
-                if self._mic_stream.is_active():
-                    self._mic_stream.stop_stream()
+                if mic_stream.is_active():
+                    mic_stream.stop_stream()
             except Exception:
                 pass
             try:
-                self._mic_stream.close()
+                mic_stream.close()
             except Exception:
                 pass
-            self._mic_stream = None
 
-        if self._pa is not None:
+        if pa is not None:
             try:
-                self._pa.terminate()
+                pa.terminate()
             except Exception:
                 pass
+
+    def _cleanup(self) -> None:
+        with self._lock:
+            mic_stream = self._mic_stream
+            pa = self._pa
+            self._mic_stream = None
             self._pa = None
+        self._cleanup_handles(mic_stream, pa)

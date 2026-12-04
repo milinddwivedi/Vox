@@ -430,13 +430,24 @@ class TestMeetingWorkspaceEvolved(unittest.TestCase):
         with self.assertRaises(DictationQuarantineViolationError):
             server.verify_dictation_quarantine("vox_search_transcripts", {"table": "dictation_history"})
 
-        # In JSON-RPC call, returns error -32002
+        # Unauthenticated JSON-RPC call must fail closed with -32001
+        unauth_res = server.handle_jsonrpc({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        })
+        self.assertIn("error", unauth_res)
+        self.assertEqual(unauth_res["error"]["code"], -32001)
+
+        auth_hdr = f"Bearer {server.session_token}"
+
+        # In JSON-RPC call with valid session token, dictation quarantine returns error -32002
         res = server.handle_jsonrpc({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
             "params": {"name": "vox_get_personal_dictations", "arguments": {}},
-        })
+        }, auth_header=auth_hdr)
         self.assertIn("error", res)
         self.assertEqual(res["error"]["code"], -32002)
         self.assertIn("Dictation Quarantine Boundary Violation", res["error"]["message"])
@@ -444,9 +455,13 @@ class TestMeetingWorkspaceEvolved(unittest.TestCase):
     def test_09_mcp_server_tools_execution(self):
         """Verify the 4 MCP tools: list_meetings, get_meeting_summary, search_transcripts, get_my_thoughts."""
         server = VoxMcpServer(self.db)
+        auth_hdr = f"Bearer {server.session_token}"
 
         # 1. tools/list returns exactly the 4 tools
-        list_res = server.handle_jsonrpc({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+        list_res = server.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+            auth_header=auth_hdr,
+        )
         tools = list_res["result"]["tools"]
         tool_names = [t["name"] for t in tools]
         self.assertEqual(len(tool_names), 4)
@@ -461,7 +476,7 @@ class TestMeetingWorkspaceEvolved(unittest.TestCase):
             "id": 11,
             "method": "tools/call",
             "params": {"name": "vox_list_meetings", "arguments": {"limit": 5}},
-        })
+        }, auth_header=auth_hdr)
         content_text = call_list["result"]["content"][0]["text"]
         meetings_out = json.loads(content_text)
         self.assertGreaterEqual(len(meetings_out), 1)
@@ -475,7 +490,7 @@ class TestMeetingWorkspaceEvolved(unittest.TestCase):
             "id": 12,
             "method": "tools/call",
             "params": {"name": "vox_get_meeting_summary", "arguments": {"meeting_id": self.m_id}},
-        })
+        }, auth_header=auth_hdr)
         sum_data = json.loads(call_sum["result"]["content"][0]["text"])
         self.assertEqual(sum_data["meeting_id"], self.m_id)
         self.assertIn("offline Whisper", sum_data["executive_summary"])
@@ -490,7 +505,7 @@ class TestMeetingWorkspaceEvolved(unittest.TestCase):
             "id": 13,
             "method": "tools/call",
             "params": {"name": "vox_search_transcripts", "arguments": {"query": "bots", "meeting_id": self.m_id}},
-        })
+        }, auth_header=auth_hdr)
         search_data = json.loads(call_search["result"]["content"][0]["text"])
         self.assertGreaterEqual(len(search_data), 1)
         self.assertIn("without requiring external bots", search_data[0]["text"])
@@ -505,7 +520,7 @@ class TestMeetingWorkspaceEvolved(unittest.TestCase):
             "id": 14,
             "method": "tools/call",
             "params": {"name": "vox_get_my_thoughts", "arguments": {"meeting_id": self.m_id}},
-        })
+        }, auth_header=auth_hdr)
         self.assertIn("error", call_thoughts_locked)
         self.assertEqual(call_thoughts_locked["error"]["code"], -32003)
         self.assertIn("sequestered", call_thoughts_locked["error"]["message"].lower())
@@ -538,7 +553,7 @@ class TestMeetingWorkspaceEvolved(unittest.TestCase):
             "id": 15,
             "method": "tools/call",
             "params": {"name": "vox_get_my_thoughts", "arguments": {"meeting_id": self.m_id}},
-        })
+        }, auth_header=auth_hdr)
         thoughts_data = json.loads(call_thoughts_unlocked["result"]["content"][0]["text"])
         self.assertTrue(thoughts_data["external_mcp_allowed"])
         self.assertIn("Authorized thoughts note", thoughts_data["thoughts"])

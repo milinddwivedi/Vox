@@ -12,7 +12,18 @@ from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import pyaudiowpatch as pyaudio
-from scipy import signal
+
+_SCIPY_SIGNAL = None
+
+
+def _get_scipy_signal():
+    """Lazy-import scipy.signal on first DSP/resampling call (saves ~1.0s & ~40MB on cold startup)."""
+    global _SCIPY_SIGNAL
+    if _SCIPY_SIGNAL is None:
+        from scipy import signal as _sig
+
+        _SCIPY_SIGNAL = _sig
+    return _SCIPY_SIGNAL
 
 from voxlocal.core.logger import get_logger
 
@@ -68,7 +79,7 @@ def resample_audio_to_16k_mono(
 
     if effective_rate != TARGET_SAMPLE_RATE and audio.size:
         g = math.gcd(int(effective_rate), TARGET_SAMPLE_RATE)
-        audio = signal.resample_poly(audio, TARGET_SAMPLE_RATE // g, int(effective_rate) // g).astype(np.float32)
+        audio = _get_scipy_signal().resample_poly(audio, TARGET_SAMPLE_RATE // g, int(effective_rate) // g).astype(np.float32)
 
     return np.clip(audio, -1.0, 1.0)
 
@@ -108,7 +119,7 @@ class StreamResampler:
         end -= end % self.down
         if end <= self._start:
             return np.zeros(0, dtype=np.float32)
-        y = signal.resample_poly(self._buf, self.up, self.down)
+        y = _get_scipy_signal().resample_poly(self._buf, self.up, self.down)
         out = y[self._start * self.up // self.down : end * self.up // self.down]
         keep_from = end - self.pad
         keep_from -= keep_from % self.down
@@ -120,7 +131,7 @@ class StreamResampler:
     def flush(self) -> np.ndarray:
         if self.passthrough or len(self._buf) <= self._start:
             return np.zeros(0, dtype=np.float32)
-        y = signal.resample_poly(self._buf, self.up, self.down)
+        y = _get_scipy_signal().resample_poly(self._buf, self.up, self.down)
         out = y[self._start * self.up // self.down :]
         self._buf = np.zeros(0, dtype=np.float32)
         self._start = 0
@@ -173,15 +184,16 @@ class StudioVocalDSP:
         data = np.nan_to_num(audio.astype(np.float32), copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
 
         # 2. DC offset removal (Pole-Zero DC Blocker)
+        _sig = _get_scipy_signal()
         R = 0.9992
         b_dc = [1.0, -1.0]
         a_dc = [1.0, -R]
-        data = signal.lfilter(b_dc, a_dc, data).astype(np.float32)
+        data = _sig.lfilter(b_dc, a_dc, data).astype(np.float32)
 
         # 3. Sub-bass / Mechanical Rumble High-pass Filter (Butterworth SOS)
         try:
-            sos_hp = signal.butter(3, self.hp_cutoff, btype="highpass", fs=self.fs, output="sos")
-            data = signal.sosfilt(sos_hp, data).astype(np.float32)
+            sos_hp = _sig.butter(3, self.hp_cutoff, btype="highpass", fs=self.fs, output="sos")
+            data = _sig.sosfilt(sos_hp, data).astype(np.float32)
         except Exception:
             pass
 
@@ -246,11 +258,12 @@ class StudioVocalDSP:
             elif ratio60 > 5.0:
                 notches.extend([60.0, 120.0, 180.0])
 
+            _sig = _get_scipy_signal()
             for f_notch in notches:
                 if f_notch < self.fs / 2:
                     # Q=25 gives ~2 Hz notch width, ideal for absorbing slight grid frequency drift (49.8 - 50.2 Hz)
-                    b_n, a_n = signal.iirnotch(f_notch, 25.0, fs=self.fs)
-                    data = signal.lfilter(b_n, a_n, data).astype(np.float32)
+                    b_n, a_n = _sig.iirnotch(f_notch, 25.0, fs=self.fs)
+                    data = _sig.lfilter(b_n, a_n, data).astype(np.float32)
         except Exception:
             pass
         return data
@@ -306,22 +319,26 @@ class StudioVocalDSP:
         if len(audio) < n_fft * 2:
             return audio
         try:
-            win = signal.windows.hann(n_fft, sym=False)
-            freqs, times, Zxx = signal.stft(audio, fs=self.fs, window=win, nperseg=n_fft, noverlap=n_fft - hop_len)
+            _sig = _get_scipy_signal()
+            win = _sig.windows.hann(n_fft, sym=False)
+            freqs, times, Zxx = _sig.stft(audio, fs=self.fs, window=win, nperseg=n_fft, noverlap=n_fft - hop_len)
             mag = np.abs(Zxx)
             phase = np.angle(Zxx)
 
-            # Time-domain frame RMS to accurately detect acoustic pauses (avoids FFT bin averaging dilution)
+            # Relative dynamic-range pause threshold so quiet mics (0.008-0.022 RMS) are never learned as noise
             n_frames = min(mag.shape[1], len(audio) // hop_len)
             frame_rms = np.array([np.sqrt(np.mean(audio[i * hop_len : (i + 1) * hop_len] ** 2)) for i in range(n_frames)])
+            max_rms = float(np.max(frame_rms)) if n_frames > 0 else 0.0
+            rel_thresh = min(0.025, max(1e-4, max_rms * 0.22))
             pause_mask = np.zeros(mag.shape[1], dtype=bool)
-            pause_mask[:n_frames] = frame_rms < 0.025
+            if n_frames > 0 and max_rms > 1e-4:
+                pause_mask[:n_frames] = frame_rms < rel_thresh
 
             if np.sum(pause_mask) >= 3:
                 noise_floor = np.mean(mag[:, pause_mask], axis=1, keepdims=True)
             else:
                 p15 = np.percentile(mag, 15, axis=1, keepdims=True)
-                noise_floor = np.minimum(p15, 0.002)
+                noise_floor = np.minimum(p15, max(1e-5, max_rms * 0.08))
 
             snr = np.maximum(mag / (noise_floor + 1e-9), 1e-4)
             alpha = 1.5
@@ -329,11 +346,11 @@ class StudioVocalDSP:
             gain = np.maximum(1.0 - alpha / (snr ** 1.8), spectral_floor)
 
             b_smooth, a_smooth = [0.45], [1.0, -0.55]
-            gain = signal.lfilter(b_smooth, a_smooth, gain, axis=1)
+            gain = _sig.lfilter(b_smooth, a_smooth, gain, axis=1)
             gain = np.clip(gain, spectral_floor, 1.0)
 
             Zxx_clean = gain * mag * np.exp(1j * phase)
-            _, clean = signal.istft(Zxx_clean, fs=self.fs, window=win, nperseg=n_fft, noverlap=n_fft - hop_len)
+            _, clean = _sig.istft(Zxx_clean, fs=self.fs, window=win, nperseg=n_fft, noverlap=n_fft - hop_len)
             if len(clean) > len(audio):
                 clean = clean[: len(audio)]
             elif len(clean) < len(audio):
@@ -344,17 +361,18 @@ class StudioVocalDSP:
 
     def _apply_vocal_eq(self, data: np.ndarray) -> np.ndarray:
         try:
+            _sig = _get_scipy_signal()
             # Clean boxy low-mid mud (-1.5 dB peaking cut at 320 Hz)
-            sos_mud = signal.butter(2, [260.0, 400.0], btype="bandpass", fs=self.fs, output="sos")
-            mud = signal.sosfilt(sos_mud, data).astype(np.float32)
+            sos_mud = _sig.butter(2, [260.0, 400.0], btype="bandpass", fs=self.fs, output="sos")
+            mud = _sig.sosfilt(sos_mud, data).astype(np.float32)
             data = data - 0.15 * mud
 
             # Vocal clarity & consonant articulation (+2.0 dB boost centered at 3.2 kHz)
             if self.fs >= 8000:
                 hi_band = min(self.fs / 2 - 100, 4800.0)
                 if hi_band > 2200:
-                    sos_clarity = signal.butter(2, [2200.0, hi_band], btype="bandpass", fs=self.fs, output="sos")
-                    clarity = signal.sosfilt(sos_clarity, data).astype(np.float32)
+                    sos_clarity = _sig.butter(2, [2200.0, hi_band], btype="bandpass", fs=self.fs, output="sos")
+                    clarity = _sig.sosfilt(sos_clarity, data).astype(np.float32)
                     data = data + 0.25 * clarity
         except Exception:
             pass
@@ -369,8 +387,9 @@ class StudioVocalDSP:
             if f_high <= f_low:
                 return data
 
-            sos_sib = signal.butter(2, [f_low, f_high], btype="bandpass", fs=self.fs, output="sos")
-            sibilance = signal.sosfilt(sos_sib, data).astype(np.float32)
+            _sig = _get_scipy_signal()
+            sos_sib = _sig.butter(2, [f_low, f_high], btype="bandpass", fs=self.fs, output="sos")
+            sibilance = _sig.sosfilt(sos_sib, data).astype(np.float32)
 
             frame_len = int(0.005 * self.fs)
             n_frames = len(data) // frame_len
@@ -509,6 +528,8 @@ def normalize_speech_audio(audio: np.ndarray, target_peak: float = 0.85,
     """
     if audio.size == 0:
         return audio
+    if not np.all(np.isfinite(audio)):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
     sample = np.abs(audio[:: max(1, audio.size // 400_000)])
     peak = float(np.percentile(sample, 99.9)) if sample.size > 100 else float(sample.max())
     if peak < min_signal_peak or peak >= target_peak:
@@ -742,7 +763,7 @@ class MicrophoneLevelProbe:
                     self.on_error("No working microphone found.")
                 return
             pa = pyaudio.PyAudio()
-            rate = max(16000, int(dev.sample_rate or 48000))
+            rate = int(dev.sample_rate) if int(dev.sample_rate or 0) > 0 else 48000
             channels = max(1, int(dev.channels or 1))
             chunk = 1024
             stream = pa.open(

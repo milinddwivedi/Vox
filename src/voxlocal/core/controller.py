@@ -31,11 +31,18 @@ from PyQt6.QtCore import QCoreApplication, QObject, QTimer, pyqtSignal
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+try:
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+except Exception:
+    pass
 
 def is_pid_alive(pid: Optional[int]) -> bool:
     if not pid or pid <= 0:
         return False
-    h = kernel32.OpenProcess(0x1000, False, pid)
+    h = kernel32.OpenProcess(0x1000, False, int(pid))
     if h:
         kernel32.CloseHandle(h)
         return True
@@ -222,6 +229,7 @@ class AppController(QObject):
     calendar_upcoming_changed = pyqtSignal(list)
     calendar_accounts_changed = pyqtSignal(list)
     calendar_prepare_notetaker_requested = pyqtSignal(object)
+    timezone_changed = pyqtSignal(str)              # (canonical display_timezone ID)
     hotkey_copy_last_requested = pyqtSignal()
     hotkey_paste_last_requested = pyqtSignal()
     hotkey_transform_last_requested = pyqtSignal()
@@ -248,6 +256,11 @@ class AppController(QObject):
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         super().__init__()
         self.config = config or AppConfig.load()
+        try:
+            from voxlocal.core.timezone_service import set_display_timezone as _apply_display_tz
+            _apply_display_tz(getattr(self.config, "display_timezone", "local"))
+        except Exception:
+            pass
         self._shutting_down: bool = False
         self._shutdown_done: bool = False
         self._active_postcall_runner: Optional[Any] = None
@@ -919,8 +932,12 @@ class AppController(QObject):
         logger.info("Meeting capture provider reported call stage closed -> auto-stopping meeting.")
         self.set_meeting_lifecycle_state(MeetingLifecycleState.MEETING_ENDING, "Meeting call window closed — ending recording...")
         try:
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(0, self.stop_meeting_recording)
+            from PyQt6.QtCore import QCoreApplication, QTimer
+            if QCoreApplication.instance() is not None:
+                # Pass `self` as QObject context receiver so delivery succeeds from non-Qt worker threads
+                QTimer.singleShot(0, self, self.stop_meeting_recording)
+            else:
+                self.stop_meeting_recording()
         except Exception:
             self.stop_meeting_recording()
 
@@ -1074,13 +1091,16 @@ class AppController(QObject):
         """Enter non-inserting testing state for microphone calibration and onboarding."""
         with self._state_lock:
             self._set_dictation_state(DictationState.TESTING, "Microphone test active")
-            ok, msg = self.dictation_recorder.start(include_system_audio=False)
-            return ok
+        ok, _msg = self.dictation_recorder.start(include_system_audio=False)
+        if not ok:
+            with self._state_lock:
+                self._set_dictation_state(DictationState.IDLE, "Microphone test unavailable")
+        return ok
 
     def stop_audio_test(self) -> None:
-        """Exit testing state and return to idle."""
+        """Exit testing state and return to idle (stops PortAudio outside _state_lock)."""
+        self.dictation_recorder.stop()
         with self._state_lock:
-            self.dictation_recorder.stop()
             self._set_dictation_state(DictationState.IDLE, "Test completed")
 
     def _on_dictation_error(self, msg: str) -> None:
@@ -1217,22 +1237,29 @@ class AppController(QObject):
                 and isinstance(self.transcriber, LocalWhisperTranscriber)
             ):
                 ep = self._resolve_asr_execution_profile(force_refresh=False)
-                if ep.live_backend == "faster_whisper":
-                    target_model = ep.live_model
-                    self.transcriber.model_name = ep.live_model
-                    self.transcriber.compute_device = ep.live_device
-                    self.transcriber.compute_type = ep.live_compute_type
-                    self.transcriber.cpu_threads = ep.safe_cpu_threads
-                    log_fn = logger.warning if ep.live_model != self.config.whisper_model else logger.info
+                # In v2.x, Phase-2 meeting live_backend is 'disabled'; use dedicated dictation profile
+                # so Tier 1/2/3 hardware sizing still applies to local Whisper voice typing.
+                dict_ep = (
+                    ep
+                    if ep.live_backend == "faster_whisper"
+                    else HardwareProfiler.select_dictation_profile(config=self.config, force_refresh=False)
+                )
+                if dict_ep.live_backend == "faster_whisper":
+                    target_model = dict_ep.live_model
+                    self.transcriber.model_name = dict_ep.live_model
+                    self.transcriber.compute_device = dict_ep.live_device
+                    self.transcriber.compute_type = dict_ep.live_compute_type
+                    self.transcriber.cpu_threads = dict_ep.safe_cpu_threads
+                    log_fn = logger.warning if dict_ep.live_model != self.config.whisper_model else logger.info
                     log_fn(
                         "Hardware profile '%s' selected live ASR '%s' (configured='%s', %s/%s, %d threads)%s",
-                        ep.tier_id,
-                        ep.live_model,
+                        dict_ep.tier_id,
+                        dict_ep.live_model,
                         self.config.whisper_model,
-                        ep.live_device,
-                        ep.live_compute_type,
-                        ep.safe_cpu_threads,
-                        f" — {ep.fallback_reason}" if ep.fallback_reason else "",
+                        dict_ep.live_device,
+                        dict_ep.live_compute_type,
+                        dict_ep.safe_cpu_threads,
+                        f" — {dict_ep.fallback_reason}" if dict_ep.fallback_reason else "",
                     )
         except Exception as exc:
             logger.debug("Adaptive preload profile skipped: %s", exc)
@@ -1355,8 +1382,76 @@ class AppController(QObject):
             except Exception:
                 pass
 
+    def set_display_timezone(self, tz_id: str, *, swap_previous_into_secondary: bool = False) -> str:
+        """Switch VOX's global display timezone across all Calendar views, Home, Notetaker, Exports & Settings."""
+        from voxlocal.core.timezone_service import (
+            canonicalize_timezone_id,
+            get_effective_iana_id,
+            normalize_secondary_timezones,
+            set_display_timezone as _apply_display_tz,
+        )
+
+        prev_id = canonicalize_timezone_id(getattr(self.config, "display_timezone", "local"))
+        prev_eff = get_effective_iana_id(prev_id)
+        canon = _apply_display_tz(tz_id)
+        new_eff = get_effective_iana_id(canon)
+
+        existing_sec = list(getattr(self.config, "calendar_secondary_timezones", []) or [])
+        if swap_previous_into_secondary and prev_eff != new_eff:
+            # Replace the promoted TZ in the secondary list with the previous primary so user never loses it
+            replaced = False
+            updated_sec: List[str] = []
+            for item in existing_sec:
+                if get_effective_iana_id(item) == new_eff and not replaced:
+                    updated_sec.append(prev_eff)
+                    replaced = True
+                else:
+                    updated_sec.append(item)
+            if not replaced:
+                updated_sec.insert(0, prev_eff)
+            existing_sec = updated_sec
+
+        self.config.display_timezone = canon
+        self.config.calendar_secondary_timezones = normalize_secondary_timezones(
+            existing_sec, primary_tz_id=canon, max_secondary=3
+        )
+        self.config.save()
+        self.timezone_changed.emit(canon)
+        if getattr(self, "calendar_engine", None) is not None:
+            try:
+                self.calendar_upcoming_changed.emit(self.calendar_engine.get_upcoming_meetings())
+            except Exception:
+                pass
+        logger.info(
+            "Display timezone switched to: %s (secondary=%s)",
+            canon,
+            self.config.calendar_secondary_timezones,
+        )
+        return canon
+
+    def set_secondary_timezones(self, tz_ids: List[str]) -> List[str]:
+        """Set up to 3 secondary timezones for multi-timezone Day/Week calendar gutters."""
+        from voxlocal.core.timezone_service import normalize_secondary_timezones
+
+        prim = getattr(self.config, "display_timezone", "local")
+        clean = normalize_secondary_timezones(list(tz_ids or []), primary_tz_id=prim, max_secondary=3)
+        self.config.calendar_secondary_timezones = clean
+        self.config.save()
+        self.timezone_changed.emit(str(prim or "local"))
+        return clean
+
+    def promote_secondary_timezone_to_primary(self, tz_id: str) -> str:
+        """Promote a secondary Week/Day timezone column to Primary while preserving the old Primary in secondary."""
+        return self.set_display_timezone(tz_id, swap_previous_into_secondary=True)
+
     def update_setting(self, key: str, value: Any) -> None:
         """Persist a single config field from UI controls and apply runtime side effects."""
+        if key == "display_timezone":
+            self.set_display_timezone(str(value))
+            return
+        if key == "calendar_secondary_timezones":
+            self.set_secondary_timezones(list(value or []))
+            return
         if key == "flow_bar_edge":
             self.set_flow_bar_edge(str(value))
             return
@@ -1370,16 +1465,36 @@ class AppController(QObject):
         self.config.save()
         if key in (
             "hands_free_double_tap",
+            "notetaker_triple_tap",
             "dictation_hotkey",
             "ptt_hotkey",
             "meeting_hotkey",
+            "dictation_mode",
+            "enable_voice_typing_hotkey",
             "hotkey_mode",
             "hotkeys_enabled",
+            "scratchpad_hotkey",
+            "transform_hotkey",
+            "paste_last_hotkey",
+            "copy_last_hotkey",
         ):
             try:
                 self.apply_hotkey_config()
             except Exception as e:
                 logger.warning("Failed reapplying hotkeys after %s update: %s", key, e)
+        if key in (
+            "mic_device_index",
+            "mic_device_name",
+            "loopback_device_index",
+            "loopback_device_name",
+            "dictation_include_system_audio",
+        ):
+            self._cached_mic_device = None
+            self._cached_loop_devices = None
+            try:
+                AudioDeviceManager.invalidate_cache()
+            except Exception:
+                pass
 
     def hide_flow_bar_temporarily(self, hours: float = 1.0) -> None:
         dur_s = max(60.0, float(hours) * 3600.0)
@@ -2271,15 +2386,27 @@ class AppController(QObject):
             if hist:
                 text = str(hist[0].get("final_text", ""))
         if text:
+            copied = False
             try:
-                from voxlocal.win32.clipboard import set_clipboard_text
-                set_clipboard_text(text)
+                copied = bool(self.text_inserter._set_clipboard_text(text))
             except Exception:
-                from PyQt6.QtWidgets import QApplication
-                cb = QApplication.clipboard()
-                if cb:
-                    cb.setText(text)
-            self.notification_requested.emit("VOX", "Copied last transcript to clipboard.")
+                copied = False
+            if not copied:
+                # Only touch QApplication.clipboard() if already on the Qt GUI thread
+                try:
+                    from PyQt6.QtCore import QThread
+                    from PyQt6.QtWidgets import QApplication
+
+                    app = QApplication.instance()
+                    if app is not None and QThread.currentThread() == app.thread():
+                        cb = app.clipboard()
+                        if cb:
+                            cb.setText(text)
+                            copied = True
+                except Exception:
+                    pass
+            if copied:
+                self.notification_requested.emit("VOX", "Copied last transcript to clipboard.")
         self.hotkey_copy_last_requested.emit()
         return text
 
@@ -2520,13 +2647,21 @@ class AppController(QObject):
         elif self._dictation_state in ("listening", "speaking", "processing") and self.dictation_recorder.is_recording:
             self.stop_dictation_and_insert()
         else:
-            if getattr(self.config, "dictation_mode", "toggle") == "ptt":
+            if getattr(self.config, "dictation_mode", "toggle") in ("ptt", "push_to_talk"):
                 self.start_dictation()
             else:
                 self.start_hands_free_typing()
 
     def start_hands_free_typing(self) -> bool:
         """Start continuous hands-free voice typing."""
+        if hasattr(self, "metering") and hasattr(self, "entitlement"):
+            can_start, reason = self.metering.can_start_dictation(self.entitlement)
+            if not can_start:
+                msg = reason or "Weekly dictation quota reached (3,000 words). Upgrade to VOX Pro for unlimited voice typing."
+                self.notification_requested.emit("Weekly Dictation Limit Reached", msg)
+                self.quota_warning.emit("dictation_words", 3000, 3000)
+                self.upgrade_dialog_requested.emit(msg)
+                return False
         if self._capture_state in ("recording", "paused"):
             self.notification_requested.emit(
                 "Voice Typing Unavailable",
@@ -2638,7 +2773,7 @@ class AppController(QObject):
         return bool(
             self._hands_free_active
             or getattr(self.dictation_recorder, "is_recording", False)
-            or self._dictation_state in ("listening", "speaking", DictationState.LISTENING.value, DictationState.SPEAKING.value)
+            or self._dictation_state in ("listening", "speaking", DictationState.LISTENING.value)
         )
 
     def _interim_transcription_loop(self) -> None:
@@ -2900,18 +3035,6 @@ class AppController(QObject):
                 target=target,
             )
 
-        if ok:
-            self._session_committed_any = True
-            if hasattr(self, "metering") and self.metering is not None:
-                try:
-                    self.metering.record_committed_dictation(
-                        final_text,
-                        dictation_id=getattr(self, "_last_dictation_id", None),
-                    )
-                    self.usage_updated.emit(self.metering.get_weekly_usage())
-                except Exception as m_exc:
-                    logger.debug("Metering dictation record error: %s", m_exc)
-
         self._last_dictation_id = self.db.add_dictation_entry(
             raw_text=raw_text,
             final_text=final_text,
@@ -2922,6 +3045,18 @@ class AppController(QObject):
             status="completed" if ok else "failed",
             app_category=app_category,
         )
+
+        if ok:
+            self._session_committed_any = True
+            if hasattr(self, "metering") and self.metering is not None:
+                try:
+                    self.metering.record_committed_dictation(
+                        final_text,
+                        dictation_id=self._last_dictation_id,
+                    )
+                    self.usage_updated.emit(self.metering.get_weekly_usage())
+                except Exception as m_exc:
+                    logger.debug("Metering dictation record error: %s", m_exc)
         return final_text, ok, method_used, win_title, proc_name
 
     def _process_streaming_worker(self, audio_16k: np.ndarray, duration_sec: float) -> None:
@@ -3156,6 +3291,7 @@ class AppController(QObject):
             self._last_emitted_target_info = (target.hwnd, target.title or "Untitled Window", target.process_name or "")
             self.target_window_changed.emit(target.title or "Untitled Window", target.process_name or "")
 
+        used_cached = self._cached_mic_device is not None or self._cached_loop_devices is not None
         if self._cached_mic_device is None:
             self._cached_mic_device = AudioDeviceManager.resolve_microphone(
                 self.config.mic_device_index, self.config.mic_device_name, use_cache=True
@@ -3179,18 +3315,63 @@ class AppController(QObject):
             resolved_mic_device=self._cached_mic_device,
             resolved_loop_devices=self._cached_loop_devices,
         )
+        if not ok and used_cached:
+            # Invalidate stale cached device handles (e.g. unplugged USB/Bluetooth headset) and retry once
+            self._cached_mic_device = None
+            self._cached_loop_devices = None
+            try:
+                AudioDeviceManager.invalidate_cache()
+            except Exception:
+                pass
+            self._cached_mic_device = AudioDeviceManager.resolve_microphone(
+                self.config.mic_device_index, self.config.mic_device_name, use_cache=False
+            )
+            self._cached_loop_devices = (
+                AudioDeviceManager.resolve_loopbacks_list(
+                    self.config.loopback_device_index, self.config.loopback_device_name, use_cache=False
+                )
+                if self.config.dictation_include_system_audio
+                else []
+            )
+            ok, msg = self.dictation_recorder.start(
+                preferred_device_index=self.config.mic_device_index,
+                preferred_device_name=self.config.mic_device_name,
+                include_system_audio=self.config.dictation_include_system_audio,
+                preferred_loopback_index=self.config.loopback_device_index,
+                preferred_loopback_name=self.config.loopback_device_name,
+                mic_gain=self.config.mic_gain,
+                resolved_mic_device=self._cached_mic_device,
+                resolved_loop_devices=self._cached_loop_devices,
+            )
         if not ok:
+            self._cached_mic_device = None
+            self._cached_loop_devices = None
             self._clear_dictation_target()
-            self._set_dictation_state(DictationState.ERROR, msg)
+            with self._state_lock:
+                self._set_dictation_state(DictationState.ERROR, msg)
             return False
 
-        if self._ptt_stop_pending:
+        with self._state_lock:
+            cancelled = bool(self._dictation_cancelled or self._cancel_startup_requested or session_id != self._dictation_session_id)
+            ptt_stop_now = bool(self._ptt_stop_pending)
+            if not cancelled and not ptt_stop_now:
+                self._set_dictation_state(DictationState.LISTENING, f"Listening -> {target_desc}...")
+
+        if cancelled:
+            logger.info("Dictation cancelled during device startup; discarding capture")
+            self.dictation_recorder.stop()
+            self._clear_dictation_target()
+            with self._state_lock:
+                self._set_dictation_state(DictationState.IDLE, "Cancelled")
+            return False
+
+        if ptt_stop_now:
             logger.info("PTT key released during startup; stopping immediately")
-            self._set_dictation_state(DictationState.LISTENING, "Listening...")
+            with self._state_lock:
+                self._set_dictation_state(DictationState.LISTENING, "Listening...")
             self.stop_dictation_and_insert()
             return True
 
-        self._set_dictation_state(DictationState.LISTENING, f"Listening -> {target_desc}...")
         return True
 
     def stop_dictation_and_insert(self) -> None:
@@ -3205,20 +3386,25 @@ class AppController(QObject):
                 return
 
             self._set_dictation_state(DictationState.STOPPING, "Finalizing speech...")
-            self.dictation_interim_updated.emit("", "")
-
-            audio_16k, duration_sec = self.dictation_recorder.stop()
             target = self._get_current_dictation_target()
             session_id = self._dictation_session_id
 
+        self.dictation_interim_updated.emit("", "")
+        # Stop PortAudio outside _state_lock to prevent ABBA deadlock with audio callbacks
+        audio_16k, duration_sec = self.dictation_recorder.stop()
+
+        with self._state_lock:
+            if self._dictation_cancelled or session_id != self._dictation_session_id:
+                self._set_dictation_state(DictationState.IDLE, "Cancelled")
+                return
             self._set_dictation_state(DictationState.PROCESSING, "Transcribing locally...")
 
-            threading.Thread(
-                target=self._process_dictation_worker,
-                args=(audio_16k, duration_sec, target, session_id),
-                name="DictationTranscribeWorker",
-                daemon=True,
-            ).start()
+        threading.Thread(
+            target=self._process_dictation_worker,
+            args=(audio_16k, duration_sec, target, session_id),
+            name="DictationTranscribeWorker",
+            daemon=True,
+        ).start()
 
     def cancel_dictation(self) -> None:
         """Cancel active dictation (hands-free or single-shot) and discard buffered audio without inserting."""

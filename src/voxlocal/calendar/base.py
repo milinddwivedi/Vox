@@ -16,6 +16,14 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+from voxlocal.core.timezone_service import (
+    convert_to_display_tz,
+    get_display_timezone_id,
+    get_display_tzinfo,
+    get_tz_short_label,
+    now_in_display_tz,
+)
+
 
 class CalendarProviderType(str, Enum):
     MS_GRAPH = "ms_graph"
@@ -147,22 +155,41 @@ class CalendarMeeting:
     @property
     def local_start_time(self) -> datetime:
         st = self.start_time
-        if st.tzinfo is not None:
-            try:
-                return st.astimezone()
-            except Exception:
-                return st
-        return st
+        try:
+            disp_tz = get_display_tzinfo()
+            if self.is_all_day:
+                # RFC 5545 all-day events are floating calendar dates — keep date anchored across display TZ switches
+                base_d = st.astimezone().date() if st.tzinfo is not None else st.date()
+                return datetime(base_d.year, base_d.month, base_d.day, 0, 0, 0, tzinfo=disp_tz)
+            if st.tzinfo is not None:
+                return convert_to_display_tz(st)
+            return st.replace(tzinfo=disp_tz)
+        except Exception:
+            if st.tzinfo is not None:
+                try:
+                    return st.astimezone()
+                except Exception:
+                    return st
+            return st
 
     @property
     def local_end_time(self) -> datetime:
         et = self.end_time
-        if et.tzinfo is not None:
-            try:
-                return et.astimezone()
-            except Exception:
-                return et
-        return et
+        try:
+            disp_tz = get_display_tzinfo()
+            if self.is_all_day:
+                base_d = et.astimezone().date() if et.tzinfo is not None else et.date()
+                return datetime(base_d.year, base_d.month, base_d.day, 0, 0, 0, tzinfo=disp_tz)
+            if et.tzinfo is not None:
+                return convert_to_display_tz(et)
+            return et.replace(tzinfo=disp_tz)
+        except Exception:
+            if et.tzinfo is not None:
+                try:
+                    return et.astimezone()
+                except Exception:
+                    return et
+            return et
 
     @property
     def duration_minutes(self) -> int:
@@ -206,7 +233,7 @@ class CalendarMeeting:
     @property
     def is_past(self) -> bool:
         try:
-            now = datetime.now().astimezone()
+            now = now_in_display_tz()
             if self.is_all_day:
                 dates = self.local_dates
                 return bool(dates and dates[-1] < now.date())
@@ -219,20 +246,18 @@ class CalendarMeeting:
 
     @property
     def is_today(self) -> bool:
-        st_local = self.local_start_time
-        now = datetime.now(st_local.tzinfo) if st_local.tzinfo else datetime.now()
+        now = now_in_display_tz()
         return self.occurs_on_date(now.date())
 
     @property
     def is_tomorrow(self) -> bool:
-        st_local = self.local_start_time
-        now = datetime.now(st_local.tzinfo) if st_local.tzinfo else datetime.now()
+        now = now_in_display_tz()
         return self.occurs_on_date((now + timedelta(days=1)).date())
 
     @property
     def is_this_week(self) -> bool:
         st_local = self.local_start_time
-        now = datetime.now(st_local.tzinfo) if st_local.tzinfo else datetime.now()
+        now = now_in_display_tz()
         today = now.date()
         end_win = today + timedelta(days=7)
         dates = self.local_dates
@@ -247,7 +272,11 @@ class CalendarMeeting:
                 return False
             ls = self.local_start_time
             le = self.local_end_time
-            now = datetime.now(ls.tzinfo) if ls.tzinfo else datetime.now()
+            now = now_in_display_tz()
+            if ls.tzinfo is None:
+                ls = ls.replace(tzinfo=now.tzinfo)
+            if le.tzinfo is None:
+                le = le.replace(tzinfo=now.tzinfo)
             return ls <= now <= le
         except Exception:
             return False
@@ -291,6 +320,13 @@ class CalendarMeeting:
             dur = self.duration_minutes
             dur_str = f"{dur}m" if dur < 60 else f"{dur // 60}h {dur % 60}m" if dur % 60 else f"{dur // 60}h"
             return f"{st_str} - {et_str} ({dur_str})"
+        except Exception:
+            return ""
+
+    @property
+    def display_tz_abbr(self) -> str:
+        try:
+            return get_tz_short_label(get_display_timezone_id(), ref_dt=self.local_start_time)
         except Exception:
             return ""
 

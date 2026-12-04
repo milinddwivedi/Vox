@@ -87,6 +87,7 @@ module.exports = async function handler(req, res) {
       ent = entRow || null;
     } catch (_) {}
 
+    const nowMs = Date.now();
     if (isMasterAdmin) {
       plan = 'pro_annual';
       isPro = true;
@@ -100,16 +101,18 @@ module.exports = async function handler(req, res) {
         .limit(1)
         .maybeSingle();
 
-      if (sub && (sub.plan_id === 'pro' || sub.plan_id === 'pro_monthly' || sub.plan_id === 'pro_annual')) {
+      const subEndMs = sub && sub.current_period_end ? Date.parse(sub.current_period_end) : NaN;
+      const subNotExpired = !Number.isFinite(subEndMs) || subEndMs > nowMs;
+
+      if (sub && subNotExpired && (sub.plan_id === 'pro' || sub.plan_id === 'pro_monthly' || sub.plan_id === 'pro_annual')) {
         plan = sub.billing_interval === 'annual' ? 'pro_annual' : 'pro_monthly';
         isPro = true;
-      } else if (ent && ent.is_pro) {
+      } else if (ent && ent.is_pro && (!sub || subNotExpired)) {
         plan = ent.plan_id || 'pro_monthly';
         isPro = true;
       }
     }
 
-    const nowMs = Date.now();
     const now = Math.floor(nowMs / 1000);
     const exp = now + 7 * 86400; // 7 days offline continuity window
     const nowIso = new Date(nowMs).toISOString();

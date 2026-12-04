@@ -482,10 +482,18 @@ def extract_speaker_embedding(
 
 
 def speaker_cosine_distance(u: np.ndarray, v: np.ndarray) -> float:
-    """Compute cosine distance in [0.0, 2.0] between two speaker embeddings."""
-    dot = float(np.dot(u, v))
-    norm_u = float(np.linalg.norm(u))
-    norm_v = float(np.linalg.norm(v))
+    """Compute cosine distance in [0.0, 2.0] between two speaker embeddings (shape & NaN safe)."""
+    if u is None or v is None:
+        return 1.0
+    ua = np.asarray(u, dtype=np.float32).reshape(-1)
+    va = np.asarray(v, dtype=np.float32).reshape(-1)
+    if ua.size == 0 or ua.size != va.size:
+        return 1.0
+    if not (np.all(np.isfinite(ua)) and np.all(np.isfinite(va))):
+        return 1.0
+    dot = float(np.dot(ua, va))
+    norm_u = float(np.linalg.norm(ua))
+    norm_v = float(np.linalg.norm(va))
     if norm_u < 1e-6 or norm_v < 1e-6:
         return 1.0
     cosine_sim = dot / (norm_u * norm_v)
@@ -618,25 +626,42 @@ class LocalSpeakerProfileStore:
         import json
 
         with self._lock:
+            tmp_p: Optional[Path] = None
             try:
                 os.makedirs(self.path.parent, exist_ok=True)
                 payload = {
                     "version": 1,
                     "profiles": {k: [round(float(x), 6) for x in v.tolist()] for k, v in self.profiles.items()},
                 }
-                self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                tmp_p = self.path.parent / f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                tmp_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                os.replace(tmp_p, self.path)
+                tmp_p = None
             except Exception as exc:
                 logger.debug("Could not save speaker profiles: %s", exc)
+            finally:
+                if tmp_p is not None and tmp_p.exists():
+                    try:
+                        tmp_p.unlink()
+                    except OSError:
+                        pass
 
     def enroll(self, speaker_name: str, audio_or_emb: np.ndarray) -> bool:
         clean_name = (speaker_name or "").strip()
         if not clean_name:
             return False
-        emb = (
-            audio_or_emb
-            if (audio_or_emb.ndim == 1 and audio_or_emb.size == 16)
-            else extract_speaker_embedding(audio_or_emb)
-        )
+        if audio_or_emb is None:
+            return False
+        if audio_or_emb.ndim == 1 and audio_or_emb.size == 16:
+            emb_raw = np.asarray(audio_or_emb, dtype=np.float32)
+            if not np.all(np.isfinite(emb_raw)):
+                return False
+            en = float(np.linalg.norm(emb_raw))
+            if en <= 1e-6:
+                return False
+            emb = (emb_raw / en).astype(np.float32)
+        else:
+            emb = extract_speaker_embedding(audio_or_emb)
         if emb is None:
             return False
         with self._lock:
@@ -843,7 +868,7 @@ class PersistentSpeakerDiarizer:
                 chosen_idx = len(self.centroids) - 1
                 if self.profile_store is not None:
                     matched = self.profile_store.match(emb)
-                    if matched:
+                    if matched and matched[0] not in self.custom_labels.values():
                         self.custom_labels[chosen_idx] = matched[0]
                 spk_conf = round(max(0.70, min(0.96, 1.0 - (0.3 * best_raw_dist))), 2)
             else:
@@ -1808,9 +1833,10 @@ class LocalWhisperTranscriber:
                     )
                     if language in ("en+hi", "hinglish", "hi_latn"):
                         resolved_lang = self._resolve_bilingual_lang(probe_info)
-                    elif detected in ("hi", "ur", "ne", "mr", "pa") or language_probability < 0.65:
+                    elif detected in ("hi", "ur", "ne", "mr", "pa"):
                         resolved_lang = self._resolve_bilingual_lang(probe_info)
                     else:
+                        # In pure 'auto' mode, preserve detected non-Indic languages (fr/es/de/ja/etc.)
                         resolved_lang = detected
 
             prompt_for_pass = effective_prompt
@@ -2081,10 +2107,9 @@ class LocalWhisperTranscriber:
 
         if not is_en_only and info is not None and language in bilingual_modes:
             detected = getattr(info, "language", "en")
-            prob = float(getattr(info, "language_probability", 1.0))
             if language in ("en+hi", "hinglish", "hi_latn"):
                 target_lang = self._resolve_bilingual_lang(info)
-            elif detected in ("hi", "ur", "ne", "mr", "pa") or prob < 0.65:
+            elif detected in ("hi", "ur", "ne", "mr", "pa"):
                 target_lang = self._resolve_bilingual_lang(info)
             else:
                 target_lang = detected
@@ -2178,6 +2203,10 @@ class LocalWhisperTranscriber:
         if audio_16k.size < int(0.35 * TARGET_SAMPLE_RATE):
             return "", 0.0
 
+        audio_16k = np.asarray(audio_16k, dtype=np.float32)
+        if not np.all(np.isfinite(audio_16k)):
+            audio_16k = np.nan_to_num(audio_16k, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
+
         raw_peak = float(np.max(np.abs(audio_16k)))
         if raw_peak < 0.0004:
             return "", 0.0
@@ -2193,7 +2222,7 @@ class LocalWhisperTranscriber:
             self.ensure_loaded()
             if self._model is None:
                 logger.warning("Whisper model is still initializing; skipping audio frame.")
-                return [], None
+                return "", 0.0
 
         is_en_only = self.model_name.endswith(".en")
         bilingual_modes = ("", "auto", "en+hi", "hinglish", "hi_latn")
@@ -2203,26 +2232,34 @@ class LocalWhisperTranscriber:
         aux_model = self._get_fast_interim_model()
         if aux_model is not None:
             try:
-                segs, _ = aux_model.transcribe(
-                    norm_audio,
-                    language=lang_arg,
-                    beam_size=1,
-                    best_of=1,
-                    temperature=0.0,
-                    no_speech_threshold=0.85,
-                    log_prob_threshold=None,
-                    compression_ratio_threshold=2.8,
-                    initial_prompt=prompt,
-                    vad_filter=False,
-                    condition_on_previous_text=False,
-                )
-                text_parts = [
-                    s.text.strip()
-                    for s in segs
-                    if s.text.strip()
-                    and getattr(s, "no_speech_prob", 0.0) < 0.85
-                    and not is_hallucination(s.text.strip())
-                ]
+                # Serialize CTranslate2 inference when aux_model aliases self._model
+                use_lock = (aux_model is self._model)
+                if use_lock:
+                    self._lock.acquire()
+                try:
+                    segs, _ = aux_model.transcribe(
+                        norm_audio,
+                        language=lang_arg,
+                        beam_size=1,
+                        best_of=1,
+                        temperature=0.0,
+                        no_speech_threshold=0.85,
+                        log_prob_threshold=None,
+                        compression_ratio_threshold=2.8,
+                        initial_prompt=prompt,
+                        vad_filter=False,
+                        condition_on_previous_text=False,
+                    )
+                    text_parts = [
+                        s.text.strip()
+                        for s in segs
+                        if s.text.strip()
+                        and getattr(s, "no_speech_prob", 0.0) < 0.85
+                        and not is_hallucination(s.text.strip())
+                    ]
+                finally:
+                    if use_lock:
+                        self._lock.release()
                 return " ".join(text_parts).strip(), 0.90
             except Exception as aux_exc:
                 logger.debug("Auxiliary interim decode fallback to primary: %s", aux_exc)
@@ -2593,28 +2630,38 @@ class LocalWhisperTranscriber:
         max_chunk_samp = int(max_chunk_sec * TARGET_SAMPLE_RATE)
         hard_cap_samp = int(24.0 * TARGET_SAMPLE_RATE)
 
-        padded: List[Tuple[int, int]] = []
-        for sp in raw_spans:
-            s = max(0, int(sp["start"]) - pad_samp)
-            e = min(n_samples, int(sp["end"]) + pad_samp)
-            if e - s >= int(0.15 * TARGET_SAMPLE_RATE):
-                padded.append((s, e))
-
-        if not padded:
+        # Group raw unpadded spans first, then apply symmetric padding with midpoint clamping
+        # so padding from chunk N never bisects opening words of chunk N+1!
+        raw_pairs: List[Tuple[int, int]] = [
+            (max(0, int(sp["start"])), min(n_samples, int(sp["end"])))
+            for sp in raw_spans
+            if int(sp["end"]) > int(sp["start"])
+        ]
+        if not raw_pairs:
             return []
 
-        grouped: List[Tuple[int, int]] = []
-        cur_s, cur_e = padded[0]
-        for s, e in padded[1:]:
+        raw_grouped: List[Tuple[int, int]] = []
+        cur_s, cur_e = raw_pairs[0]
+        for s, e in raw_pairs[1:]:
             if e <= cur_e:
                 continue
-            s_adj = max(s, cur_e) if (s < cur_e and (e - cur_s) > max_chunk_samp) else s
-            if (s_adj - cur_e) <= merge_gap_samp and (e - cur_s) <= max_chunk_samp:
+            if (s - cur_e) <= merge_gap_samp and (e - cur_s) <= max_chunk_samp:
                 cur_e = max(cur_e, e)
             else:
-                grouped.append((cur_s, cur_e))
-                cur_s, cur_e = max(s, cur_e), e
-        grouped.append((cur_s, cur_e))
+                raw_grouped.append((cur_s, cur_e))
+                cur_s, cur_e = s, e
+        raw_grouped.append((cur_s, cur_e))
+
+        grouped: List[Tuple[int, int]] = []
+        for idx_g, (gs, ge) in enumerate(raw_grouped):
+            lo_bound = 0 if idx_g == 0 else (raw_grouped[idx_g - 1][1] + gs) // 2
+            hi_bound = n_samples if idx_g == len(raw_grouped) - 1 else (ge + raw_grouped[idx_g + 1][0]) // 2
+            ps = max(lo_bound, gs - pad_samp)
+            pe = min(hi_bound, ge + pad_samp)
+            if pe - ps >= int(0.15 * TARGET_SAMPLE_RATE):
+                grouped.append((ps, pe))
+        if not grouped:
+            return []
 
         final_spans: List[Tuple[int, int]] = []
         frame_sz = int(0.05 * TARGET_SAMPLE_RATE)
@@ -2710,28 +2757,37 @@ class LocalWhisperTranscriber:
         merge_gap_samp = int(0.45 * TARGET_SAMPLE_RATE)
         hard_cap_samp = int(max_speech_sec * TARGET_SAMPLE_RATE)
 
-        padded: List[Tuple[int, int]] = []
-        for sp in raw_spans:
-            s = max(0, int(sp["start"]) - pad_samp)
-            e = min(n_samples, int(sp["end"]) + pad_samp)
-            if e - s >= int(0.15 * TARGET_SAMPLE_RATE):
-                padded.append((s, e))
-        if not padded:
+        # Group raw spans before padding and clamp overlapping pads at the midpoint between spans
+        raw_pairs: List[Tuple[int, int]] = [
+            (max(0, int(sp["start"])), min(n_samples, int(sp["end"])))
+            for sp in raw_spans
+            if int(sp["end"]) > int(sp["start"])
+        ]
+        if not raw_pairs:
             return []
 
-        # Merge tiny intra-phrase pauses and clamp out overlaps
-        merged: List[Tuple[int, int]] = []
-        cur_s, cur_e = padded[0]
-        for s, e in padded[1:]:
+        raw_merged: List[Tuple[int, int]] = []
+        cur_s, cur_e = raw_pairs[0]
+        for s, e in raw_pairs[1:]:
             if e <= cur_e:
                 continue
-            s_adj = max(s, cur_e) if (s < cur_e and (e - cur_s) > hard_cap_samp) else s
-            if (s_adj - cur_e) <= merge_gap_samp and (e - cur_s) <= hard_cap_samp:
+            if (s - cur_e) <= merge_gap_samp and (e - cur_s) <= hard_cap_samp:
                 cur_e = max(cur_e, e)
             else:
-                merged.append((cur_s, cur_e))
-                cur_s, cur_e = max(s, cur_e), e
-        merged.append((cur_s, cur_e))
+                raw_merged.append((cur_s, cur_e))
+                cur_s, cur_e = s, e
+        raw_merged.append((cur_s, cur_e))
+
+        merged: List[Tuple[int, int]] = []
+        for idx_m, (ms, me) in enumerate(raw_merged):
+            lo_b = 0 if idx_m == 0 else (raw_merged[idx_m - 1][1] + ms) // 2
+            hi_b = n_samples if idx_m == len(raw_merged) - 1 else (me + raw_merged[idx_m + 1][0]) // 2
+            ps = max(lo_b, ms - pad_samp)
+            pe = min(hi_b, me + pad_samp)
+            if pe - ps >= int(0.15 * TARGET_SAMPLE_RATE):
+                merged.append((ps, pe))
+        if not merged:
+            return []
 
         # Split any continuous single span > max_speech_sec at quietest 50ms energy valley
         bounded_spans: List[Dict[str, int]] = []
@@ -3411,13 +3467,23 @@ class LocalWhisperTranscriber:
             curr_lower = curr_txt.lower()
             nxt_lower = nxt_txt.lower()
 
-            # Deduplication for chunk overlaps / retries:
+            # Word-boundary-safe deduplication for chunk overlaps / retries (keeps raw_text & normalized_text synced)
             if same_speaker and (time_dist <= 1.5 or pause <= 0.2):
-                if nxt_lower == curr_lower or nxt_lower in curr_lower:
+                is_nxt_sub = nxt_lower == curr_lower or bool(
+                    nxt_lower and re.search(rf"(?<!\w){re.escape(nxt_lower)}(?!\w)", curr_lower)
+                )
+                is_curr_sub = bool(
+                    curr_lower and re.search(rf"(?<!\w){re.escape(curr_lower)}(?!\w)", nxt_lower)
+                )
+                if is_nxt_sub:
                     curr["end_time"] = max(float(curr.get("end_time", 0.0)), float(nxt.get("end_time", 0.0)))
                     continue
-                if curr_lower in nxt_lower:
+                if is_curr_sub:
                     curr["text"] = nxt_txt
+                    if nxt.get("raw_text"):
+                        curr["raw_text"] = nxt.get("raw_text")
+                    if nxt.get("normalized_text"):
+                        curr["normalized_text"] = nxt.get("normalized_text")
                     curr["end_time"] = max(float(curr.get("end_time", 0.0)), float(nxt.get("end_time", 0.0)))
                     curr["confidence"] = max(float(curr.get("confidence", 0.8)), float(nxt.get("confidence", 0.8)))
                     continue
@@ -3434,6 +3500,12 @@ class LocalWhisperTranscriber:
                     curr["raw_text"] = f"{curr_raw} {nxt_raw}"
                 elif nxt_raw:
                     curr["raw_text"] = nxt_raw
+                curr_norm = str(curr.get("normalized_text", "")).strip()
+                nxt_norm = str(nxt.get("normalized_text", "")).strip()
+                if curr_norm and nxt_norm:
+                    curr["normalized_text"] = f"{curr_norm} {nxt_norm}"
+                elif nxt_norm:
+                    curr["normalized_text"] = nxt_norm
                 curr["confidence"] = round((float(curr.get("confidence", 0.0)) + float(nxt.get("confidence", 0.0))) / 2.0, 2)
                 c_lp = curr.get("raw_model_score")
                 n_lp = nxt.get("raw_model_score")

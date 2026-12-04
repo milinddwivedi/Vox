@@ -699,8 +699,9 @@ class AnnotationEngine:
                 return
             items_to_render = [copy.deepcopy(item) for item in self._items]
             spotlight = self._active_spotlight
+            laser = self._laser_pos
 
-        if not items_to_render and spotlight is None:
+        if not items_to_render and spotlight is None and laser is None:
             return
 
         h, w = bgra_buf.shape[:2]
@@ -721,8 +722,12 @@ class AnnotationEngine:
                     block_size=12,
                 )
 
-        # 2. Render vector annotations onto bgra_buf via in-place QPainter if non-blur items present
-        has_vector_items = any(it.kind != "blur" for it in items_to_render) or (spotlight is not None)
+        # 2. Render vector annotations onto bgra_buf via in-place QPainter (use Format_RGB32 so GDI alpha=0 doesn't turn translucent overlays black!)
+        has_vector_items = (
+            any(it.kind != "blur" for it in items_to_render)
+            or (spotlight is not None)
+            or (laser is not None)
+        )
         if has_vector_items:
             try:
                 qimg = QImage(
@@ -730,7 +735,7 @@ class AnnotationEngine:
                     w,
                     h,
                     w * 4,
-                    QImage.Format.Format_ARGB32,
+                    QImage.Format.Format_RGB32,
                 )
                 painter = QPainter(qimg)
                 try:
