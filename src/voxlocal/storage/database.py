@@ -515,6 +515,7 @@ class LocalDatabase:
                     platform TEXT DEFAULT 'generic',
                     is_online INTEGER DEFAULT 0,
                     is_cancelled INTEGER DEFAULT 0,
+                    is_all_day INTEGER DEFAULT 0,
                     is_recurring INTEGER DEFAULT 0,
                     description TEXT DEFAULT '',
                     source_accounts_json TEXT DEFAULT '[]',
@@ -623,6 +624,7 @@ class LocalDatabase:
                 "ALTER TABLE meetings ADD COLUMN open_questions_json TEXT DEFAULT '[]';",
                 "ALTER TABLE meetings ADD COLUMN requirements_json TEXT DEFAULT '[]';",
                 "ALTER TABLE meetings ADD COLUMN options_json TEXT DEFAULT '[]';",
+                "ALTER TABLE calendar_events ADD COLUMN is_all_day INTEGER DEFAULT 0;",
                 # action_items rich fields
                 "ALTER TABLE action_items ADD COLUMN priority TEXT DEFAULT '';",
                 "ALTER TABLE action_items ADD COLUMN context TEXT DEFAULT '';",
@@ -4252,6 +4254,7 @@ class LocalDatabase:
                     plat = str(ev.get("platform") or "generic")
                     is_on = 1 if ev.get("is_online") else 0
                     is_canc = 1 if ev.get("is_cancelled") else 0
+                    is_allday = 1 if ev.get("is_all_day") else 0
                     is_rec = 1 if ev.get("is_recurring") else 0
                     desc = str(ev.get("description") or "")
                     src_accs = json.dumps(ev.get("source_accounts") or [])
@@ -4281,6 +4284,7 @@ class LocalDatabase:
                     plat = str(getattr(ev, "platform", "generic") or "generic")
                     is_on = 1 if getattr(ev, "is_online", False) else 0
                     is_canc = 1 if getattr(ev, "is_cancelled", False) else 0
+                    is_allday = 1 if getattr(ev, "is_all_day", False) else 0
                     is_rec = 1 if getattr(ev, "is_recurring", False) else 0
                     desc = str(getattr(ev, "description", "") or "")
                     src_accs = json.dumps(getattr(ev, "source_accounts", []) or [])
@@ -4298,9 +4302,9 @@ class LocalDatabase:
                         is_modified_occurrence, timezone_name, conference_id,
                         title, start_time, end_time, location, join_url,
                         attendees, organizer, platform, is_online, is_cancelled,
-                        is_recurring, description, source_accounts_json,
+                        is_all_day, is_recurring, description, source_accounts_json,
                         source_providers_json, source_event_ids_json, last_synced_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ev_id, uid, ev_acc, ptype, pacc,
@@ -4308,7 +4312,7 @@ class LocalDatabase:
                         mod_occ, tz_name, conf_id,
                         title, st, et, loc, jurl,
                         att, org, plat, is_on, is_canc,
-                        is_rec, desc, src_accs, src_provs, src_ids, now,
+                        is_allday, is_rec, desc, src_accs, src_provs, src_ids, now,
                     ),
                 )
                 count += 1
@@ -4380,6 +4384,7 @@ class LocalDatabase:
                 d = dict(r)
                 d["is_online"] = bool(d.get("is_online"))
                 d["is_cancelled"] = bool(d.get("is_cancelled"))
+                d["is_all_day"] = bool(d.get("is_all_day"))
                 d["is_recurring"] = bool(d.get("is_recurring"))
                 d["is_modified_occurrence"] = bool(d.get("is_modified_occurrence"))
                 att_raw = d.get("attendees") or ""

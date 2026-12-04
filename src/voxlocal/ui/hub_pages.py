@@ -80,14 +80,16 @@ def _safe_date_bucket(ts_str: str) -> str:
 
 
 # ==============================================================================
-# 1. HOME PAGE (KPIs + Upcoming Strip + Chronological Dictation Feed)
+# 1. HOME PAGE (Meeting-First Executive Hub + Voice Dictation Companion)
 # ==============================================================================
 class HomePage(QWidget):
-    """Editorial Home dashboard with dictation feed, inline corrections & KPIs."""
+    """Meeting-first VOX Home workspace interconnecting Calendar, Summaries, Transcripts & Voice Dictation."""
 
     navigate_requested = pyqtSignal(str)
     status_toast = pyqtSignal(str, str)
     open_meeting_requested = pyqtSignal(int)
+    open_meeting_section_requested = pyqtSignal(int, str)
+    open_overall_requested = pyqtSignal(str)
     prepare_meeting_requested = pyqtSignal(object)
 
     def __init__(self, controller: AppController, parent: Optional[QWidget] = None) -> None:
@@ -98,9 +100,12 @@ class HomePage(QWidget):
         self._dirty: bool = False
         self._kpi_cards: List[QFrame] = []
         self._next_meeting: Optional[Any] = None
+        self._next_meeting_rec_id: Optional[int] = None
         self._last_feed_sig: Optional[Any] = None
         self._last_recent_meetings_sig: Optional[Any] = None
+        self._last_schedule_sig: Optional[Any] = None
         self._feed_render_limit: int = 30
+        self._active_home_tab: str = "meetings"  # meetings | dictation
         self._feed_search_timer = QTimer(self)
         self._feed_search_timer.setSingleShot(True)
         self._feed_search_timer.setInterval(200)
@@ -111,13 +116,20 @@ class HomePage(QWidget):
         self.controller.history_updated.connect(self._on_background_refresh_signal)
         self.controller.dictation_completed.connect(lambda *_: self._on_background_refresh_signal())
         if hasattr(self.controller, "calendar_upcoming_changed"):
-            self.controller.calendar_upcoming_changed.connect(lambda *_: self._refresh_upcoming())
+            self.controller.calendar_upcoming_changed.connect(lambda *_: self._on_calendar_changed())
         if hasattr(self.controller, "meeting_saved_and_transcribed"):
             self.controller.meeting_saved_and_transcribed.connect(lambda *_: self._on_background_refresh_signal())
         if hasattr(self.controller, "meeting_saved"):
             self.controller.meeting_saved.connect(lambda *_: self._on_background_refresh_signal())
 
         self.refresh_all()
+
+    def _on_calendar_changed(self) -> None:
+        if self.isVisible():
+            self._refresh_kpis()
+            self._refresh_upcoming()
+        else:
+            self._dirty = True
 
     def _on_background_refresh_signal(self) -> None:
         if self.isVisible():
@@ -136,29 +148,45 @@ class HomePage(QWidget):
             self._feed_search_timer.stop()
         super().closeEvent(event)
 
+    def _greeting_title(self) -> str:
+        hr = datetime.now().hour
+        salute = "Good morning" if hr < 12 else ("Good afternoon" if hr < 17 else "Good evening")
+        first = ""
+        try:
+            if hasattr(self.controller, "get_account_status"):
+                acc = self.controller.get_account_status() or {}
+                raw_name = str(acc.get("name") or "").strip()
+                if raw_name:
+                    first = raw_name.split()[0]
+        except Exception:
+            first = ""
+        return f"{salute}, {first}" if first else f"{salute} — VOX Workspace"
+
     def _build_ui(self) -> None:
         self.setObjectName("homePageRoot")
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 22)
-        root.setSpacing(16)
+        root.setContentsMargins(28, 20, 28, 18)
+        root.setSpacing(14)
 
-        # Editorial header + progressive-disclosure info icon + quick action pills
+        # ---- Top Header: Calm Greeting + Info Badge + Meeting-First Quick Actions ----
         hdr = QHBoxLayout()
         hdr.setSpacing(10)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        self.lbl_hero = QLabel("Don't type, just speak.")
-        self.lbl_hero.setFont(get_ui_font(26, 500))
+        self.lbl_hero = QLabel(self._greeting_title())
+        self.lbl_hero.setFont(get_ui_font(24, 500))
         title_row.addWidget(self.lbl_hero)
+
         self.btn_home_info = VoxInfoTooltipButton(
-            "Speak naturally in English or Hinglish anywhere — VOX polishes every word locally on this PC.",
+            "Your local-first Meeting Intelligence & Voice Workspace — jump straight into upcoming calls, "
+            "AI summaries, transcripts, open action items, or universal voice dictation.",
             theme=self._theme,
             accessible_name="About VOX Home",
         )
         title_row.addWidget(self.btn_home_info, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
-        # Keep hidden compatibility label so any callers referencing lbl_hero_sub remain safe
-        self.lbl_hero_sub = QLabel("Speak naturally in English or Hinglish anywhere — VOX polishes every word locally.")
+
+        self.lbl_hero_sub = QLabel("Meeting intelligence, calendar schedules, and voice dictation — 100% local.")
         self.lbl_hero_sub.setObjectName("hubMuted")
         self.lbl_hero_sub.setVisible(False)
         hdr.addLayout(title_row, 1)
@@ -175,30 +203,56 @@ class HomePage(QWidget):
         )
         hdr.addWidget(self.btn_quick_scratch)
 
-        self.btn_quick_dictate = QPushButton(" Start Dictating")
-        self.btn_quick_dictate.setObjectName("primaryBtn")
+        self.btn_quick_dictate = QPushButton(" Dictate")
+        self.btn_quick_dictate.setObjectName("hubSecondaryBtn")
         self.btn_quick_dictate.setIconSize(QSize(14, 14))
         self.btn_quick_dictate.setFixedHeight(34)
         self.btn_quick_dictate.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_quick_dictate.clicked.connect(self.controller.toggle_dictation)
         hdr.addWidget(self.btn_quick_dictate)
+
+        self.btn_quick_notetaker = QPushButton(" Open Notetaker")
+        self.btn_quick_notetaker.setObjectName("primaryBtn")
+        self.btn_quick_notetaker.setIconSize(QSize(14, 14))
+        self.btn_quick_notetaker.setFixedHeight(34)
+        self.btn_quick_notetaker.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_quick_notetaker.clicked.connect(lambda: self.navigate_requested.emit("notetaker"))
+        hdr.addWidget(self.btn_quick_notetaker)
         root.addLayout(hdr)
 
-        # KPI Strip
+        # ---- Clickable KPI Row: Core Feature 2 Primary + Core Feature 1 Companion ----
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(12)
-        self._kpi_words_val, self._kpi_words_sub, c1 = self._make_kpi_card("WORDS SPOKEN", "0", "0 pages drafted")
-        self._kpi_wpm_val, self._kpi_wpm_sub, c2 = self._make_kpi_card("AVERAGE SPEED", "0 WPM", "vs ~40 WPM typing")
-        self._kpi_streak_val, self._kpi_streak_sub, c3 = self._make_kpi_card("DAY STREAK", "0 days", "Consistent flow")
-        self._kpi_saved_val, self._kpi_saved_sub, c4 = self._make_kpi_card("TIME SAVED", "0 min", "Estimated vs keyboard")
+        self._kpi_today_val, self._kpi_today_sub, c1 = self._make_kpi_card(
+            "TODAY'S MEETINGS", "0", "Open schedule", on_click=lambda: self.navigate_requested.emit("calendar")
+        )
+        self._kpi_recorded_val, self._kpi_recorded_sub, c2 = self._make_kpi_card(
+            "RECORDED MEETINGS", "0", "Summaries & transcripts", on_click=lambda: self.navigate_requested.emit("notetaker")
+        )
+        self._kpi_actions_val, self._kpi_actions_sub, c3 = self._make_kpi_card(
+            "OPEN ACTION ITEMS", "0", "Across all meetings", on_click=lambda: self.open_overall_requested.emit("actions")
+        )
+        self._kpi_words_val, self._kpi_words_sub, c4 = self._make_kpi_card(
+            "VOICE DICTATION", "0", "0 WPM · 0d streak", on_click=lambda: self._switch_home_tab("dictation")
+        )
         for card in (c1, c2, c3, c4):
             self._kpi_cards.append(card)
             kpi_row.addWidget(card, 1)
         root.addLayout(kpi_row)
 
-        # Next Meeting Spotlight Card (Actionable Join, AI Brief & Local Notetaker)
+        # Compatibility KPI labels kept in sync silently for any legacy tests/callers
+        self._kpi_wpm_val = QLabel("0 WPM")
+        self._kpi_wpm_sub = QLabel("")
+        self._kpi_streak_val = QLabel("0 days")
+        self._kpi_streak_sub = QLabel("")
+        self._kpi_saved_val = QLabel("0 min")
+        self._kpi_saved_sub = QLabel("")
+        for _w in (self._kpi_wpm_val, self._kpi_wpm_sub, self._kpi_streak_val, self._kpi_streak_sub, self._kpi_saved_val, self._kpi_saved_sub):
+            _w.setVisible(False)
+
+        # ---- Next / Live Meeting Hero Card (Interconnected with Calendar & Notetaker) ----
         self.upcoming_card = QFrame()
-        self.upcoming_card.setObjectName("hubCard")
+        self.upcoming_card.setObjectName("hubSpotlightCard")
         u_outer = QVBoxLayout(self.upcoming_card)
         u_outer.setContentsMargins(16, 12, 16, 12)
         u_outer.setSpacing(6)
@@ -236,13 +290,20 @@ class HomePage(QWidget):
         self.btn_spotlight_record.clicked.connect(self._on_spotlight_record_clicked)
         u_top.addWidget(self.btn_spotlight_record)
 
+        self.btn_spotlight_summary = QPushButton("Open Summary")
+        self.btn_spotlight_summary.setObjectName("dawnBtn")
+        self.btn_spotlight_summary.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_spotlight_summary.setVisible(False)
+        self.btn_spotlight_summary.clicked.connect(self._on_spotlight_summary_clicked)
+        u_top.addWidget(self.btn_spotlight_summary)
+
         self.btn_open_calendar = QPushButton("Calendar")
         self.btn_open_calendar.setObjectName("hubSecondaryBtn")
         self.btn_open_calendar.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_calendar.clicked.connect(lambda: self.navigate_requested.emit("calendar"))
         u_top.addWidget(self.btn_open_calendar)
 
-        self.btn_open_nt = QPushButton("Open Notetaker")
+        self.btn_open_nt = QPushButton("All Meetings")
         self.btn_open_nt.setObjectName("hubSecondaryBtn")
         self.btn_open_nt.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_nt.clicked.connect(lambda: self.navigate_requested.emit("notetaker"))
@@ -250,20 +311,83 @@ class HomePage(QWidget):
         u_outer.addLayout(u_top)
 
         self.lbl_upcoming = QLabel("Notetaker ready — detects Teams, Zoom & Meet automatically or start anytime.")
-        self.lbl_upcoming.setObjectName("hubMuted")
+        self.lbl_upcoming.setFont(get_ui_font(13.5, 500))
         self.lbl_upcoming.setWordWrap(True)
         u_outer.addWidget(self.lbl_upcoming)
         root.addWidget(self.upcoming_card)
 
-        # Recent AI Meeting Highlights Strip
+        # ---- Segmented Switcher: Meetings & Schedule (Primary) | Voice Dictations ----
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(10)
+        self.home_mode_seg = VoxSegmentedControl(
+            [("meetings", "Meetings && Schedule"), ("dictation", "Voice Dictations")],
+            parent=self,
+            theme=self._theme,
+        )
+        self.home_mode_seg.selection_changed.connect(self._switch_home_tab)
+        tab_row.addWidget(self.home_mode_seg)
+        tab_row.addStretch(1)
+
+        self.txt_feed_search = QLineEdit()
+        self.txt_feed_search.setObjectName("hubSearchInput")
+        self.txt_feed_search.setPlaceholderText("Search dictations...")
+        self.txt_feed_search.setClearButtonEnabled(True)
+        self.txt_feed_search.setFixedHeight(32)
+        self.txt_feed_search.setFixedWidth(250)
+        self._feed_search_action = self.txt_feed_search.addAction(
+            get_icon("search", "#64748B", 13), QLineEdit.ActionPosition.LeadingPosition
+        )
+        self.txt_feed_search.textChanged.connect(self._schedule_feed_search)
+        self.txt_feed_search.setVisible(False)
+        tab_row.addWidget(self.txt_feed_search)
+        root.addLayout(tab_row)
+
+        # ---- Main Content Stack (0 = Meetings & Schedule, 1 = Voice Dictations) ----
+        self.home_stack = QStackedWidget()
+
+        # Page 0: Meetings & Schedule Hub (Scrollable so both Schedule & Recent Notes breathe cleanly)
+        meetings_scroll = QScrollArea()
+        meetings_scroll.setWidgetResizable(True)
+        meetings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        meetings_host = QWidget()
+        meetings_host.setObjectName("homeScrollHost")
+        m_lay = QVBoxLayout(meetings_host)
+        m_lay.setContentsMargins(0, 2, 6, 10)
+        m_lay.setSpacing(14)
+
+        # 0A. Upcoming Calendar Schedule Strip (Today & Tomorrow)
+        self.schedule_strip_section = QWidget()
+        ss_outer = QVBoxLayout(self.schedule_strip_section)
+        ss_outer.setContentsMargins(0, 0, 0, 0)
+        ss_outer.setSpacing(8)
+        ss_hdr = QHBoxLayout()
+        lbl_ss_title = QLabel("Upcoming Schedule")
+        lbl_ss_title.setFont(get_ui_font(14.5, 600))
+        ss_hdr.addWidget(lbl_ss_title)
+        ss_hdr.addStretch(1)
+        btn_full_cal = QPushButton("Full Calendar →")
+        btn_full_cal.setObjectName("hubSecondaryBtn")
+        btn_full_cal.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_full_cal.clicked.connect(lambda: self.navigate_requested.emit("calendar"))
+        ss_hdr.addWidget(btn_full_cal)
+        ss_outer.addLayout(ss_hdr)
+
+        self.schedule_strip_lay = QVBoxLayout()
+        self.schedule_strip_lay.setContentsMargins(0, 0, 0, 0)
+        self.schedule_strip_lay.setSpacing(6)
+        ss_outer.addLayout(self.schedule_strip_lay)
+        self.schedule_strip_section.setVisible(False)
+        m_lay.addWidget(self.schedule_strip_section)
+
+        # 0B. Recent Recorded Meeting Summaries & Transcripts
         self.recent_meetings_section = QWidget()
         rm_outer = QVBoxLayout(self.recent_meetings_section)
         rm_outer.setContentsMargins(0, 0, 0, 0)
         rm_outer.setSpacing(8)
         rm_hdr = QHBoxLayout()
         rm_hdr.setSpacing(8)
-        lbl_rm_title = QLabel("Recent Meeting Notes")
-        lbl_rm_title.setStyleSheet("font-size: 15px; font-weight: 700;")
+        lbl_rm_title = QLabel("Recent Meeting Summaries & Transcripts")
+        lbl_rm_title.setFont(get_ui_font(14.5, 600))
         rm_hdr.addWidget(lbl_rm_title)
         rm_hdr.addStretch(1)
         self.btn_view_all_meetings = QPushButton("View All →")
@@ -273,55 +397,101 @@ class HomePage(QWidget):
         rm_hdr.addWidget(self.btn_view_all_meetings)
         rm_outer.addLayout(rm_hdr)
 
-        self.recent_meetings_lay = QHBoxLayout()
+        self.recent_meetings_lay = QGridLayout()
         self.recent_meetings_lay.setContentsMargins(0, 0, 0, 0)
         self.recent_meetings_lay.setSpacing(10)
         rm_outer.addLayout(self.recent_meetings_lay)
         self.recent_meetings_section.setVisible(False)
-        root.addWidget(self.recent_meetings_section)
+        m_lay.addWidget(self.recent_meetings_section)
 
-        # Dictation Feed Search + Header
-        feed_hdr = QHBoxLayout()
-        feed_hdr.setSpacing(10)
-        lbl_feed = QLabel("Recent Dictations")
-        lbl_feed.setStyleSheet("font-size: 15px; font-weight: 600;")
-        feed_hdr.addWidget(lbl_feed)
-        feed_hdr.addStretch(1)
-        self.txt_feed_search = QLineEdit()
-        self.txt_feed_search.setObjectName("hubSearchInput")
-        self.txt_feed_search.setPlaceholderText("Search recent dictations...")
-        self.txt_feed_search.setClearButtonEnabled(True)
-        self.txt_feed_search.setFixedHeight(34)
-        self.txt_feed_search.setFixedWidth(290)
-        self._feed_search_action = self.txt_feed_search.addAction(
-            get_icon("search", "#64748B", 14), QLineEdit.ActionPosition.LeadingPosition
+        # Empty onboarding card when user has neither calendar events nor recorded meetings yet
+        self.home_meetings_empty = QFrame()
+        self.home_meetings_empty.setObjectName("hubCard")
+        he_lay = QVBoxLayout(self.home_meetings_empty)
+        he_lay.setContentsMargins(20, 22, 20, 22)
+        he_lay.setSpacing(8)
+        he_t = QLabel("Ready for your next meeting")
+        he_t.setFont(get_ui_font(15, 600))
+        he_lay.addWidget(he_t)
+        he_s = QLabel(
+            "Connect your Outlook, Google, or Zoom calendar to see your schedule here, or start recording any call "
+            "in Notetaker to generate private local summaries, transcripts, and action items."
         )
-        self.txt_feed_search.textChanged.connect(self._schedule_feed_search)
-        feed_hdr.addWidget(self.txt_feed_search)
-        root.addLayout(feed_hdr)
+        he_s.setObjectName("hubMuted")
+        he_s.setWordWrap(True)
+        he_lay.addWidget(he_s)
+        he_btns = QHBoxLayout()
+        he_btns.setSpacing(8)
+        b_cal = QPushButton("Connect Calendar")
+        b_cal.setObjectName("dawnBtn")
+        b_cal.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_cal.clicked.connect(lambda: self.navigate_requested.emit("calendar"))
+        he_btns.addWidget(b_cal)
+        b_nt = QPushButton("Open Notetaker")
+        b_nt.setObjectName("hubSecondaryBtn")
+        b_nt.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_nt.clicked.connect(lambda: self.navigate_requested.emit("notetaker"))
+        he_btns.addWidget(b_nt)
+        he_btns.addStretch(1)
+        he_lay.addLayout(he_btns)
+        self.home_meetings_empty.setVisible(False)
+        m_lay.addWidget(self.home_meetings_empty)
 
-        # Scrollable Dictation Feed
+        m_lay.addStretch(1)
+        meetings_scroll.setWidget(meetings_host)
+        self.home_stack.addWidget(meetings_scroll)
+
+        # Page 1: Scrollable Voice Dictation Feed (Core Feature 1 — fully preserved)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.feed_container = QWidget()
+        self.feed_container.setObjectName("homeScrollHost")
         self.feed_layout = QVBoxLayout(self.feed_container)
-        self.feed_layout.setContentsMargins(0, 0, 6, 12)
+        self.feed_layout.setContentsMargins(0, 2, 6, 12)
         self.feed_layout.setSpacing(10)
         self.scroll.setWidget(self.feed_container)
-        root.addWidget(self.scroll, 1)
+        self.home_stack.addWidget(self.scroll)
 
-    def _make_kpi_card(self, label: str, val: str, sub: str) -> tuple[QLabel, QLabel, QFrame]:
+        root.addWidget(self.home_stack, 1)
+
+    def _switch_home_tab(self, tab_key: str) -> None:
+        key = "dictation" if str(tab_key).lower() == "dictation" else "meetings"
+        self._active_home_tab = key
+        if hasattr(self, "home_mode_seg") and hasattr(self.home_mode_seg, "set_selected"):
+            self.home_mode_seg.blockSignals(True)
+            self.home_mode_seg.set_selected(key)
+            self.home_mode_seg.blockSignals(False)
+        if hasattr(self, "home_stack"):
+            self.home_stack.setCurrentIndex(1 if key == "dictation" else 0)
+        if hasattr(self, "txt_feed_search"):
+            self.txt_feed_search.setVisible(key == "dictation")
+
+    def _make_kpi_card(
+        self,
+        label: str,
+        val: str,
+        sub: str,
+        on_click: Optional[Callable[[], None]] = None,
+    ) -> tuple[QLabel, QLabel, QFrame]:
         card = QFrame()
-        card.setObjectName("hubCard")
+        card.setObjectName("hubCardClickable" if on_click else "hubCard")
+        if on_click:
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _mouse_press(ev: Any, cb=on_click) -> None:
+                if ev.button() == Qt.MouseButton.LeftButton:
+                    cb()
+
+            card.mousePressEvent = _mouse_press  # type: ignore[method-assign]
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setContentsMargins(16, 11, 16, 11)
         lay.setSpacing(3)
         lt = QLabel(label)
         lt.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.08em;")
         lt.setObjectName("hubMuted")
         lv = QLabel(val)
-        lv.setStyleSheet("font-size: 22px; font-weight: 700;")
+        lv.setStyleSheet("font-size: 21px; font-weight: 700;")
         ls = QLabel(sub)
         ls.setObjectName("hubMuted")
         lay.addWidget(lt)
@@ -330,15 +500,33 @@ class HomePage(QWidget):
         return lv, ls, card
 
     def refresh_all(self) -> None:
+        if hasattr(self, "lbl_hero"):
+            self.lbl_hero.setText(self._greeting_title())
         self._refresh_kpis()
         self._refresh_upcoming()
         self._refresh_recent_meetings()
         self.refresh_feed()
+        if hasattr(self, "home_meetings_empty"):
+            has_any = (not self.schedule_strip_section.isHidden()) or (not self.recent_meetings_section.isHidden())
+            self.home_meetings_empty.setVisible(not has_any)
 
     def _schedule_feed_search(self, _text: str = "") -> None:
         self._feed_search_timer.start()
 
+    def _get_calendar_meetings(self) -> List[Any]:
+        for attr in ("calendar_engine", "calendar_manager"):
+            mgr = getattr(self.controller, attr, None)
+            if mgr is not None and hasattr(mgr, "get_upcoming_meetings"):
+                try:
+                    res = list(mgr.get_upcoming_meetings() or [])
+                    if res:
+                        return res
+                except Exception:
+                    pass
+        return []
+
     def _refresh_kpis(self) -> None:
+        # 1. Dictation stats (Core Feature 1 companion)
         stats = self.controller.db.get_dictation_stats()
         words = int(stats.get("total_words", 0))
         avg_wpm = int(round(float(stats.get("avg_wpm", 0.0))))
@@ -346,33 +534,67 @@ class HomePage(QWidget):
         saved_min = float(stats.get("minutes_saved", 0.0))
 
         self._kpi_words_val.setText(f"{words:,}")
-        pages = round(words / 250.0, 1)
-        self._kpi_words_sub.setText(f"~{pages} pages drafted")
+        self._kpi_words_sub.setText(f"{avg_wpm} WPM · {streak}d streak" if avg_wpm > 0 else "Hold hotkey to speak")
         self._kpi_wpm_val.setText(f"{avg_wpm} WPM" if avg_wpm > 0 else "0 WPM")
-        self._kpi_wpm_sub.setText("3.5x faster than typing" if avg_wpm >= 110 else "Hold hotkey & speak naturally")
         self._kpi_streak_val.setText(f"{streak} day" + ("" if streak == 1 else "s"))
         self._kpi_saved_val.setText(f"{int(round(saved_min))} min" if saved_min < 120 else f"{saved_min / 60.0:.1f} hr")
+
+        # 2. Today's Calendar Schedule KPI (Core Feature 2)
+        cal_mtgs = [m for m in self._get_calendar_meetings() if not getattr(m, "is_cancelled", False)]
+        today_cal = [m for m in cal_mtgs if getattr(m, "is_today", False)]
+        self._kpi_today_val.setText(str(len(today_cal)))
+        if today_cal:
+            live_cnt = sum(1 for m in today_cal if getattr(m, "is_happening_now", False))
+            rem = [m for m in today_cal if not getattr(m, "is_past", False) and not getattr(m, "is_all_day", False)]
+            if live_cnt:
+                self._kpi_today_sub.setText(f"{live_cnt} happening now")
+            elif rem:
+                st = rem[0].local_start_time.strftime("%I:%M %p").lstrip("0")
+                self._kpi_today_sub.setText(f"Next at {st} · {len(rem)} left")
+            else:
+                self._kpi_today_sub.setText("All meetings ended today")
+        else:
+            self._kpi_today_sub.setText("Clear calendar today")
+
+        # 3. Recorded Meetings & Open Action Items KPIs (Core Feature 2)
+        db = getattr(self.controller, "db", None)
+        rec_count = 0
+        open_actions = 0
+        if db is not None and hasattr(db, "list_meetings"):
+            try:
+                all_rec = list(db.list_meetings(limit=500) or [])
+                rec_count = len(all_rec)
+                if hasattr(db, "list_action_items"):
+                    acts = db.list_action_items() or []
+                    open_actions = sum(
+                        1 for a in acts if str(a.get("status") or "").strip().lower() not in ("completed", "done", "closed")
+                    )
+            except Exception:
+                pass
+        self._kpi_recorded_val.setText(str(rec_count))
+        self._kpi_recorded_sub.setText("Summaries & transcripts" if rec_count else "Record your first call")
+        self._kpi_actions_val.setText(str(open_actions))
+        self._kpi_actions_sub.setText("Pending follow-ups" if open_actions else "All caught up")
 
     def _refresh_upcoming(self, meetings: Optional[List[Any]] = None) -> None:
         if getattr(self.controller, "_shutting_down", False):
             return
         if meetings is None:
-            meetings = []
-            for attr in ("calendar_engine", "calendar_manager"):
-                mgr = getattr(self.controller, attr, None)
-                if mgr is not None and hasattr(mgr, "get_upcoming_meetings"):
-                    try:
-                        res = list(mgr.get_upcoming_meetings() or [])
-                        if res:
-                            meetings = res
-                            break
-                    except Exception:
-                        pass
+            meetings = self._get_calendar_meetings()
 
         now_local = datetime.now().astimezone()
+        db = getattr(self.controller, "db", None)
+        linked_map: Dict[str, Dict[str, Any]] = {}
+        try:
+            from voxlocal.calendar.meeting_linker import match_calendar_events_to_recordings
+
+            linked_map = match_calendar_events_to_recordings(list(meetings or []), db)
+        except Exception:
+            linked_map = {}
+
         chosen = None
         for m in meetings or []:
-            if getattr(m, "is_cancelled", False):
+            if getattr(m, "is_cancelled", False) or getattr(m, "is_all_day", False):
                 continue
             try:
                 end_dt = getattr(m, "local_end_time", None) or getattr(m, "end_time", None)
@@ -384,74 +606,172 @@ class HomePage(QWidget):
                         break
             except Exception:
                 pass
-        if chosen is None:
-            for m in meetings or []:
-                if not getattr(m, "is_cancelled", False):
-                    chosen = m
-                    break
 
         self._next_meeting = chosen
+        rec_info = linked_map.get(getattr(chosen, "id", "")) if chosen is not None else None
+        self._next_meeting_rec_id = int(rec_info["meeting_id"]) if rec_info and rec_info.get("meeting_id") else None
+
         if chosen is None:
             self.lbl_spotlight_badge.setText("NOTETAKER READY")
             self.lbl_spotlight_platform.setVisible(False)
             self.btn_spotlight_join.setVisible(False)
             self.btn_spotlight_brief.setVisible(False)
             self.btn_spotlight_record.setVisible(False)
+            self.btn_spotlight_summary.setVisible(False)
             self.lbl_upcoming.setText("Notetaker ready — auto-detects Teams, Zoom & Meet calls or start anytime.")
+        else:
+            title = str(getattr(chosen, "title", "") or "Upcoming Meeting")
+            join_url = str(getattr(chosen, "join_url", "") or "").strip()
+            plat = str(getattr(chosen, "meeting_platform_label", "") or getattr(chosen, "platform", "") or "").strip()
+            org = str(getattr(chosen, "organizer_name", "") or getattr(chosen, "organizer", "") or "").strip()
+            atts = list(getattr(chosen, "attendees", []) or [])
+
+            badge_txt = "NEXT MEETING"
+            time_str = ""
+            try:
+                st = getattr(chosen, "local_start_time", None) or getattr(chosen, "start_time", None)
+                et = getattr(chosen, "local_end_time", None) or getattr(chosen, "end_time", None)
+                if st is not None:
+                    if st.tzinfo is None:
+                        st = st.replace(tzinfo=now_local.tzinfo)
+                    if et is not None and et.tzinfo is None:
+                        et = et.replace(tzinfo=now_local.tzinfo)
+                    if et is not None and st <= now_local <= et:
+                        badge_txt = "● LIVE NOW"
+                    elif getattr(chosen, "is_today", False):
+                        badge_txt = f"TODAY · {st.strftime('%I:%M %p').lstrip('0')}"
+                    elif getattr(chosen, "is_tomorrow", False):
+                        badge_txt = f"TOMORROW · {st.strftime('%I:%M %p').lstrip('0')}"
+                    else:
+                        badge_txt = st.strftime("%a, %b %d").upper()
+                    end_part = f" – {et.strftime('%I:%M %p').lstrip('0')}" if et is not None else ""
+                    time_str = f"{st.strftime('%I:%M %p').lstrip('0')}{end_part}"
+            except Exception:
+                pass
+
+            self.lbl_spotlight_badge.setText(badge_txt)
+            if plat and plat.lower() not in {"generic", "calendar event"}:
+                self.lbl_spotlight_platform.setText(plat)
+                self.lbl_spotlight_platform.setVisible(True)
+            else:
+                self.lbl_spotlight_platform.setVisible(False)
+
+            self.btn_spotlight_join.setVisible(bool(join_url))
+            self.btn_spotlight_brief.setVisible(True)
+            self.btn_spotlight_record.setVisible(True)
+            self.btn_spotlight_summary.setVisible(bool(self._next_meeting_rec_id))
+
+            details: List[str] = [title]
+            if time_str:
+                details.append(time_str)
+            if org:
+                details.append(f"Host: {org}")
+            if atts:
+                details.append(f"{len(atts)} attendee{'s' if len(atts) != 1 else ''}")
+            self.lbl_upcoming.setText(" · ".join(details))
+
+        # Populate Upcoming Schedule Mini-Agenda (next 4 events today/tomorrow/upcoming)
+        self._render_schedule_strip(list(meetings or []), linked_map)
+
+    def _render_schedule_strip(
+        self,
+        meetings: List[Any],
+        linked_map: Dict[str, Dict[str, Any]],
+    ) -> None:
+        if not hasattr(self, "schedule_strip_lay"):
             return
-
-        title = str(getattr(chosen, "title", "") or "Upcoming Meeting")
-        join_url = str(getattr(chosen, "join_url", "") or "").strip()
-        plat = str(getattr(chosen, "meeting_platform_label", "") or getattr(chosen, "platform", "") or "").strip()
-        org = str(getattr(chosen, "organizer_name", "") or getattr(chosen, "organizer", "") or "").strip()
-        atts = list(getattr(chosen, "attendees", []) or [])
-
-        badge_txt = "NEXT MEETING"
-        time_str = ""
-        try:
-            st = getattr(chosen, "local_start_time", None) or getattr(chosen, "start_time", None)
-            et = getattr(chosen, "local_end_time", None) or getattr(chosen, "end_time", None)
-            if st is not None:
-                if st.tzinfo is None:
-                    st = st.replace(tzinfo=now_local.tzinfo)
+        now_local = datetime.now().astimezone()
+        upcoming_items = []
+        for m in meetings:
+            if getattr(m, "is_cancelled", False):
+                continue
+            try:
+                et = getattr(m, "local_end_time", None) or getattr(m, "end_time", None)
                 if et is not None and et.tzinfo is None:
                     et = et.replace(tzinfo=now_local.tzinfo)
-                if et is not None and st <= now_local <= et:
-                    badge_txt = "● LIVE NOW"
-                elif st > now_local:
-                    mins = max(1, int((st - now_local).total_seconds() // 60))
-                    if mins < 60:
-                        badge_txt = f"NEXT MEETING · IN {mins}M"
-                    else:
-                        badge_txt = f"NEXT MEETING · {st.strftime('%I:%M %p').lstrip('0')}"
-                time_str = st.strftime("%a, %I:%M %p").lstrip("0")
-        except Exception:
-            pass
-
-        self.lbl_spotlight_badge.setText(badge_txt)
-        if plat and plat.lower() not in {"generic", "calendar event"}:
-            self.lbl_spotlight_platform.setText(plat)
-            self.lbl_spotlight_platform.setVisible(True)
-        else:
-            self.lbl_spotlight_platform.setVisible(False)
-
-        self.btn_spotlight_join.setVisible(bool(join_url))
-        self.btn_spotlight_brief.setVisible(True)
-        self.btn_spotlight_record.setVisible(True)
-
-        details: List[str] = [title]
-        if time_str:
-            details.append(time_str)
-        if org:
-            details.append(f"Host: {org}")
-        if atts:
-            details.append(f"{len(atts)} attendee{'s' if len(atts) != 1 else ''}")
-        self.lbl_upcoming.setText(" · ".join(details))
-
-    def _on_spotlight_join_clicked(self) -> None:
-        m = self._next_meeting
-        if m is None:
+                if getattr(m, "is_today", False) or (et is not None and et >= now_local):
+                    upcoming_items.append(m)
+            except Exception:
+                pass
+        upcoming_items = upcoming_items[:4]
+        sig = (
+            self._theme,
+            tuple((getattr(m, "id", ""), getattr(m, "title", ""), bool(linked_map.get(getattr(m, "id", "")))) for m in upcoming_items),
+        )
+        if self._last_schedule_sig == sig and self.schedule_strip_lay.count() > 0:
+            self.schedule_strip_section.setVisible(bool(upcoming_items))
             return
+        self._last_schedule_sig = sig
+        self._clear_layout_widgets(self.schedule_strip_lay)
+
+        if not upcoming_items:
+            self.schedule_strip_section.setVisible(False)
+            return
+
+        t = get_theme_tokens(self._theme)
+        from voxlocal.ui.calendar_views import platform_palette
+
+        for m in upcoming_items:
+            mid_info = linked_map.get(getattr(m, "id", ""))
+            rec_id = int(mid_info["meeting_id"]) if mid_info and mid_info.get("meeting_id") else None
+            plat_label, acc, soft_bg, fg = platform_palette(str(getattr(m, "platform", "generic")), self._theme)
+            is_past = bool(getattr(m, "is_past", False)) and not bool(getattr(m, "is_happening_now", False))
+
+            row_card = QFrame()
+            row_card.setObjectName("hubCard")
+            rl = QHBoxLayout(row_card)
+            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setSpacing(10)
+
+            bar = QFrame()
+            bar.setFixedSize(4, 28)
+            bar.setStyleSheet(f"background: {t['border'] if is_past else acc}; border-radius: 2px; border: none;")
+            rl.addWidget(bar)
+
+            # Time column
+            day_tag = "Today" if getattr(m, "is_today", False) else ("Tomorrow" if getattr(m, "is_tomorrow", False) else m.local_start_time.strftime("%a %b %d"))
+            t_str = "All day" if getattr(m, "is_all_day", False) else m.local_start_time.strftime("%I:%M %p").lstrip("0")
+            lbl_tm = QLabel(f"{day_tag}\n{t_str}")
+            lbl_tm.setFixedWidth(92)
+            lbl_tm.setStyleSheet(f"color: {t['text_muted'] if is_past else t['text_secondary']}; font-size: 11px; font-weight: 600;")
+            rl.addWidget(lbl_tm)
+
+            lbl_tit = QLabel(str(getattr(m, "title", "Untitled Meeting")))
+            lbl_tit.setFont(get_ui_font(13, 600))
+            if is_past:
+                lbl_tit.setStyleSheet(f"color: {t['text_muted']};")
+            rl.addWidget(lbl_tit, 1)
+
+            if plat_label != "Calendar Event":
+                p_chip = QLabel(plat_label)
+                p_chip.setStyleSheet(
+                    f"background: {soft_bg}; color: {fg}; border-radius: 6px; padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+                )
+                rl.addWidget(p_chip)
+
+            if rec_id:
+                btn_sum = QPushButton("Summary →")
+                btn_sum.setObjectName("dawnBtn")
+                btn_sum.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_sum.clicked.connect(lambda _=False, rid=rec_id: self.open_meeting_section_requested.emit(rid, "summary"))
+                rl.addWidget(btn_sum)
+            elif getattr(m, "join_url", None) and not is_past:
+                btn_j = QPushButton("Join")
+                btn_j.setObjectName("hubFathomBtn")
+                btn_j.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_j.clicked.connect(lambda _=False, mt=m: self._join_any_meeting(mt))
+                rl.addWidget(btn_j)
+            else:
+                btn_cal = QPushButton("Calendar")
+                btn_cal.setObjectName("hubSecondaryBtn")
+                btn_cal.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_cal.clicked.connect(lambda: self.navigate_requested.emit("calendar"))
+                rl.addWidget(btn_cal)
+
+            self.schedule_strip_lay.addWidget(row_card)
+        self.schedule_strip_section.setVisible(True)
+
+    def _join_any_meeting(self, m: Any) -> None:
         if hasattr(self.controller, "start_meeting_from_calendar"):
             ok, msg = self.controller.start_meeting_from_calendar(m)
             self.status_toast.emit("Joining Meeting" if ok else "Meeting Notice", msg or "Opening meeting...")
@@ -459,6 +779,14 @@ class HomePage(QWidget):
         join_url = str(getattr(m, "join_url", "") or "").strip()
         if join_url:
             QDesktopServices.openUrl(QUrl(join_url))
+
+    def _on_spotlight_join_clicked(self) -> None:
+        if self._next_meeting is not None:
+            self._join_any_meeting(self._next_meeting)
+
+    def _on_spotlight_summary_clicked(self) -> None:
+        if self._next_meeting_rec_id:
+            self.open_meeting_section_requested.emit(int(self._next_meeting_rec_id), "summary")
 
     def _open_spotlight_brief(self) -> None:
         db = getattr(self.controller, "db", None)
@@ -494,14 +822,16 @@ class HomePage(QWidget):
                 continue
             if ln.startswith("#"):
                 ln = ln.lstrip("# ").strip()
+                if ln.lower() in {"executive summary", "summary", "meeting summary", "brief summary"}:
+                    continue
             if ln:
                 lines.append(ln)
-            if len(" ".join(lines)) >= 110:
+            if len(" ".join(lines)) >= 120:
                 break
         txt = " ".join(lines).strip()
         if not txt:
             return "Open to review transcript, decisions & follow-ups."
-        return txt[:110] + ("..." if len(txt) > 110 else "")
+        return txt[:120] + ("..." if len(txt) > 120 else "")
 
     def _refresh_recent_meetings(self) -> None:
         if not hasattr(self, "recent_meetings_lay"):
@@ -517,7 +847,7 @@ class HomePage(QWidget):
             return
 
         try:
-            meetings = list(db.list_meetings(limit=3) or [])
+            meetings = list(db.list_meetings(limit=4) or [])
         except Exception:
             meetings = []
 
@@ -532,16 +862,22 @@ class HomePage(QWidget):
             return
 
         meeting_rows: List[tuple] = []
-        for m in meetings[:3]:
+        for m in meetings[:4]:
             mid = int(m["id"])
             open_actions = 0
+            decisions_cnt = 0
             if hasattr(db, "list_action_items"):
                 try:
                     actions = db.list_action_items(meeting_id=mid) or []
-                    open_actions = sum(1 for a in actions if str(a.get("status") or "").lower() != "completed")
+                    open_actions = sum(1 for a in actions if str(a.get("status") or "").lower() not in ("completed", "done"))
                 except Exception:
                     open_actions = 0
-            meeting_rows.append((m, open_actions))
+            if hasattr(db, "list_decisions"):
+                try:
+                    decisions_cnt = len(db.list_decisions(meeting_id=mid) or [])
+                except Exception:
+                    decisions_cnt = 0
+            meeting_rows.append((m, open_actions, decisions_cnt))
 
         sig = (
             self._theme,
@@ -550,10 +886,11 @@ class HomePage(QWidget):
                     int(m["id"]),
                     str(m.get("title") or ""),
                     str(m.get("status") or ""),
-                    str(m.get("summary") or "")[:120],
+                    str(m.get("brief_summary") or m.get("summary") or "")[:120],
                     oa,
+                    dc,
                 )
-                for m, oa in meeting_rows
+                for m, oa, dc in meeting_rows
             ),
         )
         if self._last_recent_meetings_sig == sig and self.recent_meetings_lay.count() > 0:
@@ -563,24 +900,27 @@ class HomePage(QWidget):
         self._clear_layout_widgets(self.recent_meetings_lay)
 
         t = get_theme_tokens(self._theme)
-        for m, open_actions in meeting_rows:
+        for idx, (m, open_actions, decisions_cnt) in enumerate(meeting_rows):
             mid = int(m["id"])
             title = str(m.get("title") or "Untitled Meeting").strip()
             status = str(m.get("status") or "completed").lower()
             platform = str(m.get("source_platform") or m.get("platform") or "Local").strip()
-            snippet = self._clean_meeting_snippet(str(m.get("summary") or ""))
+            created_str = str(m.get("created_at") or m.get("started_at") or "")[:10]
+            dur_sec = float(m.get("duration_sec") or 0.0)
+            dur_lbl = f"{max(1, int(round(dur_sec / 60.0)))}m" if dur_sec >= 30 else ""
+            snippet = self._clean_meeting_snippet(str(m.get("brief_summary") or m.get("summary") or ""))
 
             card = QFrame()
             card.setObjectName("hubMeetingCard")
             clay = QVBoxLayout(card)
-            clay.setContentsMargins(14, 10, 14, 10)
+            clay.setContentsMargins(14, 12, 14, 12)
             clay.setSpacing(6)
 
             top = QHBoxLayout()
             top.setSpacing(6)
-            lbl_t = QLabel(title if len(title) <= 32 else (title[:29] + "..."))
+            lbl_t = QLabel(title if len(title) <= 38 else (title[:35] + "..."))
             lbl_t.setToolTip(title)
-            lbl_t.setStyleSheet("font-size: 13px; font-weight: 700;")
+            lbl_t.setStyleSheet("font-size: 13.5px; font-weight: 700;")
             top.addWidget(lbl_t, 1)
 
             if status == "interrupted":
@@ -599,6 +939,12 @@ class HomePage(QWidget):
             top.addWidget(badge)
             clay.addLayout(top)
 
+            meta_bits = [b for b in (created_str, dur_lbl, f"{decisions_cnt} decision{'s' if decisions_cnt != 1 else ''}" if decisions_cnt else "") if b]
+            if meta_bits:
+                lbl_m = QLabel(" · ".join(meta_bits))
+                lbl_m.setObjectName("hubMuted")
+                clay.addWidget(lbl_m)
+
             lbl_snip = QLabel(snippet)
             lbl_snip.setObjectName("hubMuted")
             lbl_snip.setWordWrap(True)
@@ -613,6 +959,18 @@ class HomePage(QWidget):
             )
             ftr.addWidget(lbl_act, 1)
 
+            btn_tr = QPushButton("Transcript")
+            btn_tr.setObjectName("hubRowActionBtn")
+            btn_tr.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_tr.clicked.connect(lambda _=False, target_id=mid: self.open_meeting_section_requested.emit(target_id, "transcript"))
+            ftr.addWidget(btn_tr)
+
+            btn_ask = QPushButton("Ask VOX")
+            btn_ask.setObjectName("hubRowActionBtn")
+            btn_ask.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_ask.clicked.connect(lambda _=False, target_id=mid: self.open_meeting_section_requested.emit(target_id, "ask_vox"))
+            ftr.addWidget(btn_ask)
+
             btn_open = QPushButton("Open Notes →")
             btn_open.setObjectName("hubSecondaryBtn")
             btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -620,7 +978,8 @@ class HomePage(QWidget):
             ftr.addWidget(btn_open)
             clay.addLayout(ftr)
 
-            self.recent_meetings_lay.addWidget(card, 1)
+            self.recent_meetings_lay.addWidget(card, idx // 2, idx % 2)
+            self.recent_meetings_lay.setColumnStretch(idx % 2, 1)
 
         self.recent_meetings_section.setVisible(True)
 
@@ -864,15 +1223,21 @@ class HomePage(QWidget):
         t = get_theme_tokens(self._theme)
         if hasattr(self, "btn_home_info"):
             self.btn_home_info.set_theme(self._theme)
+        if hasattr(self, "home_mode_seg") and hasattr(self.home_mode_seg, "set_theme"):
+            self.home_mode_seg.set_theme(self._theme)
         if hasattr(self, "btn_quick_scratch"):
             self.btn_quick_scratch.setIcon(get_icon("scratchpad", t["text_secondary"], 14))
         if hasattr(self, "btn_quick_dictate"):
-            self.btn_quick_dictate.setIcon(get_icon("mic", t["primary_btn_text"], 14))
+            self.btn_quick_dictate.setIcon(get_icon("mic", t["text_secondary"], 14))
+        if hasattr(self, "btn_quick_notetaker"):
+            self.btn_quick_notetaker.setIcon(get_icon("meetings", t["primary_btn_text"], 14))
         if hasattr(self, "_feed_search_action"):
             self._feed_search_action.setIcon(get_icon("search", t["text_muted"], 14))
         self.setStyleSheet(
             f"""
-            QWidget#homePageRoot {{ background-color: {t['bg']}; color: {t['text']}; }}
+            QWidget#homePageRoot, QWidget#homeScrollHost, QStackedWidget {{ background-color: {t['bg']}; color: {t['text']}; }}
+            QScrollArea {{ background: transparent; border: none; }}
+            QScrollArea > QWidget > QWidget {{ background: transparent; }}
             QLabel {{ background: transparent; border: none; color: {t['text']}; }}
             QLabel#hubMuted {{ color: {t['text_muted']}; font-size: 11.5px; }}
             QLabel#hubSpotlightBadge {{
@@ -899,6 +1264,20 @@ class HomePage(QWidget):
             QFrame#hubCard, QFrame#hubMeetingCard {{
                 background-color: {t['surface']};
                 border: 1px solid {t['outline_variant']};
+                border-radius: 14px;
+            }}
+            QFrame#hubCardClickable {{
+                background-color: {t['surface']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 14px;
+            }}
+            QFrame#hubCardClickable:hover {{
+                background-color: {t['surface_hover']};
+                border-color: {t['primary_btn_bg']};
+            }}
+            QFrame#hubSpotlightCard {{
+                background-color: {t['surface']};
+                border: 1.5px solid {t['primary_btn_bg']};
                 border-radius: 14px;
             }}
             QLineEdit#hubSearchInput {{

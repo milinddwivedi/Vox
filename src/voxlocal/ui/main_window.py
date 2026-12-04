@@ -568,6 +568,10 @@ class MainWindow(QMainWindow):
         self.home_page = HomePage(self.controller, parent=self)
         self.home_page.navigate_requested.connect(self.navigate_to_workspace)
         self.home_page.open_meeting_requested.connect(self._on_open_recording_from_calendar)
+        if hasattr(self.home_page, "open_meeting_section_requested"):
+            self.home_page.open_meeting_section_requested.connect(self._on_open_meeting_section)
+        if hasattr(self.home_page, "open_overall_requested"):
+            self.home_page.open_overall_requested.connect(self._on_open_overall_intelligence)
         self.home_page.prepare_meeting_requested.connect(self._on_prepare_notetaker_from_calendar)
         self.home_page.status_toast.connect(self.show_toast)
 
@@ -598,6 +602,8 @@ class MainWindow(QMainWindow):
         self.calendar_page = CalendarPage(self.controller, parent=self)
         self.calendar_page.status_toast.connect(self.show_toast)
         self.calendar_page.open_meeting_recording_requested.connect(self._on_open_recording_from_calendar)
+        if hasattr(self.calendar_page, "open_meeting_section_requested"):
+            self.calendar_page.open_meeting_section_requested.connect(self._on_open_meeting_section)
         if hasattr(self.controller, "calendar_prepare_notetaker_requested"):
             self.controller.calendar_prepare_notetaker_requested.connect(self._on_prepare_notetaker_from_calendar)
         else:
@@ -690,8 +696,27 @@ class MainWindow(QMainWindow):
 
     def _on_open_recording_from_calendar(self, recording_id: int) -> None:
         self.navigate_to_workspace("notetaker")
-        if hasattr(self.notetaker_page, "select_meeting"):
+        if hasattr(self.notetaker_page, "open_meeting_section"):
+            self.notetaker_page.open_meeting_section(int(recording_id), "summary")
+        elif hasattr(self.notetaker_page, "select_meeting"):
             self.notetaker_page.select_meeting(int(recording_id))
+
+    def _on_open_meeting_section(self, recording_id: int, section: str) -> None:
+        self.navigate_to_workspace("notetaker")
+        if hasattr(self.notetaker_page, "open_meeting_section"):
+            self.notetaker_page.open_meeting_section(int(recording_id), section)
+        elif hasattr(self.notetaker_page, "select_meeting"):
+            self.notetaker_page.select_meeting(int(recording_id))
+
+    def _on_open_overall_intelligence(self, sub_tab: str = "") -> None:
+        self.navigate_to_workspace("notetaker")
+        if hasattr(self.notetaker_page, "set_workspace_context"):
+            self.notetaker_page.set_workspace_context("overall")
+        if sub_tab and hasattr(self.notetaker_page, "overall_view") and hasattr(self.notetaker_page.overall_view, "select_tab"):
+            try:
+                self.notetaker_page.overall_view.select_tab(sub_tab)
+            except Exception:
+                pass
 
     def open_and_focus_tab(self, tab_idx: Union[int, str] = 0, maximize: bool = False) -> None:
         use_legacy = isinstance(tab_idx, int)

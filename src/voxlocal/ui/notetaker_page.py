@@ -3157,6 +3157,34 @@ class NotetakerPage(QWidget):
         }
         return mapping.get(st, "")
 
+    def open_meeting_section(self, meeting_id: int, section: str = "summary") -> None:
+        """
+        Deep-link from Calendar or Home directly to a recorded meeting's Summary, Transcript,
+        My Notes, Meeting Knowledge, or Ask VOX assistant.
+        """
+        if hasattr(self, "set_workspace_context"):
+            try:
+                self.set_workspace_context("meeting")
+            except Exception:
+                pass
+        self.select_meeting(int(meeting_id))
+        sec = str(section or "summary").strip().lower()
+        tab_map = {
+            "notes": 0,
+            "my_notes": 0,
+            "thoughts": 0,
+            "transcript": 1,
+            "summary": 2,
+            "knowledge": 3,
+        }
+        if hasattr(self, "studio") and hasattr(self.studio, "unified_tabs"):
+            if sec in tab_map:
+                self.studio.unified_tabs.setCurrentIndex(tab_map[sec])
+            elif sec in ("ask", "ask_vox"):
+                self.studio.unified_tabs.setCurrentIndex(2)
+        if sec in ("ask", "ask_vox") and hasattr(self, "_toggle_ask_rail"):
+            self._toggle_ask_rail(True)
+
     def select_meeting(self, meeting_id: int) -> None:
         self._selected_meeting_id = meeting_id
         # Keep the left meetings library selection synchronized with the opened meeting

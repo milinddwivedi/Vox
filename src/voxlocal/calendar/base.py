@@ -80,6 +80,7 @@ class CalendarMeeting:
     organizer: str = ""
     is_online: bool = False
     is_cancelled: bool = False
+    is_all_day: bool = False
     sensitivity: str = "normal"
     platform: str = MeetingPlatform.GENERIC.value
     is_recurring: bool = False
@@ -171,27 +172,79 @@ class CalendarMeeting:
             return 0
 
     @property
+    def local_dates(self) -> List[Any]:
+        """Inclusive list of local calendar date objects covered by this event."""
+        try:
+            ls = self.local_start_time
+            le = self.local_end_time
+            start_d = ls.date()
+            if self.is_all_day:
+                # RFC 5545 DTEND for VALUE=DATE is exclusive (e.g., Dec 4 -> Dec 5 is 1 day: Dec 4).
+                end_exclusive = le.date()
+                if le.hour == 0 and le.minute == 0 and le.second == 0 and end_exclusive > start_d:
+                    end_d = end_exclusive - timedelta(days=1)
+                else:
+                    end_d = max(start_d, end_exclusive)
+            else:
+                end_d = le.date()
+                if le.hour == 0 and le.minute == 0 and le.second == 0 and end_d > start_d:
+                    end_d = end_d - timedelta(days=1)
+            span = max(0, min(60, (end_d - start_d).days))
+            return [start_d + timedelta(days=i) for i in range(span + 1)]
+        except Exception:
+            return []
+
+    def occurs_on_date(self, target_date: Any) -> bool:
+        try:
+            dates = self.local_dates
+            if dates:
+                return target_date in dates
+            return self.local_start_time.date() == target_date
+        except Exception:
+            return False
+
+    @property
+    def is_past(self) -> bool:
+        try:
+            now = datetime.now().astimezone()
+            if self.is_all_day:
+                dates = self.local_dates
+                return bool(dates and dates[-1] < now.date())
+            le = self.local_end_time
+            if le.tzinfo is None:
+                le = le.replace(tzinfo=now.tzinfo)
+            return le < now
+        except Exception:
+            return False
+
+    @property
     def is_today(self) -> bool:
         st_local = self.local_start_time
         now = datetime.now(st_local.tzinfo) if st_local.tzinfo else datetime.now()
-        return st_local.date() == now.date()
+        return self.occurs_on_date(now.date())
 
     @property
     def is_tomorrow(self) -> bool:
         st_local = self.local_start_time
         now = datetime.now(st_local.tzinfo) if st_local.tzinfo else datetime.now()
-        return st_local.date() == (now + timedelta(days=1)).date()
+        return self.occurs_on_date((now + timedelta(days=1)).date())
 
     @property
     def is_this_week(self) -> bool:
         st_local = self.local_start_time
         now = datetime.now(st_local.tzinfo) if st_local.tzinfo else datetime.now()
         today = now.date()
-        return today <= st_local.date() < (today + timedelta(days=7))
+        end_win = today + timedelta(days=7)
+        dates = self.local_dates
+        if dates:
+            return any(today <= d < end_win for d in dates)
+        return today <= st_local.date() < end_win
 
     @property
     def is_happening_now(self) -> bool:
         try:
+            if self.is_all_day:
+                return False
             ls = self.local_start_time
             le = self.local_end_time
             now = datetime.now(ls.tzinfo) if ls.tzinfo else datetime.now()
@@ -226,6 +279,11 @@ class CalendarMeeting:
     @property
     def formatted_time_range(self) -> str:
         try:
+            if self.is_all_day:
+                dates = self.local_dates
+                if len(dates) > 1:
+                    return f"All day ({dates[0].strftime('%b %d')} – {dates[-1].strftime('%b %d')})"
+                return "All day"
             st_local = self.local_start_time
             et_local = self.local_end_time
             st_str = st_local.strftime("%I:%M %p").lstrip("0")
@@ -259,6 +317,7 @@ class CalendarMeeting:
             "organizer": self.organizer,
             "is_online": self.is_online,
             "is_cancelled": self.is_cancelled,
+            "is_all_day": self.is_all_day,
             "sensitivity": self.sensitivity,
             "platform": self.platform,
             "is_recurring": self.is_recurring,
@@ -295,6 +354,7 @@ class CalendarMeeting:
             organizer=str(data.get("organizer") or ""),
             is_online=bool(data.get("is_online", False)),
             is_cancelled=bool(data.get("is_cancelled", False)),
+            is_all_day=bool(data.get("is_all_day", False)),
             sensitivity=str(data.get("sensitivity") or "normal"),
             platform=str(data.get("platform") or MeetingPlatform.GENERIC.value),
             is_recurring=bool(data.get("is_recurring", False)),

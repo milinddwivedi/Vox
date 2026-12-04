@@ -159,7 +159,7 @@ class UnifiedCalendarEngine(QObject):
                     if acc.get("last_sync_at") and (not self._last_sync_at or acc["last_sync_at"] > self._last_sync_at):
                         self._last_sync_at = acc["last_sync_at"]
 
-            now_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            now_iso = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
             raw_rows = self._db.list_calendar_events(
                 user_id=self.user_id,
                 start_iso=now_iso,
@@ -411,8 +411,8 @@ class UnifiedCalendarEngine(QObject):
             err_state = status.get("error_state")
             last_err = status.get("friendly_error") or status.get("error_detail") or ""
             conn_state = status.get("connection_state")
-            is_healthy = bool(status.get("is_healthy", True)) and (not err_state or err_state == "NETWORK_OFFLINE")
-            if is_auth and not err_state:
+            is_healthy = bool(status.get("is_healthy", True)) and not err_state
+            if is_auth and not err_state and status.get("is_healthy", True) is not False:
                 conn_state = AccountConnectionState.CONNECTED.value
                 last_err = ""
         else:
@@ -420,7 +420,7 @@ class UnifiedCalendarEngine(QObject):
             err_state = db_meta.get("error_code")
             last_err = db_meta.get("last_error") or ""
             conn_state = db_meta.get("connection_state")
-            is_healthy = (not err_state or err_state == "NETWORK_OFFLINE") and bool(db_meta.get("is_healthy", True))
+            is_healthy = (not err_state) and bool(db_meta.get("is_healthy", True))
             is_auth = (
                 conn_state in ("connected", "syncing", "offline_cached", "disabled")
                 or bool(db_meta.get("last_sync_at"))
@@ -456,7 +456,7 @@ class UnifiedCalendarEngine(QObject):
             "is_authenticated": is_auth,
             "is_healthy": is_healthy and enabled,
             "connection_state": conn_state or AccountConnectionState.DISCONNECTED.value,
-            "last_sync_at": status.get("last_sync_at") or status.get("last_poll_time") or db_meta.get("last_sync_at") or "",
+            "last_sync_at": status.get("last_sync_at") or db_meta.get("last_sync_at") or "",
             "last_error": last_err,
             "error_code": err_state or "",
             "selected_calendars": list(status.get("selected_calendars") or db_meta.get("selected_calendars") or []),
@@ -474,7 +474,8 @@ class UnifiedCalendarEngine(QObject):
         total_cnt = len(accounts)
         active = [a for a in accounts if a.get("enabled", True)]
         paused = [a for a in accounts if not a.get("enabled", True)]
-        healthy = [a for a in active if a.get("connection_state") in ("connected", "syncing", "offline_cached")]
+        healthy = [a for a in active if a.get("connection_state") in ("connected", "syncing")]
+        offline = [a for a in active if a.get("connection_state") == "offline_cached"]
         degraded = [a for a in active if a.get("connection_state") in ("expired", "failed", "admin_approval_required")]
         sync_times = [str(a.get("last_sync_at") or "") for a in accounts if a.get("last_sync_at")]
         latest_sync = max(sync_times) if sync_times else (self._last_sync_at or "")
@@ -483,12 +484,16 @@ class UnifiedCalendarEngine(QObject):
             state = "not_connected"
         elif not active:
             state = "paused"
-        elif degraded and not healthy:
+        elif degraded and not healthy and not offline:
             state = "attention_needed"
         elif degraded:
             state = "partial"
         elif self._is_syncing or any(a.get("connection_state") == "syncing" for a in active):
             state = "syncing"
+        elif offline and not healthy:
+            state = "offline_cached"
+        elif offline:
+            state = "partial"
         else:
             state = "healthy"
 
@@ -499,11 +504,12 @@ class UnifiedCalendarEngine(QObject):
             "active_accounts": len(active),
             "paused_accounts": len(paused),
             "healthy_accounts": len(healthy),
+            "offline_accounts": len(offline),
             "degraded_accounts": len(degraded),
             "last_sync_at": latest_sync,
             "errors": [
                 {"account_id": a["account_id"], "error": a["last_error"], "code": a["error_code"]}
-                for a in degraded
+                for a in (degraded + offline)
                 if a.get("last_error")
             ],
         }
@@ -590,9 +596,12 @@ class UnifiedCalendarEngine(QObject):
                 is_incremental = bool(res.get("is_incremental", False))
                 sync_ok = bool(res.get("ok", True))
             else:
-                items = list(prov.get_upcoming_meetings(window_minutes=43200) or [])
+                if hasattr(prov, "get_events_in_range"):
+                    items = list(prov.get_upcoming_meetings(window_minutes=172800, lookback_days=45) or [])
+                else:
+                    items = list(prov.get_upcoming_meetings(window_minutes=43200) or [])
                 st = prov.get_provider_status() if hasattr(prov, "get_provider_status") else {}
-                sync_ok = bool(st.get("is_healthy", True))
+                sync_ok = bool(st.get("is_healthy", True)) and not st.get("error_state")
         except Exception as exc:
             logger.error("Error polling calendar provider '%s': %s", key, exc)
             sync_ok = False
@@ -659,7 +668,7 @@ class UnifiedCalendarEngine(QObject):
             with self._lock:
                 return [m for m in self._cached_meetings if m.account_id == account_id or account_id in m.source_accounts]
         try:
-            now_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            now_iso = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
             rows = self._db.list_calendar_events(
                 user_id=self.user_id,
                 account_id=account_id,
@@ -701,9 +710,11 @@ class UnifiedCalendarEngine(QObject):
         deduped.sort(key=lambda m: _to_utc_timestamp(m.start_time))
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        acc_snap = self._build_account_snapshot(account_id, prov)
         with self._lock:
             self._cached_meetings = deduped
-            self._last_sync_at = now_iso
+            if acc_snap.get("is_healthy"):
+                self._last_sync_at = now_iso
 
         try:
             self.upcoming_meetings_updated.emit(deduped)
@@ -737,9 +748,15 @@ class UnifiedCalendarEngine(QObject):
             deduped.sort(key=lambda m: _to_utc_timestamp(m.start_time))
 
             now_iso = datetime.now(timezone.utc).isoformat()
+            any_healthy = any(
+                self._build_account_snapshot(k, p).get("is_healthy")
+                for k, p in providers_snapshot.items()
+                if enabled_snapshot.get(k, True)
+            )
             with self._lock:
                 self._cached_meetings = deduped
-                self._last_sync_at = now_iso
+                if any_healthy:
+                    self._last_sync_at = now_iso
                 self._is_syncing = False
 
             alerts = self._evaluator.evaluate_meeting_alerts(deduped)
@@ -863,6 +880,37 @@ class UnifiedCalendarEngine(QObject):
             if limit is not None and limit > 0:
                 return meetings[:limit]
             return meetings
+
+    def get_meetings_in_range(self, start_dt: datetime, end_dt: datetime) -> List[CalendarMeeting]:
+        """
+        Return deduplicated meetings overlapping [start_dt, end_dt], automatically expanding
+        cached ICS feeds when navigating to months outside the default cache window.
+        """
+        s_ts = _to_utc_timestamp(start_dt)
+        e_ts = _to_utc_timestamp(end_dt)
+        with self._lock:
+            base = [
+                m for m in self._cached_meetings
+                if not m.is_cancelled and _to_utc_timestamp(m.end_time) >= s_ts and _to_utc_timestamp(m.start_time) <= e_ts
+            ]
+            prov_items = list(self._providers.items())
+            enabled_map = dict(self._account_enabled)
+
+        extra: List[CalendarMeeting] = []
+        for key, prov in prov_items:
+            if not enabled_map.get(key, True):
+                continue
+            if hasattr(prov, "get_events_in_range"):
+                try:
+                    extra.extend(prov.get_events_in_range(start_dt, end_dt, refresh_network=False))
+                except Exception:
+                    pass
+
+        if not extra:
+            return base
+        merged = self._deduplicate_meetings(base + extra)
+        merged.sort(key=lambda m: _to_utc_timestamp(m.start_time))
+        return merged
 
     def get_today_meetings(self) -> List[CalendarMeeting]:
         """Return meetings scheduled for today in local timezone."""
