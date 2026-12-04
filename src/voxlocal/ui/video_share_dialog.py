@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 )
 
 from voxlocal.core.logger import get_logger
+from voxlocal.ui.icons import get_icon, get_pixmap
 from voxlocal.ui.theme import get_scrollbar_qss, get_theme_tokens
 from voxlocal.win32.clipboard import copy_file_to_clipboard, copy_text_to_clipboard
 
@@ -108,8 +109,12 @@ class VideoShareDialog(QDialog):
         hdr_lay = QHBoxLayout()
         hdr_lay.setSpacing(10)
 
-        badge_icon = QLabel("🎬", self)
-        badge_icon.setStyleSheet("font-size: 24px;")
+        t_tok = get_theme_tokens(self.theme)
+        badge_icon = QLabel(self)
+        badge_icon.setFixedSize(36, 36)
+        badge_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge_icon.setPixmap(get_pixmap("video", t_tok["accent_dawn_text"], 18))
+        badge_icon.setStyleSheet(f"background: {t_tok['accent_dawn']}; border-radius: 10px;")
         hdr_lay.addWidget(badge_icon)
 
         t_lay = QVBoxLayout()
@@ -143,9 +148,8 @@ class VideoShareDialog(QDialog):
             )
             self.lbl_thumb.setPixmap(QPixmap.fromImage(scaled))
         else:
-            t_tok = get_theme_tokens(self.theme)
-            self.lbl_thumb.setText("🖥️\nPreview unavailable")
-            self.lbl_thumb.setStyleSheet(f"color: {t_tok['text_muted']}; font-size: 14px;")
+            self.lbl_thumb.setText("Preview unavailable")
+            self.lbl_thumb.setStyleSheet(f"color: {t_tok['text_muted']}; font-size: 13px;")
 
         p_lay.addWidget(self.lbl_thumb)
         layout.addWidget(preview_frame)
@@ -162,13 +166,12 @@ class VideoShareDialog(QDialog):
         mins, secs = divmod(rem_s, 60)
         dur_str = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
         meta_items = [
-            ("⏱️ Duration", dur_str),
-            ("📐 Resolution", f"{self.width_px} × {self.height_px}"),
-            ("⚡ Frame Rate", f"{self.fps} FPS"),
-            ("💾 File Size", f"{self.size_mb:.1f} MB"),
+            ("Duration", dur_str),
+            ("Resolution", f"{self.width_px} × {self.height_px}"),
+            ("Frame Rate", f"{self.fps} FPS"),
+            ("File Size", f"{self.size_mb:.1f} MB"),
         ]
 
-        t_tok = get_theme_tokens(self.theme)
         self._meta_title_labels = []
         self._meta_val_labels = []
         for label_text, val_text in meta_items:
@@ -191,24 +194,32 @@ class VideoShareDialog(QDialog):
         btn_lay = QHBoxLayout()
         btn_lay.setSpacing(10)
 
-        self.btn_copy_file = QPushButton("📋 Copy Video (File Drop)", self)
+        self.btn_copy_file = QPushButton(" Copy Video (File Drop)", self)
+        self.btn_copy_file.setIcon(get_icon("copy", t_tok["primary_btn_text"], 13))
+        self.btn_copy_file.setIconSize(QSize(13, 13))
         self.btn_copy_file.setToolTip("Places video file on clipboard (CF_HDROP) for direct pasting into Teams/Outlook")
         self.btn_copy_file.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy_file.setObjectName("primaryBtn")
         self.btn_copy_file.clicked.connect(self._copy_video_file)
         btn_lay.addWidget(self.btn_copy_file, 1)
 
-        self.btn_copy_path = QPushButton("🔗 Copy Path", self)
+        self.btn_copy_path = QPushButton(" Copy Path", self)
+        self.btn_copy_path.setIcon(get_icon("link", t_tok["text_secondary"], 13))
+        self.btn_copy_path.setIconSize(QSize(13, 13))
         self.btn_copy_path.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy_path.clicked.connect(self._copy_path)
         btn_lay.addWidget(self.btn_copy_path)
 
-        self.btn_folder = QPushButton("📁 Open Folder", self)
+        self.btn_folder = QPushButton(" Open Folder", self)
+        self.btn_folder.setIcon(get_icon("folder", t_tok["text_secondary"], 13))
+        self.btn_folder.setIconSize(QSize(13, 13))
         self.btn_folder.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_folder.clicked.connect(self._open_folder)
         btn_lay.addWidget(self.btn_folder)
 
-        self.btn_save_as = QPushButton("💾 Save As...", self)
+        self.btn_save_as = QPushButton(" Save As...", self)
+        self.btn_save_as.setIcon(get_icon("save", t_tok["text_secondary"], 13))
+        self.btn_save_as.setIconSize(QSize(13, 13))
         self.btn_save_as.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_save_as.clicked.connect(self._save_as)
         btn_lay.addWidget(self.btn_save_as)
@@ -286,15 +297,15 @@ class VideoShareDialog(QDialog):
         if self.video_path.exists():
             ok = copy_file_to_clipboard(self.video_path)
             if ok:
-                self.btn_copy_file.setText("✓ Copied to Clipboard!")
-                QTimer.singleShot(2500, lambda: self._safe_reset_btn(self.btn_copy_file, "📋 Copy Video (File Drop)"))
+                self.btn_copy_file.setText(" Copied to Clipboard!")
+                QTimer.singleShot(2500, lambda: self._safe_reset_btn(self.btn_copy_file, " Copy Video (File Drop)"))
             else:
                 QMessageBox.warning(self, "Clipboard Error", "Could not copy video file to clipboard.")
 
     def _copy_path(self) -> None:
         copy_text_to_clipboard(str(self.video_path))
-        self.btn_copy_path.setText("✓ Copied!")
-        QTimer.singleShot(2000, lambda: self._safe_reset_btn(self.btn_copy_path, "🔗 Copy Path"))
+        self.btn_copy_path.setText(" Copied!")
+        QTimer.singleShot(2000, lambda: self._safe_reset_btn(self.btn_copy_path, " Copy Path"))
 
     def _open_folder(self) -> None:
         if self.video_path.exists():
@@ -314,7 +325,7 @@ class VideoShareDialog(QDialog):
             try:
                 import shutil
                 shutil.copy2(self.video_path, dest)
-                self.btn_save_as.setText("✓ Saved!")
-                QTimer.singleShot(2000, lambda: self._safe_reset_btn(self.btn_save_as, "💾 Save As..."))
+                self.btn_save_as.setText(" Saved!")
+                QTimer.singleShot(2000, lambda: self._safe_reset_btn(self.btn_save_as, " Save As..."))
             except Exception as exc:
                 QMessageBox.warning(self, "Save Error", f"Failed to save video: {exc}")

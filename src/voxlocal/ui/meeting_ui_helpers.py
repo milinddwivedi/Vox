@@ -508,9 +508,11 @@ class VoxSegmentedControl(QFrame):
         options: List[Tuple[str, str]],
         parent: Optional[QWidget] = None,
         theme: str = "light",
+        compact: bool = False,
     ) -> None:
         super().__init__(parent)
         self.theme = theme
+        self._compact = bool(compact)
         self.setObjectName("voxSegmentedControl")
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._options = list(options)
@@ -518,7 +520,7 @@ class VoxSegmentedControl(QFrame):
         self._current_key = options[0][0] if options else ""
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setContentsMargins(2 if self._compact else 3, 2 if self._compact else 3, 2 if self._compact else 3, 2 if self._compact else 3)
         lay.setSpacing(2)
 
         for key, label in self._options:
@@ -554,19 +556,21 @@ class VoxSegmentedControl(QFrame):
             f"QFrame#voxSegmentedControl {{ background-color: {t['surface_well']}; "
             f"border: 1px solid {t['border']}; border-radius: 9px; }}"
         )
+        pad = "3px 9px" if getattr(self, "_compact", False) else "4px 12px"
+        fsz = "11.5px" if getattr(self, "_compact", False) else "12.5px"
         for k, btn in self._buttons.items():
             active = (k == self._current_key)
             if active:
                 btn.setStyleSheet(
                     f"QPushButton {{ background-color: {t['surface']}; color: {t['accent_dawn_text']}; "
-                    f"border: 1px solid {t['outline_variant']}; border-radius: 7px; padding: 4px 12px; "
-                    f"font-size: 12.5px; font-weight: 600; }}"
+                    f"border: 1px solid {t['outline_variant']}; border-radius: 7px; padding: {pad}; "
+                    f"font-size: {fsz}; font-weight: 600; }}"
                 )
             else:
                 btn.setStyleSheet(
                     f"QPushButton {{ background-color: transparent; color: {t['text_secondary']}; "
-                    f"border: 1px solid transparent; border-radius: 7px; padding: 4px 12px; "
-                    f"font-size: 12.5px; font-weight: 500; }} "
+                    f"border: 1px solid transparent; border-radius: 7px; padding: {pad}; "
+                    f"font-size: {fsz}; font-weight: 500; }} "
                     f"QPushButton:hover {{ color: {t['text_primary']}; }}"
                 )
 
@@ -822,8 +826,9 @@ class VoxFlatComboBox(QComboBox):
         *,
         leading_icon_name: str = "",
         theme: str = "light",
-        height: int = 30,
+        height: int = 32,
         radius: float = 8.0,
+        min_width: int = 0,
     ) -> None:
         super().__init__(parent)
         self._leading_icon_name = str(leading_icon_name or "")
@@ -831,7 +836,18 @@ class VoxFlatComboBox(QComboBox):
         self._radius = float(radius)
         self._hovered = False
         self.setFixedHeight(int(height))
+        if min_width > 0:
+            self.setMinimumWidth(int(min_width))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.set_theme(self._theme)
+
+    def sizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        extra = 34 + (20 if self._leading_icon_name else 0)
+        fm = QFontMetrics(get_ui_font(12, 550))
+        cur_w = fm.horizontalAdvance(self.currentText() or "") + extra
+        w = max(sh.width(), cur_w, self.minimumWidth(), 86)
+        return QSize(min(w, 420), self.height())
 
     def set_theme(self, theme: str) -> None:
         self._theme = (theme or "light").lower()

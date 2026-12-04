@@ -37,7 +37,7 @@ from voxlocal.ui.hub_pages import (
     SnippetsPage,
     StylePage,
 )
-from voxlocal.ui.icons import get_icon
+from voxlocal.ui.icons import get_icon, get_pixmap
 from voxlocal.ui.notetaker_page import NotetakerPage
 from voxlocal.ui.settings_dialog import SettingsWorkspaceWidget, ShortcutCaptureDialog
 from voxlocal.ui.theme import (
@@ -268,8 +268,9 @@ class MainWindow(QMainWindow):
         sb_lay.addSpacing(8)
 
         # Quick Search Pill
-        self.btn_global_search = QPushButton("  Search VOX...   Ctrl+K")
+        self.btn_global_search = QPushButton("  Search VOX...    Ctrl+K")
         self.btn_global_search.setObjectName("sbSearchBtn")
+        self.btn_global_search.setFixedHeight(32)
         self.btn_global_search.setIconSize(QSize(14, 14))
         self.btn_global_search.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_global_search.setAccessibleName("Search VOX and Command Palette")
@@ -351,10 +352,11 @@ class MainWindow(QMainWindow):
         sb_lay.addWidget(btn_settings)
 
         util_row1 = QHBoxLayout()
-        util_row1.setSpacing(4)
-        self.btn_open_scratchpad = QPushButton("Scratchpad")
+        util_row1.setSpacing(6)
+        self.btn_open_scratchpad = QPushButton(" Scratchpad")
         self.btn_open_scratchpad.setObjectName("sbCompactUtilBtn")
-        self.btn_open_scratchpad.setFixedHeight(25)
+        self.btn_open_scratchpad.setIconSize(QSize(13, 13))
+        self.btn_open_scratchpad.setFixedHeight(28)
         self.btn_open_scratchpad.setToolTip("Open Floating Scratchpad")
         self.btn_open_scratchpad.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_scratchpad.setAccessibleName("Open Floating Scratchpad")
@@ -362,9 +364,10 @@ class MainWindow(QMainWindow):
         self.btn_open_scratchpad.clicked.connect(self._emit_open_scratchpad)
         util_row1.addWidget(self.btn_open_scratchpad, 1)
 
-        self.btn_open_drawer = QPushButton("Live Drawer")
+        self.btn_open_drawer = QPushButton(" Drawer")
         self.btn_open_drawer.setObjectName("sbCompactUtilBtn")
-        self.btn_open_drawer.setFixedHeight(25)
+        self.btn_open_drawer.setIconSize(QSize(13, 13))
+        self.btn_open_drawer.setFixedHeight(28)
         self.btn_open_drawer.setToolTip("Open Live Notetaker Drawer")
         self.btn_open_drawer.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_drawer.setAccessibleName("Open Notetaker Drawer")
@@ -374,10 +377,11 @@ class MainWindow(QMainWindow):
         sb_lay.addLayout(util_row1)
 
         util_row2 = QHBoxLayout()
-        util_row2.setSpacing(4)
-        self.btn_toggle_float = QPushButton("Hide Flow Bar")
-        self.btn_toggle_float.setObjectName("sbCompactUtilBtn")
-        self.btn_toggle_float.setFixedHeight(24)
+        util_row2.setSpacing(5)
+        self.btn_toggle_float = QPushButton("Flow Bar")
+        self.btn_toggle_float.setObjectName("sbSubtleUtilBtn")
+        self.btn_toggle_float.setFixedHeight(26)
+        self.btn_toggle_float.setToolTip("Toggle floating Flow Bar visibility")
         self.btn_toggle_float.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle_float.setAccessibleName("Toggle Flow Bar")
         self.btn_toggle_float.setAccessibleDescription("Toggle visibility of the floating desktop Flow Bar pill")
@@ -385,7 +389,7 @@ class MainWindow(QMainWindow):
         util_row2.addWidget(self.btn_toggle_float, 1)
 
         self.btn_replay_tour = QPushButton("Tour")
-        self.btn_replay_tour.setObjectName("sbCompactUtilBtn")
+        self.btn_replay_tour.setObjectName("sbSubtleUtilBtn")
         self.btn_replay_tour.setFixedHeight(26)
         self.btn_replay_tour.setToolTip("Replay Onboarding Tour")
         self.btn_replay_tour.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -395,7 +399,7 @@ class MainWindow(QMainWindow):
         util_row2.addWidget(self.btn_replay_tour)
 
         self.btn_check_updates = QPushButton("Updates")
-        self.btn_check_updates.setObjectName("sbCompactUtilBtn")
+        self.btn_check_updates.setObjectName("sbSubtleUtilBtn")
         self.btn_check_updates.setFixedHeight(26)
         self.btn_check_updates.setToolTip("Check for Updates")
         self.btn_check_updates.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -418,7 +422,7 @@ class MainWindow(QMainWindow):
         profile_row.setSpacing(8)
         profile_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        self.profile_avatar = QLabel("👤")
+        self.profile_avatar = QLabel("")
         self.profile_avatar.setObjectName("profileAvatar")
         self.profile_avatar.setFixedSize(28, 28)
         self.profile_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -492,8 +496,9 @@ class MainWindow(QMainWindow):
         self.bar_quota_words.setValue(0)
         plan_card_lay.addWidget(self.bar_quota_words)
 
-        self.btn_plan_upgrade = QPushButton("⚡ Upgrade to Pro")
+        self.btn_plan_upgrade = QPushButton(" Upgrade to Pro")
         self.btn_plan_upgrade.setObjectName("planUpgradeBtn")
+        self.btn_plan_upgrade.setIconSize(QSize(13, 13))
         self.btn_plan_upgrade.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_plan_upgrade.setFixedHeight(28)
         self.btn_plan_upgrade.setAccessibleName("Upgrade or manage plan")
@@ -616,21 +621,6 @@ class MainWindow(QMainWindow):
         self._update_float_btn_text()
         self._refresh_sidebar_icons()
         self._update_plan_card()
-
-    def _refresh_sidebar_icons(self) -> None:
-        t = get_theme_tokens(self._theme)
-        idle_col = t.get("text_secondary", "#475569")
-        act_col = t.get("accent_dawn_text", t.get("accent", "#1967D2"))
-        if hasattr(self, "btn_global_search"):
-            self.btn_global_search.setIcon(get_icon("search", t.get("text_muted", "#64748B"), 14))
-        all_nav = list(getattr(self, "nav_buttons", []))
-        if hasattr(self, "btn_calendar"):
-            all_nav.append(self.btn_calendar)
-        for btn in all_nav:
-            iname = btn.property("vox_icon_name")
-            if iname:
-                checked = bool(btn.isChecked())
-                btn.setIcon(get_icon(str(iname), act_col if checked else idle_col, 16, filled=checked))
 
     def _setup_shortcuts(self) -> None:
         for idx, ws in enumerate(self.WORKSPACES):
@@ -786,9 +776,11 @@ class MainWindow(QMainWindow):
     def _update_float_btn_text(self) -> None:
         fw = self.floating_widget or getattr(self.controller, "floating_pill", None)
         if fw is not None and fw.isVisible():
-            self.btn_toggle_float.setText("Hide Flow Bar")
+            self.btn_toggle_float.setText("Hide Bar")
+            self.btn_toggle_float.setToolTip("Hide floating Flow Bar")
         else:
-            self.btn_toggle_float.setText("Show Flow Bar")
+            self.btn_toggle_float.setText("Show Bar")
+            self.btn_toggle_float.setToolTip("Show floating Flow Bar")
 
     def _on_float_btn_signal(self, *_args) -> None:
         try:
@@ -892,10 +884,17 @@ class MainWindow(QMainWindow):
             }}
             QPushButton#sbSearchBtn {{
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 16px;
                 color: {t['text_muted']};
                 font-size: 12px;
-                padding: 7px 10px;
+                font-weight: 500;
+                padding: 5px 12px;
+            }}
+            QPushButton#sbSearchBtn:hover {{
+                background-color: {t['surface_hover']};
+                border-color: {t['border']};
+                color: {t['text_primary']};
             }}
             QPushButton#sbUtilBtn {{
                 font-size: 12px;
@@ -905,21 +904,36 @@ class MainWindow(QMainWindow):
             QPushButton#sbCompactUtilBtn {{
                 text-align: center;
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 6px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 8px;
                 font-size: 11px;
                 font-weight: 600;
-                padding: 3px 6px;
+                padding: 3px 8px;
                 color: {t['text_secondary']};
             }}
             QPushButton#sbCompactUtilBtn:hover {{
-                background-color: {t['sidebar_hover']};
-                color: {t['text']};
+                background-color: {t['surface_hover']};
+                border-color: {t['border']};
+                color: {t['text_primary']};
+            }}
+            QPushButton#sbSubtleUtilBtn {{
+                text-align: center;
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 7px;
+                font-size: 11px;
+                font-weight: 500;
+                padding: 3px 6px;
+                color: {t['text_muted']};
+            }}
+            QPushButton#sbSubtleUtilBtn:hover {{
+                background-color: {t['surface_hover']};
+                color: {t['text_primary']};
             }}
             QFrame#planStatusCard {{
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 10px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 12px;
             }}
             QLabel#planSectionHeader {{
                 color: {t['text_dim']};
@@ -1022,6 +1036,10 @@ class MainWindow(QMainWindow):
         act_col = t.get("accent_dawn_text", t.get("accent", "#1967D2"))
         if hasattr(self, "btn_global_search"):
             self.btn_global_search.setIcon(get_icon("search", t.get("text_muted", "#64748B"), 14))
+        if hasattr(self, "btn_open_scratchpad"):
+            self.btn_open_scratchpad.setIcon(get_icon("scratchpad", idle_col, 13))
+        if hasattr(self, "btn_open_drawer"):
+            self.btn_open_drawer.setIcon(get_icon("drawer", idle_col, 13))
         all_nav = list(getattr(self, "nav_buttons", []))
         if hasattr(self, "btn_calendar"):
             all_nav.append(self.btn_calendar)
@@ -1266,7 +1284,7 @@ class MainWindow(QMainWindow):
             f"{notes}\n\n"
             "Your recordings, transcripts, knowledge base, models, and settings are preserved automatically."
         )
-        btn_update = box.addButton("⚡ Update Now", QMessageBox.ButtonRole.AcceptRole)
+        btn_update = box.addButton("Update Now", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(btn_update)
         self._style_message_box(box)
@@ -1563,10 +1581,12 @@ class MainWindow(QMainWindow):
                     self.lbl_user_email.setVisible(True)
 
                     initial = (display_name or user_email or "U")[0].upper()
+                    from PyQt6.QtGui import QPixmap
+                    self.profile_avatar.setPixmap(QPixmap())
                     self.profile_avatar.setText(initial)
                     self.profile_avatar.setStyleSheet(
-                        f"background: {t['accent']}; color: #FFFFFF; "
-                        f"font-weight: 800; font-size: 12px; border-radius: 14px;"
+                        f"background: {t['accent']}; color: {t['primary_btn_text']}; "
+                        f"font-weight: 700; font-size: 12px; border-radius: 14px;"
                     )
                     if hasattr(self, "btn_google_sign_in"):
                         self.btn_google_sign_in.setVisible(False)
@@ -1576,10 +1596,11 @@ class MainWindow(QMainWindow):
                     self.lbl_user_name.setText("Guest Mode")
                     self.lbl_user_email.setText("Offline on this PC")
                     self.lbl_user_email.setVisible(True)
-                    self.profile_avatar.setText("👤")
+                    self.profile_avatar.setText("")
+                    self.profile_avatar.setPixmap(get_pixmap("user", t["text_muted"], 14))
                     self.profile_avatar.setStyleSheet(
-                        f"background: {t['surface_well']}; color: {t['text_muted']}; "
-                        f"font-size: 13px; border-radius: 14px;"
+                        f"background: {t['surface_container']}; border: 1px solid {t['outline_variant']}; "
+                        f"border-radius: 14px;"
                     )
                     if hasattr(self, "btn_google_sign_in"):
                         self.btn_google_sign_in.setVisible(True)
@@ -1587,16 +1608,18 @@ class MainWindow(QMainWindow):
                         self.btn_user_sign_out.setVisible(False)
 
             # 2. Entitlement & Usage update
+            ent_mgr = getattr(self.controller, "entitlement", None)
             ent = entitlement_data or (
-                self.controller.entitlement.get_effective_entitlement()
-                if hasattr(self.controller, "entitlement")
+                ent_mgr.get_effective_entitlement()
+                if ent_mgr is not None and hasattr(ent_mgr, "get_effective_entitlement")
                 else {}
-            )
+            ) or {}
+            met_mgr = getattr(self.controller, "metering", None)
             usage = usage_data or (
-                self.controller.metering.get_weekly_usage()
-                if hasattr(self.controller, "metering")
+                met_mgr.get_weekly_usage()
+                if met_mgr is not None and hasattr(met_mgr, "get_weekly_usage")
                 else {}
-            )
+            ) or {}
             from voxlocal.core.entitlement import is_master_developer
             is_master = is_master_developer(user_id=account_status.get("user_id"), email=user_email or account_status.get("email"))
             is_pro = is_master or bool(ent.get("is_pro", False)) or bool(account_status.get("is_pro", False))
@@ -1616,11 +1639,11 @@ class MainWindow(QMainWindow):
             t = get_theme_tokens(self._theme)
 
             if is_pro:
-                self.lbl_plan_badge.setText("👑 VOX Pro")
+                self.lbl_plan_badge.setText("VOX Pro")
                 self.lbl_plan_badge.setStyleSheet(
                     f"background: {t['accent_emerald_tint']}; color: {t['accent_emerald']}; "
-                    f"border: 1px solid {t['accent_emerald']}; border-radius: 999px; "
-                    f"padding: 2px 8px; font-size: 11px; font-weight: 700;"
+                    f"border: 1px solid {t['accent_emerald']}; border-radius: 10px; min-height: 20px; "
+                    f"padding: 1px 8px; font-size: 10.5px; font-weight: 700;"
                 )
                 self.lbl_quota_words.setText("Typing & AI: Unlimited")
                 self.bar_quota_words.setRange(0, 100)
@@ -1629,12 +1652,13 @@ class MainWindow(QMainWindow):
                     f"QProgressBar {{ border: none; background: {t['surface_well']}; border-radius: 3px; }} "
                     f"QProgressBar::chunk {{ background: {t['accent_emerald']}; border-radius: 3px; }}"
                 )
-                self.btn_plan_upgrade.setText("👑 Manage Plan")
+                self.btn_plan_upgrade.setText(" Manage Plan")
+                self.btn_plan_upgrade.setIcon(get_icon("crown", t["accent_emerald"], 13))
                 self.btn_plan_upgrade.setStyleSheet(
                     f"QPushButton#planUpgradeBtn {{ "
                     f"text-align: center; "
                     f"background: transparent; color: {t['accent_emerald']}; "
-                    f"border: 1px solid {t['accent_emerald']}; border-radius: 6px; "
+                    f"border: 1px solid {t['accent_emerald']}; border-radius: 8px; "
                     f"font-size: 11.5px; font-weight: 600; padding: 4px 8px; "
                     f"}} "
                     f"QPushButton#planUpgradeBtn:hover {{ "
@@ -1642,11 +1666,11 @@ class MainWindow(QMainWindow):
                     f"}}"
                 )
             elif signed_in and trial_active:
-                self.lbl_plan_badge.setText(f"✦ 10-Day Trial ({days_rem}d left)")
+                self.lbl_plan_badge.setText(f"10-Day Trial ({days_rem}d left)")
                 self.lbl_plan_badge.setStyleSheet(
                     f"background: {t['accent_emerald_tint']}; color: {t['accent_emerald']}; "
-                    f"border: 1px solid {t['accent_emerald']}; border-radius: 999px; "
-                    f"padding: 2px 8px; font-size: 11px; font-weight: 700;"
+                    f"border: 1px solid {t['accent_emerald']}; border-radius: 10px; min-height: 20px; "
+                    f"padding: 1px 8px; font-size: 10.5px; font-weight: 700;"
                 )
                 self.lbl_quota_words.setText(f"Full AI & Typing · {words_used:,}w typed")
                 self.bar_quota_words.setRange(0, 10)
@@ -1655,24 +1679,25 @@ class MainWindow(QMainWindow):
                     f"QProgressBar {{ border: none; background: {t['surface_well']}; border-radius: 3px; }} "
                     f"QProgressBar::chunk {{ background: {t['accent_emerald']}; border-radius: 3px; }}"
                 )
-                self.btn_plan_upgrade.setText("⚡ Upgrade to Pro")
+                self.btn_plan_upgrade.setText(" Upgrade to Pro")
+                self.btn_plan_upgrade.setIcon(get_icon("bolt", t["primary_btn_text"], 13))
                 self.btn_plan_upgrade.setStyleSheet(
                     f"QPushButton#planUpgradeBtn {{ "
                     f"text-align: center; "
-                    f"background: {t['accent']}; color: #FFFFFF; "
-                    f"border: none; border-radius: 6px; "
+                    f"background: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; "
+                    f"border: none; border-radius: 8px; "
                     f"font-size: 11.5px; font-weight: 700; padding: 4px 8px; "
                     f"}} "
                     f"QPushButton#planUpgradeBtn:hover {{ "
-                    f"background: {t.get('accent_fathom_hover', '#4338CA')}; "
+                    f"background: {t['primary_btn_hover']}; "
                     f"}}"
                 )
             else:
                 self.lbl_plan_badge.setText("VOX Free" if signed_in else "Guest Mode")
                 self.lbl_plan_badge.setStyleSheet(
-                    f"background: {t['surface_secondary']}; color: {t['text_muted']}; "
-                    f"border: 1px solid {t['border']}; border-radius: 999px; "
-                    f"padding: 2px 8px; font-size: 11px; font-weight: 700;"
+                    f"background: {t['surface_container']}; color: {t['text_secondary']}; "
+                    f"border: 1px solid {t['outline_variant']}; border-radius: 10px; min-height: 20px; "
+                    f"padding: 1px 8px; font-size: 10.5px; font-weight: 600;"
                 )
                 self.lbl_quota_words.setText(
                     "Typing & Transcripts: Unlimited"
@@ -1686,16 +1711,17 @@ class MainWindow(QMainWindow):
                     f"QProgressBar {{ border: none; background: {t['surface_well']}; border-radius: 3px; }} "
                     f"QProgressBar::chunk {{ background: {chunk_color}; border-radius: 3px; }}"
                 )
-                self.btn_plan_upgrade.setText("⚡ Upgrade to Pro" if signed_in else "Sign In for Trial")
+                self.btn_plan_upgrade.setText(" Upgrade to Pro" if signed_in else " Sign In for Trial")
+                self.btn_plan_upgrade.setIcon(get_icon("bolt" if signed_in else "sparkles", t["primary_btn_text"], 13))
                 self.btn_plan_upgrade.setStyleSheet(
                     f"QPushButton#planUpgradeBtn {{ "
                     f"text-align: center; "
-                    f"background: {t['accent']}; color: #FFFFFF; "
-                    f"border: none; border-radius: 6px; "
+                    f"background: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; "
+                    f"border: none; border-radius: 8px; "
                     f"font-size: 11.5px; font-weight: 700; padding: 4px 8px; "
                     f"}} "
                     f"QPushButton#planUpgradeBtn:hover {{ "
-                    f"background: {t.get('accent_fathom_hover', '#4338CA')}; "
+                    f"background: {t['primary_btn_hover']}; "
                     f"}}"
                 )
         except Exception as exc:

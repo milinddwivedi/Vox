@@ -342,10 +342,10 @@
         <div>
           <div style="font-weight:700; font-size:20px; margin-bottom:4px; display:flex; align-items:center; gap:10px;">
             <span>VoxLocal-Setup.exe</span>
-            <span class="version-badge" id="relVersionBadge">Latest v2.7.0</span>
+            <span class="version-badge" id="relVersionBadge">Latest v2.8.0</span>
           </div>
           <div id="relMetaLine" style="font-size:13px; color:var(--text-muted);">
-            Windows 10 / 11 (64-bit x64) · 218.4 MB · Released 2026-12-04
+            Windows 10 / 11 (64-bit x64) · 218.5 MB · Released 2026-12-04
           </div>
         </div>
         <div id="platformWarnBadge" style="display:none; font-size:12px; color:#FBBF24; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.3); border-radius:999px; padding:4px 12px;">
@@ -412,7 +412,7 @@
       </div>
 
       <div class="checksum-bar">
-        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">b2a2cad91c0525829ca9f06e400f5db82735ab582fa526b8b298f93034be7977</span>
+        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">d821cf54a3e0a207c548758a9f8c6d1b37fc0ca06abb0f8104faca2419952163</span>
       </div>
 
       <div class="meta-grid">
@@ -431,8 +431,9 @@
       </div>
 
       <div class="notes-box">
-        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.7.0</span></b>
+        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.8.0</span></b>
         <ul id="relNotesList">
+          <li>Corner-to-Corner 2026 Google Material 3 Unification (v2.8.0): Unified every page, tab, drawer, and dialog across the desktop app under one calm Google Material 3 design language—replacing unscoped page stylesheets and flat Win95 controls with scoped M3 styles, explicit 16x16 checkboxes with crisp vector checkmarks, custom spinbox chevrons, vivid Dark Mode active toggles, and 20 new 2x DPI vector icons (zero broken tofu emoji boxes anywhere); moved permanent instructional subtitles into circular hover/click (i) info badges across Home, Dictionary, Snippets, Style, Scratchpad, Insights, Calendar, Calendar Connect, and all 6 Settings tabs; upgraded all 14 Settings dropdowns plus Dictionary, Snippets, Calendar, Scratchpad, and Call Consent dropdowns to flat vector-chevron VoxFlatComboBox controls; removed local SQLite jargon from Calendar; added gridlined charts and horizontal proportion bars in Insights; rebuilt the VOX Pro Upgrade dialog with scoped borders and full-height visible CTAs; fixed Floating Scratchpad toolbar overlap &amp; wrapping AI chips; fixed Live Notetaker Drawer squeezed top bar, unclipped Workspace pill &amp; wrapped lists; fixed Meeting Knowledge clipping chips with wrapping VoxFlowLayout; and fixed &amp; mnemonic escaping across Settings and dialogs.</li>
           <li>Notetaker &amp; Ask VOX 2026 Material 3 Overhaul (v2.7.0 — 94 Improvements): Differentiated per-meeting post-call processing from global banners with an inline 5-step progress strip inside This Meeting (calm human stage labels without PyAnnote/WeSpeaker/Cohere/Qwen jargon or emojis), tonal Step X/5 pills on the owning meeting row in the left library, and a clickable top-bar background pill explicitly naming the processing meeting when browsing elsewhere; made Ask VOX warm and conversational like Gemini/ChatGPT (first-name greetings listing real human meeting titles and dates, zero robotic lecturing, and zero leaked Meeting #300/#299 internal database IDs); moved permanent subtitle clutter into hover/click (i) info badges beside Overall Meeting Intelligence, Meeting Knowledge, Ask VOX, and meeting diagnostics; replaced all Windows 95 QComboBox dropdowns with flat Material 3 vector-chevron controls; eliminated right-edge scope clipping; added clickable follow-up chips, floating scroll-to-bottom button, ghost-free chat clearing, clickable KPI navigation cards, auto-hiding Reset button, and synced left-library selection.</li>
           <li>Smart Onboarding Tour Lifecycle &amp; Google Material 3 Redesign (v2.6.3): Shows once for genuine first-time users on first visible open (including first Dashboard open after silent Windows login boot); never auto-shows again after Finish, Skip, Esc, or closing via X; never nags established/upgrading users with existing history; and never interrupts an active Teams/Zoom/Meet call or dictation. Replaying from Sidebar Tour, Settings, or Command Palette always resets cleanly to Step 1 and centers safely on multi-monitor/DPI screens. Redesigned all 4 steps with Google Material 3 calm whitespace (55%+ less copy), smooth OutCubic animated progress bar and morphing step indicators, gentle page reveal transitions respecting reduced motion, live-breathing obsidian Flow Bar preview, miniature Light/Dark theme swatches, 1-click segmented Flow Bar edge pills, and crisp vector icons.</li>
           <li>Call-Only Video Privacy Guard, WASAPI Call Detection &amp; Real-Time Meeting Mute Guard (v2.6.2): Eliminated Teams Meeting compact view PiP hijacking, false full-desktop capture when minimizing Teams, and GetDC(0) occlusion leaks across VOX Notetaker/Excel/browsers/desktop; enabled Per-Monitor V2 DPI awareness, DWM shadow cropping, DPI partial-render margin trimming, clean 16:9 HD canvas normalization, multi-monitor negative coordinate clamping, and Teams/Zoom Web browser tab-switch privacy blocking; added pure-ctypes Windows 11 WASAPI live call detection (fixing missed popups when ConsentStore freezes or mic is muted), live Open Notes meeting title resolution, and real-time meeting-mute mic suppression across Teams, Zoom, Google Meet, Webex, and Windows hardware mute.</li>
@@ -470,7 +471,7 @@
 
   <script>
     let _currentUserSession = null;
-    let _latestManifest = { version: '2.7.0', artifact: 'releases/2.7.0/VoxLocal-Setup.exe' };
+    let _latestManifest = { version: '2.8.0', artifact: 'releases/2.8.0/VoxLocal-Setup.exe' };
 
     function handleGoogleSignIn() {
       const btn = document.getElementById('btnGoogleAuth');
@@ -519,7 +520,7 @@
       _setDownloadStatus('ok', 'Verifying Google account authorization...');
 
       try {
-        const artifact = 'releases/' + (_latestManifest.version || '2.7.0') + '/VoxLocal-Setup.exe';
+        const artifact = 'releases/' + (_latestManifest.version || '2.8.0') + '/VoxLocal-Setup.exe';
         const res = await fetch('/api/download/authorize', {
           method: 'POST',
           headers: {
@@ -540,7 +541,7 @@
           return;
         }
         if (btnText) btnText.textContent = 'Downloading VoxLocal-Setup.exe...';
-        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.7.0') + '). Starting browser download...');
+        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.8.0') + '). Starting browser download...');
         window.location.href = data.download_url;
       } catch (err) {
         _setDownloadStatus('err', 'Network error authorizing download. Please check your connection and retry.');

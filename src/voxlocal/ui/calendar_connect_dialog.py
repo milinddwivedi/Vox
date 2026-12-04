@@ -69,40 +69,38 @@ class VoxCalendarConnectDialog(QDialog):
         root.setContentsMargins(28, 24, 28, 22)
         root.setSpacing(14)
 
-        lbl_eye = QLabel("CALENDAR & MEETINGS")
-        lbl_eye.setObjectName("onbEyebrow")
-        root.addWidget(lbl_eye)
-
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(8)
         self.lbl_title = QLabel("Connect Your Meeting Calendars")
         self.lbl_title.setObjectName("onbStepTitle")
-        self.lbl_title.setFont(get_ui_font(22, 500, serif=True))
-        self.lbl_title.setWordWrap(True)
-        root.addWidget(self.lbl_title)
+        self.lbl_title.setFont(get_ui_font(22, 500))
+        hdr_row.addWidget(self.lbl_title)
 
+        from voxlocal.ui.meeting_ui_helpers import VoxInfoTooltipButton
+        self.btn_cal_dlg_info = VoxInfoTooltipButton(
+            "Connect personal or work accounts to see upcoming meetings, detect Teams, Zoom, and Google Meet links, "
+            "and prepare Notetaker automatically. Read-only access — recordings and transcripts stay local on your PC.",
+            theme=self._theme,
+            accessible_name="About calendar connections",
+        )
+        hdr_row.addWidget(self.btn_cal_dlg_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+        root.addLayout(hdr_row)
+
+        # Hidden compatibility labels for progressive disclosure
         self.lbl_sub = QLabel(
             "Connect your personal or work accounts to see upcoming meetings, identify Teams, Zoom, and Google Meet links, "
-            "and prepare Notetaker automatically. Connecting another account adds it alongside your existing calendars."
+            "and prepare Notetaker automatically."
         )
-        self.lbl_sub.setWordWrap(True)
-        self.lbl_sub.setObjectName("onbSub")
-        root.addWidget(self.lbl_sub)
+        self.lbl_sub.setVisible(False)
+        self.lbl_permissions = QLabel("Read-only calendar access · Recordings and transcripts stay private and local.")
+        self.lbl_permissions.setObjectName("onbSub")
+        self.lbl_permissions.setStyleSheet("font-size: 12px;")
+        root.addWidget(self.lbl_permissions)
 
-        self.perm_banner = QFrame()
-        self.perm_banner.setObjectName("voxWellCard")
-        perm_lay = QHBoxLayout(self.perm_banner)
-        perm_lay.setContentsMargins(12, 8, 12, 8)
-        self.lbl_permissions = QLabel(
-            "Read-only permissions: VOX reads your calendar events to display schedules and detect calls. "
-            "Recordings and transcripts stay private and local."
-        )
-        self.lbl_permissions.setWordWrap(True)
-        self.lbl_permissions.setStyleSheet("font-size: 11px;")
-        perm_lay.addWidget(self.lbl_permissions)
-        root.addWidget(self.perm_banner)
-
-        # Tab navigation row
+        # Tab navigation row (Material 3 pill chips)
         nav_row = QHBoxLayout()
-        nav_row.setSpacing(8)
+        nav_row.setSpacing(6)
         self._tab_buttons: list[QPushButton] = []
         tabs = [
             ("Microsoft Outlook", "Connect Microsoft Outlook calendar"),
@@ -112,7 +110,9 @@ class VoxCalendarConnectDialog(QDialog):
         ]
         for idx, (label, tooltip) in enumerate(tabs):
             btn = QPushButton(label)
+            btn.setObjectName("calDlgTabBtn")
             btn.setCheckable(True)
+            btn.setFixedHeight(32)
             btn.setToolTip(tooltip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, i=idx: self._select_tab(i))
@@ -167,7 +167,7 @@ class VoxCalendarConnectDialog(QDialog):
         cc_lay.addWidget(self.lbl_user_code)
 
         cc_act = QHBoxLayout()
-        self.btn_copy_and_open = QPushButton("Copy Code & Open Microsoft Login")
+        self.btn_copy_and_open = QPushButton("Copy Code && Open Microsoft Login")
         self.btn_copy_and_open.setObjectName("dawnBtn")
         self.btn_copy_and_open.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy_and_open.clicked.connect(self._copy_code_and_open_url)
@@ -677,6 +677,8 @@ class VoxCalendarConnectDialog(QDialog):
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
+        if hasattr(self, "btn_cal_dlg_info"):
+            self.btn_cal_dlg_info.set_theme(self._theme)
         code_fg = t.get("accent_sky", "#60A5FA") if self._theme == "dark" else t.get("accent_fathom", "#1A73E8")
         if hasattr(self, "lbl_user_code"):
             self.lbl_user_code.setStyleSheet(f"letter-spacing: 2px; color: {code_fg}; font-weight: 700;")
@@ -685,7 +687,26 @@ class VoxCalendarConnectDialog(QDialog):
             + f"""
             QLabel#onbSub {{
                 color: {t['text_secondary']};
-                font-size: 13px;
+                font-size: 12.5px;
+            }}
+            QPushButton#calDlgTabBtn {{
+                background: {t['surface']};
+                color: {t['text_secondary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 16px;
+                padding: 4px 14px;
+                font-size: 12.5px;
+                font-weight: 500;
+            }}
+            QPushButton#calDlgTabBtn:hover {{
+                background: {t['surface_hover']};
+                color: {t['text_primary']};
+            }}
+            QPushButton#calDlgTabBtn:checked {{
+                background: {t['accent_dawn']};
+                color: {t['accent_dawn_text']};
+                border-color: {t['dawn_btn_border']};
+                font-weight: 600;
             }}
             QLineEdit {{
                 min-height: 22px;

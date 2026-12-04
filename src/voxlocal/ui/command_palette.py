@@ -183,7 +183,7 @@ class VoxCommandPaletteDialog(QDialog):
 
         # Footer Hint
         footer = QHBoxLayout()
-        self.lbl_hint = QLabel("↑/↓ Navigate   •   ↵ Execute   •   ESC Dismiss")
+        self.lbl_hint = QLabel("Up / Down Navigate   ·   Enter Execute   ·   ESC Dismiss")
         self.lbl_hint.setAccessibleName("Keyboard navigation shortcuts hint")
         self.lbl_hint.setAccessibleDescription("Use Up and Down arrows to navigate, Enter or Space to execute, and Escape to dismiss")
         self.lbl_hint.setStyleSheet("font-size: 10.5px; color: #8B949E; font-weight: 500;")

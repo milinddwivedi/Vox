@@ -105,7 +105,7 @@ def get_pixmap(name: str, color: str = "#0F172A", size: int = 16, filled: bool =
             p.drawLine(_pt(11.2, 12.2), _pt(16.5, 12.2))
             p.restore()
 
-    elif n == "snippets":
+    elif n in ("snippets", "bolt", "zap"):
         path = QPainterPath()
         path.moveTo(_pt(13.2, 2.8))
         path.lineTo(_pt(5.5, 13.2))
@@ -228,6 +228,11 @@ def get_pixmap(name: str, color: str = "#0F172A", size: int = 16, filled: bool =
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawLine(_pt(6, 9.2), _pt(12, 15.2))
         p.drawLine(_pt(12, 15.2), _pt(18, 9.2))
+
+    elif n == "chevron_up":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(6, 14.8), _pt(12, 8.8))
+        p.drawLine(_pt(12, 8.8), _pt(18, 14.8))
 
     elif n == "chevron_right":
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -535,6 +540,177 @@ def get_pixmap(name: str, color: str = "#0F172A", size: int = 16, filled: bool =
         p.drawLine(_pt(5.5, 12.0), _pt(18.0, 12.0))
         p.drawLine(_pt(13.0, 6.8), _pt(18.2, 12.0))
         p.drawLine(_pt(13.0, 17.2), _pt(18.2, 12.0))
+
+    elif n == "sun":
+        import math
+        p.setBrush(col if filled else Qt.BrushStyle.NoBrush)
+        p.drawEllipse(_rect(7.6, 7.6, 8.8, 8.8))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for deg in range(0, 360, 45):
+            ang = math.radians(deg)
+            p.drawLine(
+                _pt(12 + 6.8 * math.cos(ang), 12 + 6.8 * math.sin(ang)),
+                _pt(12 + 9.4 * math.cos(ang), 12 + 9.4 * math.sin(ang)),
+            )
+
+    elif n == "moon":
+        p.setBrush(col if filled else Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.moveTo(_pt(19.2, 14.6))
+        path.arcTo(_rect(4.2, 4.2, 15.6, 15.6), -20, -250)
+        path.arcTo(_rect(8.6, 3.6, 12.2, 12.2), 110, 150)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif n == "user":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(_rect(8.2, 4.2, 7.6, 7.6))
+        p.drawArc(_rect(4.5, 13.8, 15.0, 8.5), 0, 180 * 16)
+
+    elif n == "crown":
+        path = QPainterPath()
+        path.moveTo(_pt(3.8, 17.8))
+        path.lineTo(_pt(3.8, 8.2))
+        path.lineTo(_pt(8.2, 12.2))
+        path.lineTo(_pt(12.0, 5.8))
+        path.lineTo(_pt(15.8, 12.2))
+        path.lineTo(_pt(20.2, 8.2))
+        path.lineTo(_pt(20.2, 17.8))
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif n == "shield":
+        path = QPainterPath()
+        path.moveTo(_pt(12.0, 3.2))
+        path.lineTo(_pt(19.5, 6.2))
+        path.lineTo(_pt(19.5, 11.8))
+        path.quadTo(_pt(19.5, 17.2), _pt(12.0, 20.8))
+        path.quadTo(_pt(4.5, 17.2), _pt(4.5, 11.8))
+        path.lineTo(_pt(4.5, 6.2))
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif n == "pin":
+        p.setBrush(col if filled else Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.moveTo(_pt(14.8, 3.8))
+        path.lineTo(_pt(20.2, 9.2))
+        path.lineTo(_pt(16.6, 12.8))
+        path.lineTo(_pt(17.2, 15.4))
+        path.lineTo(_pt(8.6, 6.8))
+        path.lineTo(_pt(11.2, 7.4))
+        path.closeSubpath()
+        p.drawPath(path)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(11.4, 12.6), _pt(4.5, 19.5))
+
+    elif n == "code":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(8.5, 7.2), _pt(3.8, 12.0))
+        p.drawLine(_pt(3.8, 12.0), _pt(8.5, 16.8))
+        p.drawLine(_pt(15.5, 7.2), _pt(20.2, 12.0))
+        p.drawLine(_pt(20.2, 12.0), _pt(15.5, 16.8))
+        p.drawLine(_pt(13.6, 5.2), _pt(10.4, 18.8))
+
+    elif n == "sliders":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(4.2, 7.0), _pt(19.8, 7.0))
+        p.drawLine(_pt(4.2, 12.0), _pt(19.8, 12.0))
+        p.drawLine(_pt(4.2, 17.0), _pt(19.8, 17.0))
+        p.setBrush(col)
+        p.drawEllipse(_rect(7.5, 5.3, 3.4, 3.4))
+        p.drawEllipse(_rect(13.8, 10.3, 3.4, 3.4))
+        p.drawEllipse(_rect(8.8, 15.3, 3.4, 3.4))
+
+    elif n in ("download", "import"):
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(12.0, 4.2), _pt(12.0, 15.0))
+        p.drawLine(_pt(8.2, 11.4), _pt(12.0, 15.2))
+        p.drawLine(_pt(15.8, 11.4), _pt(12.0, 15.2))
+        p.drawLine(_pt(4.5, 15.2), _pt(4.5, 19.5))
+        p.drawLine(_pt(4.5, 19.5), _pt(19.5, 19.5))
+        p.drawLine(_pt(19.5, 19.5), _pt(19.5, 15.2))
+
+    elif n in ("external_link", "arrow_up_right"):
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(14.0, 4.5), _pt(19.5, 4.5))
+        p.drawLine(_pt(19.5, 4.5), _pt(19.5, 10.0))
+        p.drawLine(_pt(10.5, 13.5), _pt(19.5, 4.5))
+        p.drawLine(_pt(18.5, 14.0), _pt(18.5, 19.2))
+        p.drawLine(_pt(18.5, 19.2), _pt(4.8, 19.2))
+        p.drawLine(_pt(4.8, 19.2), _pt(4.8, 5.5))
+        p.drawLine(_pt(4.8, 5.5), _pt(10.0, 5.5))
+
+    elif n == "monitor":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(_rect(3.5, 4.5, 17.0, 11.5), 2.0 * s, 2.0 * s)
+        p.drawLine(_pt(9.0, 19.5), _pt(15.0, 19.5))
+        p.drawLine(_pt(12.0, 16.0), _pt(12.0, 19.5))
+
+    elif n == "volume":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.moveTo(_pt(4.2, 9.5))
+        path.lineTo(_pt(8.2, 9.5))
+        path.lineTo(_pt(12.8, 5.5))
+        path.lineTo(_pt(12.8, 18.5))
+        path.lineTo(_pt(8.2, 14.5))
+        path.lineTo(_pt(4.2, 14.5))
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawArc(_rect(14.0, 8.2, 4.2, 7.6), -55 * 16, 110 * 16)
+        p.drawArc(_rect(15.2, 5.8, 5.8, 12.4), -55 * 16, 110 * 16)
+
+    elif n == "compass":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(_rect(3.6, 3.6, 16.8, 16.8))
+        path = QPainterPath()
+        path.moveTo(_pt(15.6, 8.4))
+        path.lineTo(_pt(13.2, 13.2))
+        path.lineTo(_pt(8.4, 15.6))
+        path.lineTo(_pt(10.8, 10.8))
+        path.closeSubpath()
+        p.setBrush(col if filled else Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+    elif n == "check_circle":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(_rect(3.6, 3.6, 16.8, 16.8))
+        p.drawLine(_pt(8.2, 12.2), _pt(10.9, 15.0))
+        p.drawLine(_pt(10.9, 15.0), _pt(16.2, 9.4))
+
+    elif n == "share":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(_rect(15.2, 4.0, 4.6, 4.6))
+        p.drawEllipse(_rect(4.2, 9.7, 4.6, 4.6))
+        p.drawEllipse(_rect(15.2, 15.4, 4.6, 4.6))
+        p.drawLine(_pt(8.4, 10.9), _pt(15.4, 7.2))
+        p.drawLine(_pt(8.4, 13.1), _pt(15.4, 16.8))
+
+    elif n == "minus":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(_pt(5.5, 12.0), _pt(18.5, 12.0))
+
+    elif n == "save":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.moveTo(_pt(4.5, 4.5))
+        path.lineTo(_pt(16.2, 4.5))
+        path.lineTo(_pt(19.5, 7.8))
+        path.lineTo(_pt(19.5, 19.5))
+        path.lineTo(_pt(4.5, 19.5))
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawRect(_rect(8.0, 4.5, 7.0, 4.8))
+        p.drawRect(_rect(7.8, 13.2, 8.4, 6.3))
+
+    elif n == "brain":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(_rect(4.2, 5.2, 7.6, 13.6))
+        p.drawEllipse(_rect(12.2, 5.2, 7.6, 13.6))
+        p.drawLine(_pt(12.0, 5.5), _pt(12.0, 18.5))
+        p.drawLine(_pt(7.2, 9.5), _pt(9.6, 9.5))
+        p.drawLine(_pt(14.4, 14.5), _pt(16.8, 14.5))
 
     else:
         p.drawEllipse(_rect(5, 5, 14, 14))

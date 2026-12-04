@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
-from PyQt6.QtCore import QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QApplication,
@@ -28,8 +28,10 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTextEdit,
@@ -40,6 +42,8 @@ from PyQt6.QtWidgets import (
 from voxlocal.core.logger import get_logger
 from voxlocal.engine.meeting_intelligence import MeetingIntelligenceEngine
 from voxlocal.ui.components import VoxEmptyStateWidget, VoxPreMeetingBriefingDialog, VoxToggleSwitch
+from voxlocal.ui.icons import get_icon
+from voxlocal.ui.meeting_ui_helpers import VoxFlatComboBox, VoxInfoTooltipButton, VoxSegmentedControl
 from voxlocal.ui.theme import (
     get_dialog_qss,
     get_scrollbar_qss,
@@ -133,24 +137,36 @@ class HomePage(QWidget):
         super().closeEvent(event)
 
     def _build_ui(self) -> None:
+        self.setObjectName("homePageRoot")
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 24, 32, 22)
         root.setSpacing(16)
 
-        # Editorial header + quick action pills
+        # Editorial header + progressive-disclosure info icon + quick action pills
         hdr = QHBoxLayout()
-        hdr.setSpacing(12)
-        hcol = QVBoxLayout()
-        hcol.setSpacing(2)
+        hdr.setSpacing(10)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
         self.lbl_hero = QLabel("Don't type, just speak.")
-        self.lbl_hero.setFont(get_ui_font(28, 500, serif=True))
+        self.lbl_hero.setFont(get_ui_font(26, 500))
+        title_row.addWidget(self.lbl_hero)
+        self.btn_home_info = VoxInfoTooltipButton(
+            "Speak naturally in English or Hinglish anywhere — VOX polishes every word locally on this PC.",
+            theme=self._theme,
+            accessible_name="About VOX Home",
+        )
+        title_row.addWidget(self.btn_home_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        # Keep hidden compatibility label so any callers referencing lbl_hero_sub remain safe
         self.lbl_hero_sub = QLabel("Speak naturally in English or Hinglish anywhere — VOX polishes every word locally.")
         self.lbl_hero_sub.setObjectName("hubMuted")
-        hcol.addWidget(self.lbl_hero)
-        hcol.addWidget(self.lbl_hero_sub)
-        hdr.addLayout(hcol, 1)
+        self.lbl_hero_sub.setVisible(False)
+        hdr.addLayout(title_row, 1)
 
-        self.btn_quick_scratch = QPushButton("Scratchpad")
+        self.btn_quick_scratch = QPushButton(" Scratchpad")
+        self.btn_quick_scratch.setObjectName("hubSecondaryBtn")
+        self.btn_quick_scratch.setIconSize(QSize(14, 14))
+        self.btn_quick_scratch.setFixedHeight(34)
         self.btn_quick_scratch.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_quick_scratch.clicked.connect(
             lambda: self.controller.open_scratchpad_requested.emit()
@@ -159,8 +175,10 @@ class HomePage(QWidget):
         )
         hdr.addWidget(self.btn_quick_scratch)
 
-        self.btn_quick_dictate = QPushButton("Start Dictating")
-        self.btn_quick_dictate.setObjectName("dawnBtn")
+        self.btn_quick_dictate = QPushButton(" Start Dictating")
+        self.btn_quick_dictate.setObjectName("primaryBtn")
+        self.btn_quick_dictate.setIconSize(QSize(14, 14))
+        self.btn_quick_dictate.setFixedHeight(34)
         self.btn_quick_dictate.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_quick_dictate.clicked.connect(self.controller.toggle_dictation)
         hdr.addWidget(self.btn_quick_dictate)
@@ -266,12 +284,18 @@ class HomePage(QWidget):
         feed_hdr = QHBoxLayout()
         feed_hdr.setSpacing(10)
         lbl_feed = QLabel("Recent Dictations")
-        lbl_feed.setStyleSheet("font-size: 15px; font-weight: 700;")
+        lbl_feed.setStyleSheet("font-size: 15px; font-weight: 600;")
         feed_hdr.addWidget(lbl_feed)
         feed_hdr.addStretch(1)
         self.txt_feed_search = QLineEdit()
+        self.txt_feed_search.setObjectName("hubSearchInput")
         self.txt_feed_search.setPlaceholderText("Search recent dictations...")
-        self.txt_feed_search.setFixedWidth(280)
+        self.txt_feed_search.setClearButtonEnabled(True)
+        self.txt_feed_search.setFixedHeight(34)
+        self.txt_feed_search.setFixedWidth(290)
+        self._feed_search_action = self.txt_feed_search.addAction(
+            get_icon("search", "#64748B", 14), QLineEdit.ActionPosition.LeadingPosition
+        )
         self.txt_feed_search.textChanged.connect(self._schedule_feed_search)
         feed_hdr.addWidget(self.txt_feed_search)
         root.addLayout(feed_hdr)
@@ -560,7 +584,7 @@ class HomePage(QWidget):
             top.addWidget(lbl_t, 1)
 
             if status == "interrupted":
-                badge = QLabel("⚠ Interrupted")
+                badge = QLabel("Interrupted")
                 badge.setStyleSheet(
                     f"background: {t['status_warning_bg']}; color: {t['status_warning_text']}; "
                     f"border: 1px solid {t['status_warning']}; border-radius: 6px; padding: 1px 7px; "
@@ -731,17 +755,29 @@ class HomePage(QWidget):
 
         top.addStretch(1)
 
-        btn_copy = QPushButton("Copy")
+        btn_copy = QPushButton(" Copy")
+        btn_copy.setObjectName("hubRowActionBtn")
+        btn_copy.setIcon(get_icon("copy", t["text_secondary"], 12))
+        btn_copy.setIconSize(QSize(12, 12))
+        btn_copy.setFixedHeight(28)
         btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_copy.clicked.connect(lambda _=False, txt=final_text: self._copy_entry(txt))
         top.addWidget(btn_copy)
 
-        btn_edit = QPushButton("Edit")
+        btn_edit = QPushButton(" Edit")
+        btn_edit.setObjectName("hubRowActionBtn")
+        btn_edit.setIcon(get_icon("edit", t["text_secondary"], 12))
+        btn_edit.setIconSize(QSize(12, 12))
+        btn_edit.setFixedHeight(28)
         btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_edit.clicked.connect(lambda _=False, eid=entry_id, txt=final_text: self._edit_entry(eid, txt))
         top.addWidget(btn_edit)
 
-        btn_ai = QPushButton("AI Polish")
+        btn_ai = QPushButton(" AI Polish")
+        btn_ai.setObjectName("hubRowActionBtn")
+        btn_ai.setIcon(get_icon("sparkles", t["accent"], 12))
+        btn_ai.setIconSize(QSize(12, 12))
+        btn_ai.setFixedHeight(28)
         btn_ai.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_ai_ref = weakref.ref(btn_ai)
         btn_ai.clicked.connect(lambda _=False, eid=entry_id, txt=final_text, bref=btn_ai_ref: self._transform_entry_menu(eid, txt, bref() or self))
@@ -749,12 +785,18 @@ class HomePage(QWidget):
 
         if not undone and row.get("raw_text") and row.get("raw_text") != final_text:
             btn_undo = QPushButton("Undo AI")
+            btn_undo.setObjectName("hubRowActionBtn")
+            btn_undo.setFixedHeight(28)
             btn_undo.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_undo.clicked.connect(lambda _=False, eid=entry_id: self._undo_entry(eid))
             top.addWidget(btn_undo)
 
-        btn_del = QPushButton("✕")
-        btn_del.setFixedWidth(26)
+        btn_del = QPushButton("")
+        btn_del.setObjectName("hubRowDangerBtn")
+        btn_del.setIcon(get_icon("trash", t["text_muted"], 13))
+        btn_del.setIconSize(QSize(13, 13))
+        btn_del.setFixedSize(28, 28)
+        btn_del.setToolTip("Delete dictation")
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_del.clicked.connect(lambda _=False, eid=entry_id: self._delete_entry(eid))
         top.addWidget(btn_del)
@@ -820,36 +862,73 @@ class HomePage(QWidget):
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
+        if hasattr(self, "btn_home_info"):
+            self.btn_home_info.set_theme(self._theme)
+        if hasattr(self, "btn_quick_scratch"):
+            self.btn_quick_scratch.setIcon(get_icon("scratchpad", t["text_secondary"], 14))
+        if hasattr(self, "btn_quick_dictate"):
+            self.btn_quick_dictate.setIcon(get_icon("mic", t["primary_btn_text"], 14))
+        if hasattr(self, "_feed_search_action"):
+            self._feed_search_action.setIcon(get_icon("search", t["text_muted"], 14))
         self.setStyleSheet(
             f"""
-            QWidget {{ background-color: {t['bg']}; color: {t['text']}; }}
+            QWidget#homePageRoot {{ background-color: {t['bg']}; color: {t['text']}; }}
             QLabel {{ background: transparent; border: none; color: {t['text']}; }}
             QLabel#hubMuted {{ color: {t['text_muted']}; font-size: 11.5px; }}
             QLabel#hubSpotlightBadge {{
-                color: {t['accent_fathom']};
-                font-size: 10.5px;
+                color: {t['accent_dawn_text']};
+                background-color: {t['accent_dawn']};
+                border: none;
+                border-radius: 9px;
+                min-height: 18px;
+                padding: 2px 9px;
+                font-size: 10px;
                 font-weight: 700;
-                letter-spacing: 0.08em;
+                letter-spacing: 0.06em;
             }}
             QLabel#hubPlatformPill {{
                 background: {t['accent_fathom_tint']};
                 color: {t['accent_fathom']};
-                border: 1px solid {t['accent_fathom']};
-                border-radius: 6px;
-                padding: 2px 8px;
+                border: 1px solid {t['dawn_btn_border']};
+                border-radius: 9px;
+                min-height: 18px;
+                padding: 1px 8px;
                 font-size: 10.5px;
                 font-weight: 600;
             }}
             QFrame#hubCard, QFrame#hubMeetingCard {{
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 12px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 14px;
+            }}
+            QLineEdit#hubSearchInput {{
+                background-color: {t['surface']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 17px;
+                padding: 4px 12px;
+                font-size: 12.5px;
+            }}
+            QLineEdit#hubSearchInput:focus {{
+                border: 1.5px solid {t['input_focus_border']};
+            }}
+            QPushButton#primaryBtn {{
+                background-color: {t['primary_btn_bg']};
+                color: {t['primary_btn_text']};
+                border: none;
+                border-radius: 17px;
+                padding: 6px 16px;
+                font-size: 12.5px;
+                font-weight: 600;
+            }}
+            QPushButton#primaryBtn:hover {{
+                background-color: {t['primary_btn_hover']};
             }}
             QPushButton#hubFathomBtn {{
                 background-color: {t['fathom_btn_bg']};
                 color: {t['fathom_btn_text']};
-                border: 1px solid {t['fathom_btn_border']};
-                border-radius: 8px;
+                border: none;
+                border-radius: 9px;
                 padding: 5px 12px;
                 font-size: 12px;
                 font-weight: 600;
@@ -858,24 +937,52 @@ class HomePage(QWidget):
                 background-color: {t['fathom_btn_hover']};
             }}
             QPushButton#hubSecondaryBtn {{
-                background-color: {t['surface_secondary']};
-                color: {t['text']};
-                border: 1px solid {t['border']};
-                border-radius: 8px;
-                padding: 5px 11px;
+                background-color: {t['surface']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 9px;
+                padding: 5px 12px;
                 font-size: 12px;
-                font-weight: 600;
+                font-weight: 500;
             }}
             QPushButton#hubSecondaryBtn:hover {{
-                background-color: {t['sidebar_hover']};
+                background-color: {t['surface_hover']};
+                border-color: {t['border']};
+            }}
+            QPushButton#hubRowActionBtn {{
+                background-color: {t['surface_container']};
+                color: {t['text_secondary']};
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 3px 10px;
+                font-size: 11.5px;
+                font-weight: 500;
+            }}
+            QPushButton#hubRowActionBtn:hover {{
+                background-color: {t['surface_container_high']};
+                color: {t['text_primary']};
+                border-color: {t['outline_variant']};
+            }}
+            QPushButton#hubRowDangerBtn {{
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 0px;
+            }}
+            QPushButton#hubRowDangerBtn:hover {{
+                background-color: {t['status_danger_bg']};
             }}
             QPushButton#dawnBtn {{
                 background-color: {t['dawn_btn_bg']};
                 color: {t['dawn_btn_text']};
                 border: 1px solid {t['dawn_btn_border']};
-                border-radius: 8px;
-                padding: 6px 13px;
-                font-weight: 700;
+                border-radius: 9px;
+                padding: 5px 13px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#dawnBtn:hover {{
+                background-color: {t['accent_dawn_hover']};
             }}
             {get_scrollbar_qss(self._theme)}
             """
@@ -911,29 +1018,41 @@ class DictionaryPage(QWidget):
         self.refresh()
 
     def _build_ui(self) -> None:
+        self.setObjectName("dictionaryPageRoot")
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 24, 32, 22)
         root.setSpacing(14)
 
         hdr = QHBoxLayout()
-        col = QVBoxLayout()
-        col.setSpacing(2)
+        hdr.setSpacing(10)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
         lbl = QLabel("Dictionary")
-        lbl.setFont(get_ui_font(26, 500, serif=True))
-        sub = QLabel("Teach VOX names, jargon, acronyms & spellings — or let VOX auto-learn when you edit text.")
-        sub.setObjectName("dictMuted")
-        col.addWidget(lbl)
-        col.addWidget(sub)
-        hdr.addLayout(col, 1)
+        lbl.setFont(get_ui_font(26, 500))
+        title_row.addWidget(lbl)
+        self.btn_dict_info = VoxInfoTooltipButton(
+            "Teach VOX names, jargon, acronyms, and spellings — or let VOX auto-learn when you edit text.",
+            theme=self._theme,
+            accessible_name="About Dictionary",
+        )
+        title_row.addWidget(self.btn_dict_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        hdr.addLayout(title_row, 1)
 
-        btn_import = QPushButton("Import")
-        btn_import.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_import.clicked.connect(self._import_vocab)
-        btn_export = QPushButton("Export")
-        btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_export.clicked.connect(self._export_vocab)
-        hdr.addWidget(btn_import)
-        hdr.addWidget(btn_export)
+        self.btn_import = QPushButton(" Import")
+        self.btn_import.setObjectName("dictSecondaryBtn")
+        self.btn_import.setIconSize(QSize(13, 13))
+        self.btn_import.setFixedHeight(32)
+        self.btn_import.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_import.clicked.connect(self._import_vocab)
+        self.btn_export = QPushButton(" Export")
+        self.btn_export.setObjectName("dictSecondaryBtn")
+        self.btn_export.setIconSize(QSize(13, 13))
+        self.btn_export.setFixedHeight(32)
+        self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export.clicked.connect(self._export_vocab)
+        hdr.addWidget(self.btn_import)
+        hdr.addWidget(self.btn_export)
         root.addLayout(hdr)
 
         # Quick add card
@@ -943,32 +1062,42 @@ class DictionaryPage(QWidget):
         al.setContentsMargins(14, 12, 14, 12)
         al.setSpacing(8)
         self.txt_spoken = QLineEdit()
+        self.txt_spoken.setFixedHeight(34)
         self.txt_spoken.setPlaceholderText("Spoken phrase or misspelling (e.g. gorjana, cogs)")
         self.txt_repl = QLineEdit()
+        self.txt_repl.setFixedHeight(34)
         self.txt_repl.setPlaceholderText("Correct replacement (e.g. Gorjana, COGS)")
-        self.combo_cat = QComboBox()
+        self.combo_cat = VoxFlatComboBox(theme=self._theme, height=34, min_width=118)
         for c in ("General", "People", "Company", "Technical", "Hinglish"):
             self.combo_cat.addItem(c, c)
-        btn_add = QPushButton("Add Word")
-        btn_add.setObjectName("dawnBtn")
-        btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_add.clicked.connect(self._add_word)
+        self.btn_add = QPushButton(" Add Word")
+        self.btn_add.setObjectName("dawnBtn")
+        self.btn_add.setIconSize(QSize(13, 13))
+        self.btn_add.setFixedHeight(34)
+        self.btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add.clicked.connect(self._add_word)
         al.addWidget(self.txt_spoken, 1)
         al.addWidget(QLabel("→"))
         al.addWidget(self.txt_repl, 1)
         al.addWidget(self.combo_cat)
-        al.addWidget(btn_add)
+        al.addWidget(self.btn_add)
         root.addWidget(add_card)
 
         # Filter + Sort + Bulk Delete bar
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.txt_search = QLineEdit()
+        self.txt_search.setObjectName("dictSearchInput")
         self.txt_search.setPlaceholderText("Search dictionary...")
+        self.txt_search.setClearButtonEnabled(True)
+        self.txt_search.setFixedHeight(34)
+        self._dict_search_action = self.txt_search.addAction(
+            get_icon("search", "#64748B", 13), QLineEdit.ActionPosition.LeadingPosition
+        )
         self.txt_search.textChanged.connect(self.refresh)
         bar.addWidget(self.txt_search, 1)
 
-        self.combo_sort = QComboBox()
+        self.combo_sort = VoxFlatComboBox(leading_icon_name="sort", theme=self._theme, height=34, min_width=136)
         for label, key in (
             ("A – Z", "az"),
             ("Starred First", "starred"),
@@ -981,6 +1110,8 @@ class DictionaryPage(QWidget):
         bar.addWidget(self.combo_sort)
 
         self.btn_bulk_del = QPushButton("Delete Selected (0)")
+        self.btn_bulk_del.setObjectName("dangerBtn")
+        self.btn_bulk_del.setFixedHeight(34)
         self.btn_bulk_del.setVisible(False)
         self.btn_bulk_del.clicked.connect(self._bulk_delete)
         bar.addWidget(self.btn_bulk_del)
@@ -1014,7 +1145,7 @@ class DictionaryPage(QWidget):
 
         if not rows:
             empty = VoxEmptyStateWidget(
-                icon="📖",
+                icon="dictionary",
                 title="Your Dictionary is Empty",
                 subtitle="Add technical terms, brand names, acronyms, or Hinglish phrases so VOX spells them perfectly.",
                 theme=self._theme,
@@ -1058,13 +1189,15 @@ class DictionaryPage(QWidget):
             cb.toggled.connect(lambda checked, i=vid: self._toggle_select(i, checked))
             rl.addWidget(cb)
 
-            star = QPushButton("★" if row.get("is_starred") else "☆")
-            star.setFixedWidth(26)
-            star.setStyleSheet(
-                f"background: transparent; border: none; font-size: 15px; "
-                f"color: {t['accent_amber'] if row.get('is_starred') else t['text_muted']};"
-            )
-            star.clicked.connect(lambda _=False, i=vid, cur=bool(row.get("is_starred")): self._toggle_star(i, not cur))
+            is_starred = bool(row.get("is_starred"))
+            star = QPushButton("")
+            star.setObjectName("dictIconBtn")
+            star.setIcon(get_icon("star", t["accent_amber"] if is_starred else t["text_muted"], 14, filled=is_starred))
+            star.setIconSize(QSize(14, 14))
+            star.setFixedSize(28, 28)
+            star.setToolTip("Unstar word" if is_starred else "Star word")
+            star.setCursor(Qt.CursorShape.PointingHandCursor)
+            star.clicked.connect(lambda _=False, i=vid, cur=is_starred: self._toggle_star(i, not cur))
             rl.addWidget(star)
 
             phrase_lbl = QLabel(f"<b>{row.get('spoken_phrase')}</b>  →  {row.get('replacement')}")
@@ -1074,18 +1207,24 @@ class DictionaryPage(QWidget):
                 b = QLabel("Auto-learned")
                 b.setStyleSheet(
                     f"background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
-                    "border-radius: 6px; padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+                    "border-radius: 9px; min-height: 18px; padding: 1px 8px; font-size: 10.5px; font-weight: 600;"
                 )
                 rl.addWidget(b)
 
             cat_lbl = QLabel(str(row.get("category") or "General"))
             cat_lbl.setStyleSheet(
-                f"background: {t['chip_bg']}; color: {t['text_muted']}; "
-                "border-radius: 6px; padding: 2px 8px; font-size: 10.5px;"
+                f"background: {t['surface_container']}; color: {t['text_secondary']}; "
+                "border-radius: 9px; min-height: 18px; padding: 1px 8px; font-size: 10.5px; font-weight: 500;"
             )
             rl.addWidget(cat_lbl)
 
-            btn_del = QPushButton("Delete")
+            btn_del = QPushButton("")
+            btn_del.setObjectName("dictDangerIconBtn")
+            btn_del.setIcon(get_icon("trash", t["text_muted"], 13))
+            btn_del.setIconSize(QSize(13, 13))
+            btn_del.setFixedSize(28, 28)
+            btn_del.setToolTip("Delete word")
+            btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_del.clicked.connect(lambda _=False, i=vid: self._delete_one(i))
             rl.addWidget(btn_del)
             self.list_lay.addWidget(card)
@@ -1169,23 +1308,83 @@ class DictionaryPage(QWidget):
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
+        if hasattr(self, "btn_dict_info"):
+            self.btn_dict_info.set_theme(self._theme)
+        if hasattr(self, "combo_cat") and hasattr(self.combo_cat, "set_theme"):
+            self.combo_cat.set_theme(self._theme)
+        if hasattr(self, "combo_sort") and hasattr(self.combo_sort, "set_theme"):
+            self.combo_sort.set_theme(self._theme)
+        if hasattr(self, "btn_import"):
+            self.btn_import.setIcon(get_icon("import", t["text_secondary"], 13))
+        if hasattr(self, "btn_export"):
+            self.btn_export.setIcon(get_icon("export", t["text_secondary"], 13))
+        if hasattr(self, "btn_add"):
+            self.btn_add.setIcon(get_icon("plus", t["dawn_btn_text"], 13))
+        if hasattr(self, "_dict_search_action"):
+            self._dict_search_action.setIcon(get_icon("search", t["text_muted"], 13))
         self.setStyleSheet(
             f"""
-            QWidget {{ background-color: {t['bg']}; color: {t['text']}; }}
+            QWidget#dictionaryPageRoot {{ background-color: {t['bg']}; color: {t['text']}; }}
             QLabel {{ background: transparent; border: none; color: {t['text']}; }}
             QLabel#dictMuted {{ color: {t['text_muted']}; font-size: 12px; }}
             QFrame#dictCard {{
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 10px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 12px;
+            }}
+            QLineEdit#dictSearchInput {{
+                background-color: {t['surface']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 17px;
+                padding: 4px 12px;
+                font-size: 12.5px;
+            }}
+            QLineEdit#dictSearchInput:focus {{
+                border: 1.5px solid {t['input_focus_border']};
+            }}
+            QPushButton#dictSecondaryBtn {{
+                background-color: {t['surface']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 9px;
+                padding: 5px 12px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton#dictSecondaryBtn:hover {{
+                background-color: {t['surface_hover']};
+                border-color: {t['border']};
+            }}
+            QPushButton#dictIconBtn {{
+                background: transparent;
+                border: none;
+                border-radius: 8px;
+                padding: 0px;
+            }}
+            QPushButton#dictIconBtn:hover {{
+                background-color: {t['surface_hover']};
+            }}
+            QPushButton#dictDangerIconBtn {{
+                background: transparent;
+                border: none;
+                border-radius: 8px;
+                padding: 0px;
+            }}
+            QPushButton#dictDangerIconBtn:hover {{
+                background-color: {t['status_danger_bg']};
             }}
             QPushButton#dawnBtn {{
                 background-color: {t['dawn_btn_bg']};
                 color: {t['dawn_btn_text']};
                 border: 1px solid {t['dawn_btn_border']};
-                border-radius: 8px;
-                padding: 7px 14px;
-                font-weight: 700;
+                border-radius: 9px;
+                padding: 5px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#dawnBtn:hover {{
+                background-color: {t['accent_dawn_hover']};
             }}
             {get_scrollbar_qss(self._theme)}
             """
@@ -1215,16 +1414,24 @@ class SnippetsPage(QWidget):
         self.refresh()
 
     def _build_ui(self) -> None:
+        self.setObjectName("snippetsPageRoot")
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 24, 32, 22)
         root.setSpacing(14)
 
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
         lbl = QLabel("Snippets")
-        lbl.setFont(get_ui_font(26, 500, serif=True))
-        sub = QLabel("Speak a short voice trigger phrase to automatically insert boilerplate paragraphs, links, or replies.")
-        sub.setObjectName("snipMuted")
-        root.addWidget(lbl)
-        root.addWidget(sub)
+        lbl.setFont(get_ui_font(26, 500))
+        hdr.addWidget(lbl)
+        self.btn_snip_info = VoxInfoTooltipButton(
+            "Speak a short voice trigger phrase to automatically insert boilerplate paragraphs, links, or replies.",
+            theme=self._theme,
+            accessible_name="About Snippets",
+        )
+        hdr.addWidget(self.btn_snip_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addStretch(1)
+        root.addLayout(hdr)
 
         add_card = QFrame()
         add_card.setObjectName("snipCard")
@@ -1232,14 +1439,18 @@ class SnippetsPage(QWidget):
         al.setContentsMargins(14, 12, 14, 12)
         al.setSpacing(8)
         top_r = QHBoxLayout()
+        top_r.setSpacing(8)
         self.txt_trig = QLineEdit()
+        self.txt_trig.setFixedHeight(34)
         self.txt_trig.setPlaceholderText("Spoken trigger phrase (e.g. my calendly, intro bio, zoom link)")
-        btn_add = QPushButton("Add Snippet")
-        btn_add.setObjectName("dawnBtn")
-        btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_add.clicked.connect(self._add_snippet)
+        self.btn_add = QPushButton(" Add Snippet")
+        self.btn_add.setObjectName("dawnBtn")
+        self.btn_add.setIconSize(QSize(13, 13))
+        self.btn_add.setFixedHeight(34)
+        self.btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add.clicked.connect(self._add_snippet)
         top_r.addWidget(self.txt_trig, 1)
-        top_r.addWidget(btn_add)
+        top_r.addWidget(self.btn_add)
         al.addLayout(top_r)
 
         self.txt_exp = QTextEdit()
@@ -1253,18 +1464,27 @@ class SnippetsPage(QWidget):
         self.txt_content = self.txt_exp
 
         bar = QHBoxLayout()
+        bar.setSpacing(8)
         self.txt_search = QLineEdit()
+        self.txt_search.setObjectName("snipSearchInput")
         self.txt_search.setPlaceholderText("Search snippets...")
+        self.txt_search.setClearButtonEnabled(True)
+        self.txt_search.setFixedHeight(34)
+        self._snip_search_action = self.txt_search.addAction(
+            get_icon("search", "#64748B", 13), QLineEdit.ActionPosition.LeadingPosition
+        )
         self.txt_search.textChanged.connect(self.refresh)
         bar.addWidget(self.txt_search, 1)
 
-        self.combo_sort = QComboBox()
+        self.combo_sort = VoxFlatComboBox(leading_icon_name="sort", theme=self._theme, height=34, min_width=130)
         for l_txt, k in (("Newest", "newest"), ("Most Used", "most_used"), ("Starred", "starred"), ("A – Z", "az")):
             self.combo_sort.addItem(l_txt, k)
         self.combo_sort.currentIndexChanged.connect(self.refresh)
         bar.addWidget(self.combo_sort)
 
         self.btn_bulk_del = QPushButton("Delete Selected (0)")
+        self.btn_bulk_del.setObjectName("dangerBtn")
+        self.btn_bulk_del.setFixedHeight(34)
         self.btn_bulk_del.setVisible(False)
         self.btn_bulk_del.clicked.connect(self._bulk_delete)
         bar.addWidget(self.btn_bulk_del)
@@ -1299,15 +1519,10 @@ class SnippetsPage(QWidget):
         self.btn_bulk_del.setText(f"Delete Selected ({len(self._selected_ids)})")
 
         if not rows:
-            lbl_empty = QLabel("No voice snippets recorded yet. Speak shortcuts or pick a starter template below.")
-            lbl_empty.setObjectName("snipEmptyLabel")
-            lbl_empty.setWordWrap(True)
-            self.list_lay.addWidget(lbl_empty)
-
             empty = VoxEmptyStateWidget(
-                icon="⚡",
-                title="No Voice Snippets Created",
-                subtitle="Create voice shortcuts that expand short spoken cues into long text blocks or email templates.",
+                icon="snippets",
+                title="No Voice Snippets Yet",
+                subtitle="Create voice shortcuts that expand short spoken cues into paragraphs, links, or email templates.",
                 theme=self._theme,
                 parent=self,
             )
@@ -1352,26 +1567,38 @@ class SnippetsPage(QWidget):
             cb.toggled.connect(lambda ch, i=sid: self._toggle_sel(i, ch))
             top.addWidget(cb)
 
-            star = QPushButton("★" if row.get("is_starred") else "☆")
-            star.setFixedWidth(24)
-            star.setStyleSheet(
-                f"background: transparent; border: none; font-size: 15px; "
-                f"color: {t['accent_amber'] if row.get('is_starred') else t['text_muted']};"
-            )
-            star.clicked.connect(lambda _=False, i=sid, s=not bool(row.get("is_starred")): self._toggle_star(i, s))
+            is_starred = bool(row.get("is_starred"))
+            star = QPushButton("")
+            star.setObjectName("snipIconBtn")
+            star.setIcon(get_icon("star", t["accent_amber"] if is_starred else t["text_muted"], 14, filled=is_starred))
+            star.setIconSize(QSize(14, 14))
+            star.setFixedSize(28, 28)
+            star.setCursor(Qt.CursorShape.PointingHandCursor)
+            star.clicked.connect(lambda _=False, i=sid, s=not is_starred: self._toggle_star(i, s))
             top.addWidget(star)
 
             trig_lbl = QLabel(f"Say \"{row.get('trigger_phrase')}\"")
-            trig_lbl.setStyleSheet("font-size: 13.5px; font-weight: 700;")
+            trig_lbl.setStyleSheet("font-size: 13.5px; font-weight: 600;")
             top.addWidget(trig_lbl, 1)
 
             uses = QLabel(f"{int(row.get('use_count') or 0)} uses")
             uses.setObjectName("snipMuted")
             top.addWidget(uses)
 
-            btn_edit = QPushButton("Edit")
+            btn_edit = QPushButton(" Edit")
+            btn_edit.setObjectName("snipRowBtn")
+            btn_edit.setIcon(get_icon("edit", t["text_secondary"], 12))
+            btn_edit.setIconSize(QSize(12, 12))
+            btn_edit.setFixedHeight(28)
+            btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_edit.clicked.connect(lambda _=False, r=row: self._edit_snippet(r))
-            btn_del = QPushButton("Delete")
+            btn_del = QPushButton("")
+            btn_del.setObjectName("snipDangerIconBtn")
+            btn_del.setIcon(get_icon("trash", t["text_muted"], 13))
+            btn_del.setIconSize(QSize(13, 13))
+            btn_del.setFixedSize(28, 28)
+            btn_del.setToolTip("Delete snippet")
+            btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_del.clicked.connect(lambda _=False, i=sid: self._delete_snippet(i))
             top.addWidget(btn_edit)
             top.addWidget(btn_del)
@@ -1440,23 +1667,71 @@ class SnippetsPage(QWidget):
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
+        if hasattr(self, "btn_snip_info"):
+            self.btn_snip_info.set_theme(self._theme)
+        if hasattr(self, "combo_sort") and hasattr(self.combo_sort, "set_theme"):
+            self.combo_sort.set_theme(self._theme)
+        if hasattr(self, "btn_add"):
+            self.btn_add.setIcon(get_icon("plus", t["dawn_btn_text"], 13))
+        if hasattr(self, "_snip_search_action"):
+            self._snip_search_action.setIcon(get_icon("search", t["text_muted"], 13))
         self.setStyleSheet(
             f"""
-            QWidget {{ background-color: {t['bg']}; color: {t['text']}; }}
+            QWidget#snippetsPageRoot {{ background-color: {t['bg']}; color: {t['text']}; }}
             QLabel {{ background: transparent; border: none; color: {t['text']}; }}
             QLabel#snipMuted {{ color: {t['text_muted']}; font-size: 12px; }}
             QFrame#snipCard {{
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 10px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 12px;
+            }}
+            QLineEdit#snipSearchInput {{
+                background-color: {t['surface']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 17px;
+                padding: 4px 12px;
+                font-size: 12.5px;
+            }}
+            QLineEdit#snipSearchInput:focus {{
+                border: 1.5px solid {t['input_focus_border']};
+            }}
+            QPushButton#snipRowBtn {{
+                background-color: {t['surface_container']};
+                color: {t['text_secondary']};
+                border: none;
+                border-radius: 8px;
+                padding: 3px 10px;
+                font-size: 11.5px;
+                font-weight: 500;
+            }}
+            QPushButton#snipRowBtn:hover {{
+                background-color: {t['surface_container_high']};
+                color: {t['text_primary']};
+            }}
+            QPushButton#snipIconBtn, QPushButton#snipDangerIconBtn {{
+                background: transparent;
+                border: none;
+                border-radius: 8px;
+                padding: 0px;
+            }}
+            QPushButton#snipIconBtn:hover {{
+                background-color: {t['surface_hover']};
+            }}
+            QPushButton#snipDangerIconBtn:hover {{
+                background-color: {t['status_danger_bg']};
             }}
             QPushButton#dawnBtn {{
                 background-color: {t['dawn_btn_bg']};
                 color: {t['dawn_btn_text']};
                 border: 1px solid {t['dawn_btn_border']};
-                border-radius: 8px;
-                padding: 7px 14px;
-                font-weight: 700;
+                border-radius: 9px;
+                padding: 5px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#dawnBtn:hover {{
+                background-color: {t['accent_dawn_hover']};
             }}
             {get_scrollbar_qss(self._theme)}
             """
@@ -1505,22 +1780,31 @@ class StylePage(QWidget):
         self.apply_theme(self._theme)
 
     def _build_ui(self) -> None:
+        self.setObjectName("stylePageRoot")
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 24, 32, 22)
         root.setSpacing(14)
 
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
         lbl = QLabel("Style")
-        lbl.setFont(get_ui_font(26, 500, serif=True))
-        sub = QLabel("VOX automatically adapts formatting and tone to the app you're typing in.")
-        sub.setObjectName("styleMuted")
-        root.addWidget(lbl)
-        root.addWidget(sub)
+        lbl.setFont(get_ui_font(26, 500))
+        hdr.addWidget(lbl)
+        self.btn_style_info = VoxInfoTooltipButton(
+            "VOX automatically adapts formatting and tone to the app you're typing in.",
+            theme=self._theme,
+            accessible_name="About Style",
+        )
+        hdr.addWidget(self.btn_style_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addStretch(1)
+        root.addLayout(hdr)
 
         tab_row = QHBoxLayout()
         tab_row.setSpacing(6)
         for idx, (_field, label, _apps) in enumerate(self.CATEGORIES):
             btn = QPushButton(label)
             btn.setCheckable(True)
+            btn.setFixedHeight(32)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, i=idx: self.select_tab(i))
             self._tab_buttons.append(btn)
@@ -1528,6 +1812,7 @@ class StylePage(QWidget):
 
         btn_clean = QPushButton("Auto cleanup")
         btn_clean.setCheckable(True)
+        btn_clean.setFixedHeight(32)
         btn_clean.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clean.clicked.connect(lambda: self.select_tab(len(self.CATEGORIES)))
         self._tab_buttons.append(btn_clean)
@@ -1628,26 +1913,26 @@ class StylePage(QWidget):
         card = QFrame()
         card.setObjectName("styleCard")
         card.setCursor(Qt.CursorShape.PointingHandCursor)
-        border_c = tokens["accent_fathom"] if is_selected else tokens["border"]
+        border_c = tokens["accent"] if is_selected else tokens["outline_variant"]
         bg_c = tokens["accent_dawn_tint"] if is_selected else tokens["surface"]
         card.setStyleSheet(
-            f"QFrame#styleCard {{ background-color: {bg_c}; border: {'2px' if is_selected else '1px'} solid {border_c}; "
-            "border-radius: 12px; }"
+            f"QFrame#styleCard {{ background-color: {bg_c}; border: {'1.5px' if is_selected else '1px'} solid {border_c}; "
+            "border-radius: 14px; }"
         )
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(8)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
 
         head = QHBoxLayout()
         lt = QLabel(title)
-        lt.setFont(get_ui_font(18, 600, serif=True))
+        lt.setFont(get_ui_font(17, 600))
         head.addWidget(lt)
         head.addStretch(1)
         if is_selected:
             badge = QLabel("Active")
             badge.setStyleSheet(
-                f"background: {tokens['accent_dawn']}; color: {tokens['dawn_btn_text']}; "
-                "border: none; border-radius: 6px; padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+                f"background: {tokens['accent_dawn']}; color: {tokens['accent_dawn_text']}; "
+                "border: none; border-radius: 9px; min-height: 18px; padding: 1px 9px; font-size: 10.5px; font-weight: 700;"
             )
             head.addWidget(badge)
         lay.addLayout(head)
@@ -1660,15 +1945,35 @@ class StylePage(QWidget):
         prev = QLabel(f"\"{sample}\"")
         prev.setWordWrap(True)
         prev.setStyleSheet(
-            f"background: {tokens['surface_well']}; border: none; border-radius: 8px; padding: 8px 10px; "
-            f"font-size: 12px; color: {tokens['text']};"
+            f"background: {tokens['surface_container']}; border: none; border-radius: 10px; padding: 10px 12px; "
+            f"font-size: 12.5px; color: {tokens['text_primary']};"
         )
-        lay.addWidget(prev)
+        lay.addWidget(prev, 1)
 
-        btn = QPushButton("Selected" if is_selected else "Use This Style")
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn = QPushButton(" Selected" if is_selected else "Use This Style")
+        btn.setFixedHeight(32)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if is_selected:
+            btn.setIcon(get_icon("check", tokens["accent_dawn_text"], 13))
+            btn.setIconSize(QSize(13, 13))
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {tokens['accent_dawn']}; color: {tokens['accent_dawn_text']}; "
+                f"border: 1px solid {tokens['dawn_btn_border']}; border-radius: 16px; "
+                "padding: 4px 16px; font-size: 12px; font-weight: 600; }"
+            )
+        else:
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {tokens['surface']}; color: {tokens['text_primary']}; "
+                f"border: 1px solid {tokens['outline_variant']}; border-radius: 16px; "
+                "padding: 4px 16px; font-size: 12px; font-weight: 500; } "
+                f"QPushButton:hover {{ background: {tokens['surface_hover']}; border-color: {tokens['accent']}; color: {tokens['accent']}; }}"
+            )
         btn.clicked.connect(lambda: on_click())
-        lay.addWidget(btn)
+        btn_row.addWidget(btn)
+        btn_row.addStretch(1)
+        lay.addLayout(btn_row)
         return card
 
     def _pick_style(self, field_name: str, val: str, category_label: str) -> None:
@@ -1686,18 +1991,22 @@ class StylePage(QWidget):
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
+        if hasattr(self, "btn_style_info"):
+            self.btn_style_info.set_theme(self._theme)
         self.setStyleSheet(
             f"""
-            QWidget {{ background-color: {t['bg']}; color: {t['text']}; }}
+            QWidget#stylePageRoot {{ background-color: {t['bg']}; color: {t['text']}; }}
             QLabel {{ background: transparent; border: none; color: {t['text']}; }}
             QLabel#styleMuted {{ color: {t['text_muted']}; font-size: 12px; }}
             {get_scrollbar_qss(self._theme)}
             """
         )
         tab_qss = (
-            f"QPushButton {{ background: transparent; color: {t['text_muted']}; border: 1px solid {t['border']}; "
-            f"border-radius: 8px; padding: 6px 14px; font-weight: 600; }}"
-            f"QPushButton:checked {{ background: {t['sidebar_active']}; color: {t['text']}; border-color: {t['line_hover']}; }}"
+            f"QPushButton {{ background: {t['surface']}; color: {t['text_secondary']}; border: 1px solid {t['outline_variant']}; "
+            f"border-radius: 16px; min-height: 30px; padding: 2px 15px; font-size: 12.5px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {t['surface_hover']}; color: {t['text_primary']}; }} "
+            f"QPushButton:checked {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
+            f"border-color: {t['dawn_btn_border']}; font-weight: 600; }}"
         )
         for btn in self._tab_buttons:
             btn.setStyleSheet(tab_qss)
@@ -1740,58 +2049,81 @@ class ScratchpadHubPage(QWidget):
         self.refresh_notes()
 
     def _build_ui(self) -> None:
+        self.setObjectName("scratchpadPageRoot")
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 24, 32, 22)
-        root.setSpacing(12)
+        root.setSpacing(14)
 
         hdr = QHBoxLayout()
-        col = QVBoxLayout()
-        col.setSpacing(2)
+        hdr.setSpacing(10)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
         lbl = QLabel("Scratchpad")
-        lbl.setFont(get_ui_font(26, 500, serif=True))
-        sub = QLabel("Quick voice-first notes, drafts & AI transformations synced with your floating Scratchpad window.")
-        sub.setObjectName("spMuted")
-        col.addWidget(lbl)
-        col.addWidget(sub)
-        hdr.addLayout(col, 1)
+        lbl.setFont(get_ui_font(26, 500))
+        title_row.addWidget(lbl)
+        self.btn_sp_info = VoxInfoTooltipButton(
+            "Quick voice-first notes, drafts, and AI transformations synced with your floating Scratchpad window.",
+            theme=self._theme,
+            accessible_name="About Scratchpad",
+        )
+        title_row.addWidget(self.btn_sp_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        hdr.addLayout(title_row, 1)
 
         self.sw_flow_btn = VoxToggleSwitch("Show in Flow Bar", theme=self._theme)
         self.sw_flow_btn.setChecked(bool(getattr(self.controller.config, "scratchpad_in_flow_bar", True)))
         self.sw_flow_btn.toggled.connect(self._on_flow_btn_toggled)
         hdr.addWidget(self.sw_flow_btn)
 
-        btn_pop = QPushButton("Pop-Out Window")
-        btn_pop.setObjectName("dawnBtn")
-        btn_pop.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_pop.clicked.connect(
+        self.btn_pop = QPushButton(" Pop-Out Window")
+        self.btn_pop.setObjectName("dawnBtn")
+        self.btn_pop.setIconSize(QSize(13, 13))
+        self.btn_pop.setFixedHeight(32)
+        self.btn_pop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pop.clicked.connect(
             lambda: self.controller.open_scratchpad_requested.emit()
             if hasattr(self.controller, "open_scratchpad_requested")
             else None
         )
-        hdr.addWidget(btn_pop)
+        hdr.addWidget(self.btn_pop)
         root.addLayout(hdr)
 
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
+        split.setHandleWidth(10)
 
         left_card = QFrame()
         left_card.setObjectName("spCard")
-        left_card.setMinimumWidth(240)
+        left_card.setMinimumWidth(250)
         left_card.setMaximumWidth(330)
         ll = QVBoxLayout(left_card)
-        ll.setContentsMargins(10, 10, 10, 10)
-        ll.setSpacing(8)
+        ll.setContentsMargins(12, 12, 12, 12)
+        ll.setSpacing(10)
         top_l = QHBoxLayout()
+        top_l.setSpacing(6)
         self.txt_search = QLineEdit()
+        self.txt_search.setObjectName("spSearchInput")
         self.txt_search.setPlaceholderText("Search notes...")
+        self.txt_search.setClearButtonEnabled(True)
+        self.txt_search.setFixedHeight(32)
+        self._sp_search_action = self.txt_search.addAction(
+            get_icon("search", "#64748B", 13), QLineEdit.ActionPosition.LeadingPosition
+        )
         self.txt_search.textChanged.connect(self.refresh_notes)
-        btn_new = QPushButton("+ New")
-        btn_new.clicked.connect(self._create_note)
+        self.btn_new = QPushButton(" New")
+        self.btn_new.setObjectName("dawnBtn")
+        self.btn_new.setIconSize(QSize(13, 13))
+        self.btn_new.setFixedHeight(32)
+        self.btn_new.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_new.clicked.connect(self._create_note)
         top_l.addWidget(self.txt_search, 1)
-        top_l.addWidget(btn_new)
+        top_l.addWidget(self.btn_new)
         ll.addLayout(top_l)
 
         self.notes_list = QListWidget()
+        self.notes_list.setObjectName("spNotesList")
+        self.notes_list.setSpacing(2)
+        self.notes_list.setIconSize(QSize(13, 13))
         self.notes_list.currentItemChanged.connect(self._on_note_selected)
         ll.addWidget(self.notes_list, 1)
         split.addWidget(left_card)
@@ -1799,22 +2131,31 @@ class ScratchpadHubPage(QWidget):
         right_card = QFrame()
         right_card.setObjectName("spCard")
         rl = QVBoxLayout(right_card)
-        rl.setContentsMargins(16, 14, 16, 14)
+        rl.setContentsMargins(22, 18, 22, 16)
         rl.setSpacing(10)
 
         t_row = QHBoxLayout()
+        t_row.setSpacing(6)
         self.txt_title = QLineEdit()
+        self.txt_title.setObjectName("spTitleInput")
         self.txt_title.setPlaceholderText("Note title...")
+        self.txt_title.setFont(get_ui_font(18, 600))
         self.txt_title.textChanged.connect(lambda: self._schedule_save())
         t_row.addWidget(self.txt_title, 1)
 
-        self.btn_pin = QPushButton("Pin")
+        self.btn_pin = QPushButton(" Pin")
+        self.btn_pin.setObjectName("spActionBtn")
+        self.btn_pin.setIconSize(QSize(13, 13))
+        self.btn_pin.setFixedHeight(30)
         self.btn_pin.setCheckable(True)
+        self.btn_pin.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_pin.clicked.connect(self._toggle_pin)
         t_row.addWidget(self.btn_pin)
 
-        self.btn_dictate = QPushButton("Dictate")
+        self.btn_dictate = QPushButton(" Dictate")
         self.btn_dictate.setObjectName("dawnBtn")
+        self.btn_dictate.setIconSize(QSize(13, 13))
+        self.btn_dictate.setFixedHeight(30)
         self.btn_dictate.setCheckable(True)
         self.btn_dictate.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_dictate.setToolTip("Voice dictate directly into this Scratchpad note")
@@ -1822,14 +2163,28 @@ class ScratchpadHubPage(QWidget):
         self.btn_dictate.clicked.connect(self._toggle_dictation_into_note)
         t_row.addWidget(self.btn_dictate)
 
-        self.btn_transform = QPushButton("AI Transform")
+        self.btn_transform = QPushButton(" AI Transform")
+        self.btn_transform.setObjectName("spActionBtn")
+        self.btn_transform.setIconSize(QSize(13, 13))
+        self.btn_transform.setFixedHeight(30)
+        self.btn_transform.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_transform.clicked.connect(self._show_transform_menu)
         t_row.addWidget(self.btn_transform)
 
-        btn_del = QPushButton("Delete")
-        btn_del.clicked.connect(self._delete_current)
-        t_row.addWidget(btn_del)
+        self.btn_del_note = QPushButton("")
+        self.btn_del_note.setObjectName("spDangerIconBtn")
+        self.btn_del_note.setIconSize(QSize(14, 14))
+        self.btn_del_note.setFixedSize(30, 30)
+        self.btn_del_note.setToolTip("Delete note")
+        self.btn_del_note.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_del_note.clicked.connect(self._delete_current)
+        t_row.addWidget(self.btn_del_note)
         rl.addLayout(t_row)
+
+        div = QFrame()
+        div.setObjectName("spDivider")
+        div.setFixedHeight(1)
+        rl.addWidget(div)
 
         self.lbl_live_interim = QLabel("")
         self.lbl_live_interim.setVisible(False)
@@ -1838,11 +2193,13 @@ class ScratchpadHubPage(QWidget):
         rl.addWidget(self.lbl_live_interim)
 
         self.editor = QTextEdit()
+        self.editor.setObjectName("spEditor")
         self.editor.setPlaceholderText("Write or dictate notes here...")
+        self.editor.setFont(get_ui_font(14, 400))
         self.editor.textChanged.connect(lambda: self._schedule_save())
         rl.addWidget(self.editor, 1)
         split.addWidget(right_card)
-        split.setSizes([270, 740])
+        split.setSizes([275, 740])
         root.addWidget(split, 1)
 
     def _on_flow_btn_toggled(self, checked: bool) -> None:
@@ -1856,11 +2213,14 @@ class ScratchpadHubPage(QWidget):
         valid_ids = {int(n["id"]) for n in notes}
         if self._current_note_id is not None and int(self._current_note_id) not in valid_ids and not self.txt_search.text().strip():
             self._current_note_id = None
+        t = get_theme_tokens(self._theme)
         self.notes_list.blockSignals(True)
         self.notes_list.clear()
         for n in notes:
-            pin = "★ " if n.get("is_pinned") else ""
-            item = QListWidgetItem(f"{pin}{n.get('title') or 'Untitled note'}")
+            title_txt = str(n.get("title") or "Untitled note").strip()
+            item = QListWidgetItem(title_txt)
+            if n.get("is_pinned"):
+                item.setIcon(get_icon("pin", t["accent"], 12, filled=True))
             item.setData(Qt.ItemDataRole.UserRole, int(n["id"]))
             self.notes_list.addItem(item)
             if int(n["id"]) == self._current_note_id:
@@ -1942,11 +2302,13 @@ class ScratchpadHubPage(QWidget):
                 self.controller.db.create_note(title=title, content=html_txt, plain_text=plain)
             )
         self._dirty = False
+        t = get_theme_tokens(self._theme)
         for i in range(self.notes_list.count()):
             it = self.notes_list.item(i)
             if it and it.data(Qt.ItemDataRole.UserRole) == self._current_note_id:
-                pin = "★ " if self.btn_pin.isChecked() else ""
-                it.setText(f"{pin}{title}")
+                it.setText(title)
+                if self.btn_pin.isChecked():
+                    it.setIcon(get_icon("pin", t["accent"], 12, filled=True))
                 break
         if hasattr(self.controller, "notes_updated"):
             self._emitting_notes_update = True
@@ -1994,21 +2356,25 @@ class ScratchpadHubPage(QWidget):
     def _on_dictation_state(self, state: str, _msg: str = "") -> None:
         s = (state or "").strip().lower()
         is_target = self._is_scratchpad_dictation_target()
+        t = get_theme_tokens(self._theme)
         if is_target and s in ("starting", "listening", "speaking"):
             self.btn_dictate.blockSignals(True)
             self.btn_dictate.setChecked(True)
             self.btn_dictate.blockSignals(False)
-            self.btn_dictate.setText("⏹ Stop Dictating")
+            self.btn_dictate.setIcon(get_icon("stop", t["status_danger"], 12))
+            self.btn_dictate.setText(" Stop Dictating")
         elif is_target and s in ("processing", "stopping"):
             self.btn_dictate.blockSignals(True)
             self.btn_dictate.setChecked(False)
             self.btn_dictate.blockSignals(False)
-            self.btn_dictate.setText("Transcribing...")
+            self.btn_dictate.setIcon(get_icon("mic", t["dawn_btn_text"], 13))
+            self.btn_dictate.setText(" Transcribing...")
         else:
             self.btn_dictate.blockSignals(True)
             self.btn_dictate.setChecked(False)
             self.btn_dictate.blockSignals(False)
-            self.btn_dictate.setText("Dictate")
+            self.btn_dictate.setIcon(get_icon("mic", t["dawn_btn_text"], 13))
+            self.btn_dictate.setText(" Dictate")
             self.lbl_live_interim.setText("")
             self.lbl_live_interim.setVisible(False)
 
@@ -2019,7 +2385,7 @@ class ScratchpadHubPage(QWidget):
             return
         combined = " ".join(x for x in (stable.strip(), provisional.strip()) if x).strip()
         if combined:
-            self.lbl_live_interim.setText(f"🎙️ Live: {combined}")
+            self.lbl_live_interim.setText(f"Live: {combined}")
             self.lbl_live_interim.setVisible(True)
         else:
             self.lbl_live_interim.setText("")
@@ -2092,23 +2458,123 @@ class ScratchpadHubPage(QWidget):
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
         self.sw_flow_btn.set_theme(self._theme)
+        if hasattr(self, "btn_sp_info"):
+            self.btn_sp_info.set_theme(self._theme)
+        if hasattr(self, "btn_pop"):
+            self.btn_pop.setIcon(get_icon("external_link", t["dawn_btn_text"], 13))
+        if hasattr(self, "btn_new"):
+            self.btn_new.setIcon(get_icon("plus", t["dawn_btn_text"], 13))
+        if hasattr(self, "_sp_search_action"):
+            self._sp_search_action.setIcon(get_icon("search", t["text_muted"], 13))
+        if hasattr(self, "btn_pin"):
+            self.btn_pin.setIcon(get_icon("pin", t["accent"] if self.btn_pin.isChecked() else t["text_secondary"], 13))
+        if hasattr(self, "btn_dictate"):
+            self.btn_dictate.setIcon(get_icon("mic", t["dawn_btn_text"], 13))
+        if hasattr(self, "btn_transform"):
+            self.btn_transform.setIcon(get_icon("sparkles", t["accent"], 13))
+        if hasattr(self, "btn_del_note"):
+            self.btn_del_note.setIcon(get_icon("trash", t["text_muted"], 14))
         self.setStyleSheet(
             f"""
-            QWidget {{ background-color: {t['bg']}; color: {t['text']}; }}
+            QWidget#scratchpadPageRoot {{ background-color: {t['bg']}; color: {t['text']}; }}
             QLabel {{ background: transparent; border: none; color: {t['text']}; }}
             QLabel#spMuted {{ color: {t['text_muted']}; font-size: 12px; }}
             QFrame#spCard {{
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 12px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 14px;
+            }}
+            QFrame#spDivider {{
+                background-color: {t['outline_variant']};
+                border: none;
+            }}
+            QLineEdit#spSearchInput {{
+                background-color: {t['surface_container']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 16px;
+                padding: 4px 10px;
+                font-size: 12.5px;
+            }}
+            QLineEdit#spSearchInput:focus {{
+                background-color: {t['surface']};
+                border: 1.5px solid {t['input_focus_border']};
+            }}
+            QListWidget#spNotesList {{
+                background-color: transparent;
+                border: none;
+                outline: none;
+                color: {t['text_primary']};
+                font-size: 13px;
+            }}
+            QListWidget#spNotesList::item {{
+                padding: 9px 12px;
+                border-radius: 10px;
+                color: {t['text_primary']};
+                font-weight: 500;
+            }}
+            QListWidget#spNotesList::item:hover {{
+                background-color: {t['surface_hover']};
+            }}
+            QListWidget#spNotesList::item:selected {{
+                background-color: {t['accent_dawn']};
+                color: {t['accent_dawn_text']};
+                font-weight: 600;
+            }}
+            QLineEdit#spTitleInput {{
+                background-color: transparent;
+                color: {t['text_primary']};
+                border: none;
+                padding: 4px 2px;
+                font-size: 18px;
+                font-weight: 600;
+            }}
+            QTextEdit#spEditor {{
+                background-color: transparent;
+                color: {t['text_primary']};
+                border: none;
+                padding: 6px 2px;
+                font-size: 14px;
+            }}
+            QPushButton#spActionBtn {{
+                background-color: {t['surface_container']};
+                color: {t['text_secondary']};
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 4px 11px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton#spActionBtn:hover {{
+                background-color: {t['surface_container_high']};
+                color: {t['text_primary']};
+            }}
+            QPushButton#spActionBtn:checked {{
+                background-color: {t['accent_dawn']};
+                color: {t['accent_dawn_text']};
+                border-color: {t['dawn_btn_border']};
+                font-weight: 600;
+            }}
+            QPushButton#spDangerIconBtn {{
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 0px;
+            }}
+            QPushButton#spDangerIconBtn:hover {{
+                background-color: {t['status_danger_bg']};
             }}
             QPushButton#dawnBtn {{
                 background-color: {t['dawn_btn_bg']};
                 color: {t['dawn_btn_text']};
                 border: 1px solid {t['dawn_btn_border']};
-                border-radius: 8px;
-                padding: 7px 14px;
-                font-weight: 700;
+                border-radius: 9px;
+                padding: 5px 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#dawnBtn:hover {{
+                background-color: {t['accent_dawn_hover']};
             }}
             {get_scrollbar_qss(self._theme)}
             """
@@ -2121,13 +2587,13 @@ class ScratchpadHubPage(QWidget):
 # 6. INSIGHTS PAGE (Real SQLite Analytics & Painted Charts)
 # ==============================================================================
 class DailyWordsChartWidget(QWidget):
-    """Lightweight custom-painted 14-day dictation volume chart matching VOX theme."""
+    """Material 3 custom-painted 14-day dictation volume chart with gridlines and value labels."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._series: List[Dict[str, Any]] = []
         self._theme = "light"
-        self.setMinimumHeight(180)
+        self.setMinimumHeight(196)
 
     def set_data(self, series: List[Dict[str, Any]], theme: str) -> None:
         self._series = list(series or [])
@@ -2138,39 +2604,66 @@ class DailyWordsChartWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = get_theme_tokens(self._theme)
-        rect = self.rect().adjusted(12, 16, -12, -26)
+        rect = self.rect().adjusted(42, 22, -14, -28)
         if not self._series:
+            p.setFont(get_ui_font(12, 400))
             p.setPen(QColor(t["text_muted"]))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Dictate your first entries to populate 14-day analytics.")
             return
 
         max_words = max([int(d.get("words") or 0) for d in self._series] + [10])
+        # Horizontal subtle M3 gridlines + Y-axis labels
+        grid_pen = QPen(QColor(t["outline_variant"]), 1.0, Qt.PenStyle.DashLine)
+        p.setFont(get_ui_font(10, 500))
+        for frac in (0.0, 0.5, 1.0):
+            gy = rect.bottom() - rect.height() * frac
+            p.setPen(grid_pen)
+            p.drawLine(int(rect.left()), int(gy), int(rect.right()), int(gy))
+            val_lbl = str(int(round(max_words * frac)))
+            p.setPen(QColor(t["text_dim"]))
+            p.drawText(
+                QRectF(0, gy - 8, rect.left() - 8, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                val_lbl,
+            )
+
         n = len(self._series)
         slot_w = rect.width() / max(1, n)
-        bar_w = max(8.0, min(28.0, slot_w * 0.58))
-        bar_color = QColor(t["accent_fathom"]) if self._theme == "light" else QColor(t["accent_dawn"])
+        bar_w = max(10.0, min(30.0, slot_w * 0.54))
+        bar_color = QColor(t["accent"])
+        idle_bar = QColor(t["outline_variant"])
 
-        p.setFont(get_ui_font(9, 600))
         for i, item in enumerate(self._series):
             words = int(item.get("words") or 0)
             frac = min(1.0, words / float(max_words))
-            bh = max(4.0, rect.height() * frac) if words > 0 else 2.0
+            bh = max(6.0, rect.height() * frac) if words > 0 else 3.0
             bx = rect.left() + (i * slot_w) + (slot_w - bar_w) / 2.0
             by = rect.bottom() - bh
             path = QPainterPath()
-            path.addRoundedRect(QRectF(bx, by, bar_w, bh), 4.0, 4.0)
-            p.fillPath(path, QBrush(bar_color if words > 0 else QColor(t["line"])))
+            path.addRoundedRect(QRectF(bx, by, bar_w, bh), 5.0, 5.0)
+            p.fillPath(path, QBrush(bar_color if words > 0 else idle_bar))
+
+            if words > 0:
+                p.setFont(get_ui_font(10, 600))
+                p.setPen(QColor(t["text_secondary"]))
+                p.drawText(
+                    QRectF(bx - 8, by - 17, bar_w + 16, 15),
+                    Qt.AlignmentFlag.AlignCenter,
+                    str(words),
+                )
+
             date_lbl = str(item.get("date") or "")[-5:]
+            p.setFont(get_ui_font(10, 500))
             p.setPen(QColor(t["text_dim"]))
             p.drawText(
-                QRectF(bx - 6, rect.bottom() + 4, bar_w + 12, 18),
+                QRectF(bx - 8, rect.bottom() + 6, bar_w + 16, 18),
                 Qt.AlignmentFlag.AlignCenter,
                 date_lbl,
             )
 
 
 class InsightsPage(QWidget):
-    """Productivity analytics combining Voice Dictation + Meeting Intelligence SQLite metrics."""
+    """Productivity analytics combining Voice Dictation + Meeting Intelligence local metrics."""
 
     def __init__(self, controller: AppController, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -2189,16 +2682,24 @@ class InsightsPage(QWidget):
             pass
 
     def _build_ui(self) -> None:
+        self.setObjectName("insightsPageRoot")
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 24, 32, 22)
         root.setSpacing(14)
 
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
         lbl = QLabel("Insights")
-        lbl.setFont(get_ui_font(26, 500, serif=True))
-        sub = QLabel("Local speech velocity, words spoken, time saved, and meeting action tracking.")
-        sub.setObjectName("insMuted")
-        root.addWidget(lbl)
-        root.addWidget(sub)
+        lbl.setFont(get_ui_font(26, 500))
+        hdr.addWidget(lbl)
+        self.btn_ins_info = VoxInfoTooltipButton(
+            "Local speech velocity, words spoken, time saved, and meeting action tracking.",
+            theme=self._theme,
+            accessible_name="About Insights",
+        )
+        hdr.addWidget(self.btn_ins_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addStretch(1)
+        root.addLayout(hdr)
 
         kpi_grid = QGridLayout()
         kpi_grid.setSpacing(12)
@@ -2213,9 +2714,10 @@ class InsightsPage(QWidget):
         chart_card = QFrame()
         chart_card.setObjectName("insCard")
         cl = QVBoxLayout(chart_card)
-        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setContentsMargins(18, 16, 18, 14)
+        cl.setSpacing(8)
         ct = QLabel("14-Day Dictation Output")
-        ct.setStyleSheet("font-size: 14px; font-weight: 700;")
+        ct.setStyleSheet("font-size: 14px; font-weight: 600;")
         cl.addWidget(ct)
         self.chart = DailyWordsChartWidget(chart_card)
         cl.addWidget(self.chart)
@@ -2224,10 +2726,15 @@ class InsightsPage(QWidget):
         apps_card = QFrame()
         apps_card.setObjectName("insCard")
         al = QVBoxLayout(apps_card)
-        al.setContentsMargins(16, 14, 16, 14)
+        al.setContentsMargins(18, 16, 18, 16)
+        al.setSpacing(10)
         at = QLabel("Top Applications Dictated Into")
-        at.setStyleSheet("font-size: 14px; font-weight: 700;")
+        at.setStyleSheet("font-size: 14px; font-weight: 600;")
         al.addWidget(at)
+        self.apps_bars_lay = QVBoxLayout()
+        self.apps_bars_lay.setContentsMargins(0, 0, 0, 0)
+        self.apps_bars_lay.setSpacing(8)
+        al.addLayout(self.apps_bars_lay)
         self.lbl_top_apps = QLabel("No app usage recorded yet.")
         self.lbl_top_apps.setObjectName("insMuted")
         self.lbl_top_apps.setWordWrap(True)
@@ -2239,13 +2746,13 @@ class InsightsPage(QWidget):
         card = QFrame()
         card.setObjectName("insCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(3)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(4)
         lt = QLabel(title)
         lt.setObjectName("insMuted")
         lt.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.08em;")
         lv = QLabel(val)
-        lv.setStyleSheet("font-size: 20px; font-weight: 700;")
+        lv.setStyleSheet("font-size: 22px; font-weight: 600;")
         lay.addWidget(lt)
         lay.addWidget(lv)
         grid.addWidget(card, r, c)
@@ -2265,24 +2772,67 @@ class InsightsPage(QWidget):
 
         self.chart.set_data(ds.get("daily_series", []), self._theme)
         top_apps = ds.get("top_apps") or []
+        while self.apps_bars_lay.count():
+            it = self.apps_bars_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         if top_apps:
+            t = get_theme_tokens(self._theme)
             parts = [f"{a.get('app')} ({a.get('words', 0)} words, {a.get('count', 0)}x)" for a in top_apps[:6]]
             self.lbl_top_apps.setText("  ·  ".join(parts))
+            self.lbl_top_apps.setVisible(False)
+            max_w = max([int(a.get("words") or 0) for a in top_apps[:6]] + [1])
+            for a in top_apps[:6]:
+                row_w = QWidget()
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(0, 0, 0, 0)
+                rl.setSpacing(12)
+                app_name = str(a.get("app") or "Unknown")
+                w_cnt = int(a.get("words") or 0)
+                uses = int(a.get("count") or 0)
+                lbl_a = QLabel(app_name)
+                lbl_a.setFixedWidth(160)
+                lbl_a.setStyleSheet(f"font-size: 12.5px; font-weight: 500; color: {t['text_primary']};")
+                rl.addWidget(lbl_a)
+
+                bar = QProgressBar()
+                bar.setFixedHeight(8)
+                bar.setTextVisible(False)
+                bar.setRange(0, max_w)
+                bar.setValue(w_cnt)
+                bar.setStyleSheet(
+                    f"QProgressBar {{ background: {t['surface_container']}; border: none; border-radius: 4px; }} "
+                    f"QProgressBar::chunk {{ background: {t['accent']}; border-radius: 4px; }}"
+                )
+                rl.addWidget(bar, 1)
+
+                lbl_v = QLabel(f"{w_cnt:,} words · {uses}×")
+                lbl_v.setFixedWidth(115)
+                lbl_v.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                lbl_v.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t['text_secondary']};")
+                rl.addWidget(lbl_v)
+                self.apps_bars_lay.addWidget(row_w)
         else:
             self.lbl_top_apps.setText("Dictate into Teams, Outlook, or VS Code to see per-app distribution.")
+            self.lbl_top_apps.setVisible(True)
 
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
+        if hasattr(self, "btn_ins_info"):
+            self.btn_ins_info.set_theme(self._theme)
         self.setStyleSheet(
             f"""
-            QWidget {{ background-color: {t['bg']}; color: {t['text']}; }}
+            QWidget#insightsPageRoot {{ background-color: {t['bg']}; color: {t['text']}; }}
             QLabel {{ background: transparent; border: none; color: {t['text']}; }}
             QLabel#insMuted {{ color: {t['text_muted']}; font-size: 12px; }}
             QFrame#insCard {{
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 12px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 14px;
             }}
             {get_scrollbar_qss(self._theme)}
             """

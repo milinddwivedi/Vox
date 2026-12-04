@@ -268,8 +268,8 @@ class VoxToggleSwitch(QCheckBox):
         track_x = 1.0
         radius = track_h / 2.0
 
-        # Colors matching VOX palette tokens
-        active_color = QColor(t["accent_dawn"]) if is_dark else QColor(t["primary_btn_bg"])
+        # Colors matching VOX Material 3 palette tokens (vivid Google Blue in BOTH Light and Dark mode)
+        active_color = QColor(t["primary_btn_bg"])
         idle_color = QColor(t["toggle_idle_track"])
 
         # Blend track color
@@ -396,19 +396,16 @@ class VoxThemeSegmentedSelector(QWidget):
         p.setBrush(QColor(t["surface_elevated"]))
         p.drawRoundedRect(pill_rect, 13, 13)
 
-        # Draw Moon & Sun Glyphs
-        f = QFont("Segoe UI", 11)
-        p.setFont(f)
-
-        # Dark icon (Moon)
-        dark_rect = QRectF(2.0, 2.0, seg_w, seg_h)
-        p.setPen(QColor("#FFFFFF" if is_dark else "#94A3B8"))
-        p.drawText(dark_rect, int(Qt.AlignmentFlag.AlignCenter), "🌙")
-
-        # Light icon (Sun)
-        light_rect = QRectF(2.0 + seg_w, 2.0, seg_w, seg_h)
-        p.setPen(QColor("#0F172A" if not is_dark else "#64748B"))
-        p.drawText(light_rect, int(Qt.AlignmentFlag.AlignCenter), "☀️")
+        # Draw crisp vector Moon & Sun pixmaps (zero emoji tofu boxes)
+        from voxlocal.ui.icons import get_pixmap
+        icon_sz = 13
+        dark_pm = get_pixmap("moon", "#FFFFFF" if is_dark else "#94A3B8", icon_sz)
+        light_pm = get_pixmap("sun", "#D97706" if not is_dark else "#64748B", icon_sz)
+        dx = int(round(2.0 + (seg_w - icon_sz) / 2.0))
+        dy = int(round(2.0 + (seg_h - icon_sz) / 2.0))
+        lx = int(round(2.0 + seg_w + (seg_w - icon_sz) / 2.0))
+        p.drawPixmap(dx, dy, dark_pm)
+        p.drawPixmap(lx, dy, light_pm)
 
 
 # ======================================================================
@@ -3278,20 +3275,48 @@ class VoxEmptyStateWidget(QFrame):
         self._empty_icon_raw = icon
         self._empty_icon_key = None
         try:
-            icon_key = "meetings" if ("🎙" in str(icon) or not str(icon).strip()) else str(icon)
-            if icon_key in ("meetings", "calendar", "sparkles", "scratchpad", "snippets", "home"):
+            raw_i = str(icon or "").strip()
+            emoji_map = {
+                "🎙": "meetings",
+                "⚡": "snippets",
+                "📖": "dictionary",
+                "📚": "dictionary",
+                "📅": "calendar",
+                "✨": "sparkles",
+                "✦": "sparkles",
+                "📝": "scratchpad",
+                "🔒": "lock",
+                "🧠": "brain",
+                "💡": "sparkles",
+                "🎯": "compass",
+            }
+            icon_key = raw_i.lower()
+            if not raw_i:
+                icon_key = "meetings"
+            else:
+                for em, mapped in emoji_map.items():
+                    if em in raw_i:
+                        icon_key = mapped
+                        break
+            known_vector_keys = {
+                "meetings", "mic", "notetaker", "calendar", "sparkles", "scratchpad",
+                "snippets", "bolt", "dictionary", "home", "style", "insights",
+                "settings", "search", "folder", "lock", "brain", "compass", "shield",
+            }
+            if icon_key in known_vector_keys:
                 self._empty_icon_key = icon_key
                 self.lbl_icon.setPixmap(get_pixmap(icon_key, "#1967D2", 26))
             else:
-                self.lbl_icon.setText(icon)
+                self._empty_icon_key = "sparkles"
+                self.lbl_icon.setPixmap(get_pixmap("sparkles", "#1967D2", 26))
         except Exception:
             self.lbl_icon.setText(icon)
         lay.addWidget(self.lbl_icon, 0, Qt.AlignmentFlag.AlignCenter)
 
         # Title
         self.lbl_title = QLabel(title)
-        self.lbl_title.setFont(get_ui_font(20, 600))
-        self.lbl_title.setMinimumHeight(28)
+        self.lbl_title.setFont(get_ui_font(18, 600))
+        self.lbl_title.setMinimumHeight(26)
         self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_title.setAccessibleName(title)
         lay.addWidget(self.lbl_title)
@@ -3299,18 +3324,18 @@ class VoxEmptyStateWidget(QFrame):
         # Subtitle
         self.lbl_sub = QLabel(subtitle)
         self.lbl_sub.setWordWrap(True)
-        self.lbl_sub.setMaximumWidth(480)
-        self.lbl_sub.setMinimumHeight(44)
-        self.lbl_sub.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.lbl_sub.setMaximumWidth(500)
+        self.lbl_sub.setMinimumHeight(54)
+        self.lbl_sub.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_sub.setAccessibleName(subtitle)
         lay.addWidget(self.lbl_sub, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # Quick start container (responsive wrapping layout so cards never clip on narrower viewports)
+        # Quick start container (hidden until starter cards are added so simple empty states stay compact)
         self.cards_wrap = QWidget(self)
-        self.cards_wrap.setMinimumHeight(104)
+        self.cards_wrap.setVisible(False)
         self.cards_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._cards_layout = VoxFlowLayout(self.cards_wrap, margin=8, h_spacing=12, v_spacing=10)
+        self._cards_layout = VoxFlowLayout(self.cards_wrap, margin=6, h_spacing=12, v_spacing=10)
         lay.addWidget(self.cards_wrap)
 
         # Primary action button
@@ -3351,6 +3376,9 @@ class VoxEmptyStateWidget(QFrame):
         b_lay.addWidget(d_lbl)
 
         btn.clicked.connect(lambda _=False, k=template_key: self.starter_clicked.emit(k))
+        if hasattr(self, "cards_wrap") and not self.cards_wrap.isVisible():
+            self.cards_wrap.setMinimumHeight(104)
+            self.cards_wrap.setVisible(True)
         if self._cards_layout is not None:
             self._cards_layout.addWidget(btn)
         self._starter_buttons.append(btn)
@@ -3360,18 +3388,21 @@ class VoxEmptyStateWidget(QFrame):
         self._theme = (theme or "light").lower()
         t = get_theme_tokens(self._theme)
         self.setStyleSheet(
-            f"QFrame#voxEmptyState {{ background-color: {t['surface']}; border: 1px dashed {t['border']}; border-radius: 16px; }}"
-            f"QLabel {{ color: {t['text']}; background: transparent; }}"
-            f"QPushButton#starterCard {{ background-color: {t['surface_well']}; border: 1px solid {t['border']}; border-radius: 10px; text-align: left; }}"
-            f"QPushButton#starterCard:hover {{ border-color: {t['accent_fathom']}; background-color: {t['sidebar_active']}; }}"
+            f"QFrame#voxEmptyState {{ background-color: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 16px; }}"
+            f"QLabel {{ color: {t['text']}; background: transparent; border: none; }}"
+            f"QPushButton#starterCard {{ background-color: {t['surface_container']}; border: 1px solid {t['outline_variant']}; border-radius: 10px; text-align: left; }}"
+            f"QPushButton#starterCard:hover {{ border-color: {t['accent_fathom']}; background-color: {t['accent_dawn_tint']}; }}"
+        )
+        self.lbl_sub.setStyleSheet(
+            f"color: {t['text_secondary']}; font-size: 13px; background: transparent; border: none;"
         )
         self.lbl_icon.setStyleSheet(
-            f"background-color: {t['surface_well']}; border: 1px solid {t['border']}; border-radius: 28px; font-size: 24px;"
+            f"background-color: {t['accent_dawn']}; border: none; border-radius: 28px;"
         )
         if getattr(self, "_empty_icon_key", None):
             try:
                 from voxlocal.ui.icons import get_pixmap
-                self.lbl_icon.setPixmap(get_pixmap(self._empty_icon_key, t.get("accent_fathom", "#1967D2"), 26))
+                self.lbl_icon.setPixmap(get_pixmap(self._empty_icon_key, t.get("accent_dawn_text", t.get("accent_fathom", "#1967D2")), 24))
             except Exception:
                 pass
 

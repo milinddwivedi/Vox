@@ -126,6 +126,7 @@ from voxlocal.ui.animations import AnimatedPushButton
 from voxlocal.ui.components import (
     VoxActionItemMatrixWidget,
     VoxCard,
+    VoxFlowLayout,
     VoxMeetingComparisonDialog,
     VoxPreMeetingBriefingDialog,
     VoxSearchField,
@@ -1293,7 +1294,9 @@ class _SegmentWidgetCompatProxy:
         card = QFrame()
         card.setObjectName(f"segCard_{idx}")
         lay = QVBoxLayout(card)
-        lbl_spk = QPushButton(f"👤 {speaker}", card)
+        lbl_spk = QPushButton(f" {speaker}", card)
+        lbl_spk.setIcon(get_icon("user", "#64748B", 12))
+        lbl_spk.setIconSize(QSize(12, 12))
         lbl_spk.clicked.connect(lambda _, spk=speaker: self._tab._prompt_rename_speaker(spk))
         btn_ts = QPushButton(ts_label, card)
         btn_ts.clicked.connect(lambda _, st=start_t: self._tab.seek_requested.emit(st))
@@ -4336,34 +4339,22 @@ class VoxKnowledgeBaseTab(QWidget):
         top.addWidget(self.chk_superseded)
         hdr_lay.addLayout(top)
 
-        # Category Filter Pills (horizontally scrollable without stretching window width)
-        cat_scroll = QScrollArea()
-        cat_scroll.setWidgetResizable(True)
-        cat_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        cat_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        cat_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        cat_scroll.setFixedHeight(34)
-        cat_scroll.setMinimumWidth(0)
-        cat_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        cat_scroll.viewport().setStyleSheet("background: transparent;")
+        # Category Filter Pills (responsive wrapping VoxFlowLayout — zero right-edge clipping)
         cat_host = QWidget()
         cat_host.setMinimumWidth(0)
         cat_host.setStyleSheet("background: transparent;")
-        cat_row = QHBoxLayout(cat_host)
-        cat_row.setContentsMargins(0, 0, 0, 0)
-        cat_row.setSpacing(5)
+        cat_flow = VoxFlowLayout(cat_host, margin=0, h_spacing=6, v_spacing=6)
         self._cat_buttons.clear()
         for key, label, _itype, _sub in self.CATEGORY_FILTERS:
             btn = QPushButton(label)
             btn.setCheckable(True)
             btn.setChecked(key == "all")
+            btn.setFixedHeight(28)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, k=key: self._select_category_pill(k))
-            cat_row.addWidget(btn)
+            cat_flow.addWidget(btn)
             self._cat_buttons[key] = btn
-        cat_row.addStretch(1)
-        cat_scroll.setWidget(cat_host)
-        hdr_lay.addWidget(cat_scroll)
+        hdr_lay.addWidget(cat_host)
 
         # Status & Rebuild Progress Row
         stat_row = QHBoxLayout()
@@ -4380,13 +4371,31 @@ class VoxKnowledgeBaseTab(QWidget):
         # Master-Detail Splitter
         self.kb_splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Left Master List
+        # Left Master List + Warm Empty Placeholder
+        left_pane = QFrame()
+        left_pane.setObjectName("kbLeftPane")
+        left_pane.setStyleSheet("QFrame#kbLeftPane { background: transparent; border: none; }")
+        left_pane_lay = QVBoxLayout(left_pane)
+        left_pane_lay.setContentsMargins(0, 0, 0, 0)
+        left_pane_lay.setSpacing(0)
+
         self.item_list = QListWidget()
         self.item_list.setObjectName("kbMasterList")
         self.item_list.setSpacing(6)
         self.item_list.currentRowChanged.connect(self._on_list_row_changed)
         self.item_list.itemDoubleClicked.connect(lambda _it: self._on_edit_clicked())
-        self.kb_splitter.addWidget(self.item_list)
+        left_pane_lay.addWidget(self.item_list, 1)
+
+        self.lbl_kb_empty = QLabel(
+            "No knowledge items for this filter yet.\nClick Add Knowledge or Refresh Index to extract entities, systems, and facts."
+        )
+        self.lbl_kb_empty.setObjectName("kbEmptyLabel")
+        self.lbl_kb_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_kb_empty.setWordWrap(True)
+        self.lbl_kb_empty.setVisible(False)
+        left_pane_lay.addWidget(self.lbl_kb_empty, 1)
+
+        self.kb_splitter.addWidget(left_pane)
 
         # Right Detail & Provenance Inspector
         self.inspector_card = QFrame()
@@ -4698,11 +4707,22 @@ class VoxKnowledgeBaseTab(QWidget):
         self.lbl_stats.setText(f"{len(self._items)} knowledge items · {verified_total} verified")
 
         if self._items:
+            if hasattr(self, "lbl_kb_empty"):
+                self.lbl_kb_empty.setVisible(False)
+            self.item_list.setVisible(True)
             row_to_sel = selected_row if selected_row >= 0 else 0
             self.item_list.setCurrentRow(row_to_sel)
             self.table.selectRow(row_to_sel)
             self._render_inspector(self._items[row_to_sel])
         else:
+            if hasattr(self, "lbl_kb_empty"):
+                t_e = get_theme_tokens(self.theme)
+                self.lbl_kb_empty.setStyleSheet(
+                    f"QLabel#kbEmptyLabel {{ background: {t_e['surface']}; color: {t_e['text_muted']}; "
+                    f"border: 1px solid {t_e['outline_variant']}; border-radius: 12px; padding: 28px 20px; font-size: 12.5px; }}"
+                )
+                self.lbl_kb_empty.setVisible(True)
+                self.item_list.setVisible(False)
             self._render_inspector(None)
 
     def _on_list_row_changed(self, row: int) -> None:

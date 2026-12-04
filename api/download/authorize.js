@@ -1,9 +1,15 @@
 const { supabase, authenticateUser } = require('../_lib/supabase');
 const { signDownloadTicket } = require('../_lib/token');
 
-const LATEST_ARTIFACT = 'releases/2.7.0/VoxLocal-Setup.exe';
+const LATEST_ARTIFACT = 'releases/2.8.0/VoxLocal-Setup.exe';
 
 const RELEASE_CATALOG = {
+  'releases/2.8.0/VoxLocal-Setup.exe': {
+    version: '2.8.0',
+    filename: 'VoxLocal-Setup.exe',
+    sha256: 'd821cf54a3e0a207c548758a9f8c6d1b37fc0ca06abb0f8104faca2419952163',
+    size_bytes: 229073347,
+  },
   'releases/2.7.0/VoxLocal-Setup.exe': {
     version: '2.7.0',
     filename: 'VoxLocal-Setup.exe',
@@ -89,10 +95,10 @@ const RELEASE_CATALOG = {
     size_bytes: 56393405,
   },
   'VoxLocal-Setup.exe': {
-    version: '2.7.0',
+    version: '2.8.0',
     filename: 'VoxLocal-Setup.exe',
-    sha256: 'b2a2cad91c0525829ca9f06e400f5db82735ab582fa526b8b298f93034be7977',
-    size_bytes: 229050886,
+    sha256: 'd821cf54a3e0a207c548758a9f8c6d1b37fc0ca06abb0f8104faca2419952163',
+    size_bytes: 229073347,
   },
 };
 

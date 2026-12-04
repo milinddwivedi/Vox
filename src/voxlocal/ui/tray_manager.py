@@ -50,7 +50,7 @@ class SystemTrayManager:
         self.act_plan.setEnabled(False)
         self.menu.addAction(self.act_plan)
 
-        self.act_upgrade = QAction("⚡ Upgrade to Pro...", self.menu)
+        self.act_upgrade = QAction("Upgrade to Pro...", self.menu)
         self.act_upgrade.triggered.connect(
             lambda: self.controller.request_upgrade_dialog("Upgrade to VOX Pro")
             if hasattr(self.controller, "request_upgrade_dialog")
@@ -333,16 +333,16 @@ class SystemTrayManager:
         days_rem = int(ent.get("trial_days_remaining", 0) or 0)
         if is_pro:
             self.act_plan.setText("Plan: VOX Pro")
-            self.act_upgrade.setText("⚡ Manage Pro Plan...")
+            self.act_upgrade.setText("Manage Pro Plan...")
         elif trial_active:
             self.act_plan.setText(f"Plan: 10-Day Trial ({days_rem}d left)")
-            self.act_upgrade.setText("⚡ Upgrade to Pro...")
+            self.act_upgrade.setText("Upgrade to Pro...")
         elif signed_in:
             self.act_plan.setText("Plan: VOX Free (Trial Ended)")
-            self.act_upgrade.setText("⚡ Upgrade to Pro...")
+            self.act_upgrade.setText("Upgrade to Pro...")
         else:
             self.act_plan.setText("Plan: Guest (Sign in for 10-Day Trial)")
-            self.act_upgrade.setText("⚡ Sign In / Upgrade...")
+            self.act_upgrade.setText("Sign In / Upgrade...")
 
     def show_notification(self, title: str, message: str) -> None:
         if self.tray.isVisible() and self.tray.supportsMessages():

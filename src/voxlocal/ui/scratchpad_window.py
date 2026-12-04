@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QSize, QTimer, Qt
 from PyQt6.QtGui import QAction, QTextCharFormat, QTextListFormat
 from PyQt6.QtWidgets import (
     QApplication,
@@ -22,12 +22,16 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from voxlocal.core.controller import AppController
+from voxlocal.ui.components import VoxFlowLayout
+from voxlocal.ui.icons import get_icon
+from voxlocal.ui.meeting_ui_helpers import VoxFlatComboBox
 from voxlocal.ui.theme import get_dialog_stylesheet, get_theme_tokens, get_theme_stylesheet, get_ui_font
 
 
@@ -81,38 +85,58 @@ class VoxScratchpadWindow(QWidget):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
 
-        # Header Bar
+        # Header Bar (non-overlapping responsive bar down to 500px minimum width)
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(6)
 
-        self.combo_recent = QComboBox()
-        self.combo_recent.setMinimumWidth(200)
+        self.combo_recent = VoxFlatComboBox(self, theme=self._theme, height=32, min_width=130)
+        self.combo_recent.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo_recent.currentIndexChanged.connect(self._on_recent_selected)
-        top.addWidget(self.combo_recent)
+        top.addWidget(self.combo_recent, 1)
 
-        self.btn_new = QPushButton("+ New note")
+        self.btn_new = QPushButton(" New")
         self.btn_new.setObjectName("dawnBtn")
+        self.btn_new.setIconSize(QSize(13, 13))
+        self.btn_new.setFixedHeight(32)
+        self.btn_new.setToolTip("Create new note")
+        self.btn_new.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_new.clicked.connect(self.create_fresh_note)
         top.addWidget(self.btn_new)
 
-        self.btn_pin = QPushButton("Pin")
+        self.btn_pin = QPushButton("")
         self.btn_pin.setCheckable(True)
+        self.btn_pin.setIconSize(QSize(13, 13))
+        self.btn_pin.setFixedSize(32, 32)
+        self.btn_pin.setToolTip("Pin note to top")
+        self.btn_pin.setAccessibleName("Pin note")
+        self.btn_pin.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_pin.clicked.connect(self._on_pin_toggled)
         top.addWidget(self.btn_pin)
 
-        top.addStretch()
-
-        self.btn_dictate = QPushButton("Dictate Here")
+        self.btn_dictate = QPushButton(" Dictate")
         self.btn_dictate.setObjectName("fathomBtn")
+        self.btn_dictate.setIconSize(QSize(13, 13))
+        self.btn_dictate.setFixedHeight(32)
+        self.btn_dictate.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_dictate.clicked.connect(self._toggle_dictation_into_note)
         top.addWidget(self.btn_dictate)
 
-        self.btn_versions = QPushButton("History")
+        self.btn_versions = QPushButton("")
+        self.btn_versions.setIconSize(QSize(14, 14))
+        self.btn_versions.setFixedSize(32, 32)
+        self.btn_versions.setToolTip("Version history")
+        self.btn_versions.setAccessibleName("Version history")
+        self.btn_versions.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_versions.clicked.connect(self._show_versions_dialog)
         top.addWidget(self.btn_versions)
 
         if self.on_open_hub_scratchpad:
-            self.btn_hub = QPushButton("Open in Hub")
+            self.btn_hub = QPushButton("")
+            self.btn_hub.setIconSize(QSize(14, 14))
+            self.btn_hub.setFixedSize(32, 32)
+            self.btn_hub.setToolTip("Open in VOX Hub")
+            self.btn_hub.setAccessibleName("Open in Hub")
+            self.btn_hub.setCursor(Qt.CursorShape.PointingHandCursor)
             self.btn_hub.clicked.connect(self.on_open_hub_scratchpad)
             top.addWidget(self.btn_hub)
 
@@ -121,7 +145,7 @@ class VoxScratchpadWindow(QWidget):
         # Note Title
         self.txt_title = QLineEdit()
         self.txt_title.setPlaceholderText("Note title...")
-        self.txt_title.setFont(get_ui_font(18, 600, serif=True))
+        self.txt_title.setFont(get_ui_font(18, 600))
         self.txt_title.textEdited.connect(lambda: self._mark_dirty())
         root.addWidget(self.txt_title)
 
@@ -169,30 +193,35 @@ class VoxScratchpadWindow(QWidget):
         self.lbl_live_interim.setVisible(False)
         root.addWidget(self.lbl_live_interim)
 
-        # AI Transform / Rewrite Bar
+        # AI Transform / Rewrite Bar (responsive wrapping flow layout — zero horizontal clipping)
         ai_card = QFrame()
         ai_card.setObjectName("voxCard")
         ai_lay = QVBoxLayout(ai_card)
         ai_lay.setContentsMargins(12, 10, 12, 10)
         ai_lay.setSpacing(8)
 
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(6)
-        lbl_ai = QLabel("Transform note:")
-        lbl_ai.setFont(get_ui_font(12, 600))
-        preset_row.addWidget(lbl_ai)
+        lbl_ai = QLabel("AI Transform")
+        lbl_ai.setFont(get_ui_font(11.5, 600))
+        ai_lay.addWidget(lbl_ai)
+
+        preset_wrap = QWidget()
+        preset_wrap.setStyleSheet("background: transparent;")
+        preset_flow = VoxFlowLayout(preset_wrap, margin=0, h_spacing=6, v_spacing=6)
+        self._preset_buttons: list[QPushButton] = []
         for lbl, cmd in [
             ("Polish", "polish"),
             ("Concise", "concise"),
             ("Formal", "formal"),
-            ("Bullet list", "bullet_list"),
+            ("Bullets", "bullet_list"),
             ("Email draft", "email_draft"),
         ]:
             pb = QPushButton(lbl)
+            pb.setFixedHeight(28)
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
             pb.clicked.connect(lambda _c=False, c=cmd: self._apply_transform(c))
-            preset_row.addWidget(pb)
-        preset_row.addStretch()
-        ai_lay.addLayout(preset_row)
+            preset_flow.addWidget(pb)
+            self._preset_buttons.append(pb)
+        ai_lay.addWidget(preset_wrap)
 
         ask_row = QHBoxLayout()
         ask_row.setSpacing(8)
@@ -231,9 +260,29 @@ class VoxScratchpadWindow(QWidget):
 
     def apply_theme(self, theme: str) -> None:
         self._theme = theme or "light"
+        t = get_theme_tokens(self._theme)
         self.setStyleSheet(get_theme_stylesheet(self._theme))
+        if hasattr(self, "combo_recent") and hasattr(self.combo_recent, "set_theme"):
+            self.combo_recent.set_theme(self._theme)
+        if hasattr(self, "btn_new"):
+            self.btn_new.setIcon(get_icon("plus", t["dawn_btn_text"], 13))
+        if hasattr(self, "btn_pin"):
+            self.btn_pin.setIcon(get_icon("pin", t["accent"] if self.btn_pin.isChecked() else t["text_secondary"], 13))
+        if hasattr(self, "btn_dictate"):
+            self.btn_dictate.setIcon(get_icon("mic", t["fathom_btn_text"], 13))
+        if hasattr(self, "btn_versions"):
+            self.btn_versions.setIcon(get_icon("clock", t["text_secondary"], 14))
+        if hasattr(self, "btn_hub"):
+            self.btn_hub.setIcon(get_icon("external_link", t["text_secondary"], 14))
+        for pb in getattr(self, "_preset_buttons", []):
+            pb.setStyleSheet(
+                f"QPushButton {{ background: {t['surface_container']}; color: {t['text_primary']}; "
+                f"border: 1px solid {t['outline_variant']}; border-radius: 14px; padding: 2px 12px; "
+                f"font-size: 12px; font-weight: 500; }} "
+                f"QPushButton:hover {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
+                f"border-color: {t['dawn_btn_border']}; }}"
+            )
         if hasattr(self, "lbl_live_interim"):
-            t = get_theme_tokens(self._theme)
             self.lbl_live_interim.setStyleSheet(
                 f"color: {t['text_muted']}; font-style: italic; font-size: 13px; "
                 f"padding: 4px 10px; background: {t['surface_well']}; border-radius: 6px;"
@@ -266,7 +315,7 @@ class VoxScratchpadWindow(QWidget):
         self.combo_recent.clear()
         sel_idx = 0
         for idx, n in enumerate(notes):
-            prefix = "★ " if n.get("is_pinned") else ""
+            prefix = "[Pinned] " if n.get("is_pinned") else ""
             self.combo_recent.addItem(f"{prefix}{n.get('title', 'Untitled')}", int(n["id"]))
             if select_id is not None and int(n["id"]) == int(select_id):
                 sel_idx = idx
@@ -379,19 +428,23 @@ class VoxScratchpadWindow(QWidget):
 
         combined = " ".join(x for x in (stable.strip(), provisional.strip()) if x).strip()
         if combined and hasattr(self, "lbl_live_interim"):
-            self.lbl_live_interim.setText(f"🎙️ Live: {combined}")
+            self.lbl_live_interim.setText(f"Live: {combined}")
             self.lbl_live_interim.setVisible(True)
         elif hasattr(self, "lbl_live_interim"):
             self.lbl_live_interim.setText("")
             self.lbl_live_interim.setVisible(False)
 
     def _on_dictation_state(self, state: str, _msg: str = "") -> None:
+        t = get_theme_tokens(self._theme)
         if state in ("listening", "speaking") and self._is_window_dictation_target():
-            self.btn_dictate.setText("⏹ Stop Dictating")
+            self.btn_dictate.setIcon(get_icon("stop", t["fathom_btn_text"], 12))
+            self.btn_dictate.setText(" Stop")
         elif state in ("processing", "stopping") and self._is_window_dictation_target():
-            self.btn_dictate.setText("Transcribing...")
+            self.btn_dictate.setIcon(get_icon("mic", t["fathom_btn_text"], 13))
+            self.btn_dictate.setText(" Transcribing...")
         else:
-            self.btn_dictate.setText("Dictate Here")
+            self.btn_dictate.setIcon(get_icon("mic", t["fathom_btn_text"], 13))
+            self.btn_dictate.setText(" Dictate")
             if hasattr(self, "lbl_live_interim"):
                 self.lbl_live_interim.setText("")
                 self.lbl_live_interim.setVisible(False)

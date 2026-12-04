@@ -8,7 +8,7 @@ import urllib.parse
 import webbrowser
 from typing import Any, Optional
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QDialog,
@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from voxlocal.core.logger import get_logger
+from voxlocal.ui.icons import get_icon, get_pixmap
 from voxlocal.ui.theme import (
     create_app_pixmap,
     get_dialog_stylesheet,
@@ -60,12 +61,37 @@ class VoxProUpgradeDialog(QDialog):
         self.tokens = get_theme_tokens(self.current_theme)
 
         self.setWindowTitle("VOX Pro — Unlimited Intelligence")
-        self.setFixedSize(560, 680)
+        self.setMinimumSize(620, 680)
+        self.resize(640, 740)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
 
         self._build_ui()
-        self.setStyleSheet(get_dialog_stylesheet(self.current_theme))
+        t = self.tokens
+        self.setStyleSheet(
+            get_dialog_stylesheet(self.current_theme)
+            + f"""
+            QFrame#proAccountCard, QFrame#proReasonCard, QFrame#proSyncCard {{
+                background-color: {t['surface_container']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 12px;
+            }}
+            QFrame#proFeaturesCard, QFrame#proMonthlyCard {{
+                background-color: {t['surface']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 14px;
+            }}
+            QFrame#proAnnualCard {{
+                background-color: {t['surface']};
+                border: 2px solid {t['accent']};
+                border-radius: 14px;
+            }}
+            QLabel {{
+                border: none;
+                background: transparent;
+            }}
+            """
+        )
 
         if hasattr(self.controller, "entitlement_changed"):
             try:
@@ -79,36 +105,38 @@ class VoxProUpgradeDialog(QDialog):
                 pass
 
     def _build_ui(self) -> None:
+        t = self.tokens
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 28, 28, 24)
-        layout.setSpacing(16)
+        layout.setContentsMargins(26, 22, 26, 18)
+        layout.setSpacing(12)
 
         # Header with Logo & Eyebrow Badge
         header_row = QHBoxLayout()
         header_row.setSpacing(14)
 
         logo_lbl = QLabel()
-        logo_pix = create_app_pixmap(state="idle", size=54, theme=self.current_theme)
+        logo_pix = create_app_pixmap(state="idle", size=48, theme=self.current_theme)
         logo_lbl.setPixmap(logo_pix)
-        logo_lbl.setFixedSize(54, 54)
+        logo_lbl.setFixedSize(48, 48)
         header_row.addWidget(logo_lbl)
 
         header_text_lay = QVBoxLayout()
-        header_text_lay.setSpacing(2)
+        header_text_lay.setSpacing(3)
 
         badge_row = QHBoxLayout()
         badge_lbl = QLabel("VOX PRO · UNLIMITED INTELLIGENCE")
         badge_lbl.setStyleSheet(
-            f"background: {self.tokens['accent_dawn']}; color: {self.tokens['accent_dawn_text']}; "
-            f"font-size: 11px; font-weight: 700; letter-spacing: 0.8px; padding: 2px 8px; border-radius: 999px;"
+            f"background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
+            f"font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px; "
+            f"padding: 2px 10px; border-radius: 10px; min-height: 20px;"
         )
         badge_row.addWidget(badge_lbl)
         badge_row.addStretch()
         header_text_lay.addLayout(badge_row)
 
         headline_lbl = QLabel("Upgrade to VOX Pro")
-        headline_lbl.setFont(get_ui_font(size_px=22, weight=700))
-        headline_lbl.setStyleSheet(f"color: {self.tokens['text_primary']};")
+        headline_lbl.setFont(get_ui_font(size_px=21, weight=600))
+        headline_lbl.setStyleSheet(f"color: {t['text_primary']};")
         header_text_lay.addWidget(headline_lbl)
 
         header_row.addLayout(header_text_lay)
@@ -117,28 +145,30 @@ class VoxProUpgradeDialog(QDialog):
 
         # User Account Context Card
         self.account_box = QFrame()
-        self.account_box.setObjectName("voxWellCard")
+        self.account_box.setObjectName("proAccountCard")
         self.account_lay = QHBoxLayout(self.account_box)
         self.account_lay.setContentsMargins(14, 10, 14, 10)
         self.account_lay.setSpacing(10)
 
-        self.lbl_user_icon = QLabel("👤")
-        self.lbl_user_icon.setFont(get_ui_font(size_px=14, weight=700))
+        self.lbl_user_icon = QLabel()
+        self.lbl_user_icon.setFixedSize(28, 28)
+        self.lbl_user_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.account_lay.addWidget(self.lbl_user_icon)
 
         self.lbl_user_info = QLabel("")
-        self.lbl_user_info.setFont(get_ui_font(size_px=12, weight=600))
+        self.lbl_user_info.setFont(get_ui_font(size_px=12, weight=500))
         self.lbl_user_info.setWordWrap(True)
         self.account_lay.addWidget(self.lbl_user_info, 1)
 
         self.btn_account_action = QPushButton("Sign In")
-        self.btn_account_action.setObjectName("calDawnBtn")
+        self.btn_account_action.setObjectName("dawnBtn")
+        self.btn_account_action.setFixedHeight(32)
         self.btn_account_action.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_account_action.clicked.connect(self._on_account_action_clicked)
         self.account_lay.addWidget(self.btn_account_action)
 
         self.btn_paste_auth = QPushButton("Paste URL")
-        self.btn_paste_auth.setObjectName("calMiniBtn")
+        self.btn_paste_auth.setFixedHeight(32)
         self.btn_paste_auth.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_paste_auth.setToolTip("Paste browser authorization redirect URL if not redirected automatically")
         self.btn_paste_auth.clicked.connect(self._on_paste_auth_clicked)
@@ -150,57 +180,64 @@ class VoxProUpgradeDialog(QDialog):
         # Trigger Context / Notification Box
         if self.reason_text:
             reason_box = QFrame()
-            reason_box.setObjectName("voxWellCard")
+            reason_box.setObjectName("proReasonCard")
             reason_lay = QHBoxLayout(reason_box)
-            reason_lay.setContentsMargins(12, 10, 12, 10)
+            reason_lay.setContentsMargins(14, 9, 14, 9)
             reason_lay.setSpacing(10)
 
-            sparkle_lbl = QLabel("✦")
-            sparkle_lbl.setFont(get_ui_font(size_px=14, weight=700))
-            sparkle_lbl.setStyleSheet(f"color: {self.tokens['accent_purple']};")
-            reason_lay.addWidget(sparkle_lbl)
+            sparkle_lbl = QLabel()
+            sparkle_lbl.setFixedSize(18, 18)
+            sparkle_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            sparkle_lbl.setPixmap(get_pixmap("sparkles", t["accent"], 15))
+            reason_lay.addWidget(sparkle_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
             self.reason_lbl = QLabel(self.reason_text)
-            self.reason_lbl.setFont(get_ui_font(size_px=12, weight=550))
-            self.reason_lbl.setStyleSheet(f"color: {self.tokens['text_secondary']};")
+            self.reason_lbl.setFont(get_ui_font(size_px=12, weight=500))
+            self.reason_lbl.setStyleSheet(f"color: {t['text_secondary']};")
             self.reason_lbl.setWordWrap(True)
             reason_lay.addWidget(self.reason_lbl, 1)
 
             layout.addWidget(reason_box)
 
-        # Feature Highlights Matrix
+        # Feature Highlights Matrix (crisp vector icons, generous row breathing room)
         feats_frame = QFrame()
-        feats_frame.setObjectName("voxCard")
+        feats_frame.setObjectName("proFeaturesCard")
         feats_lay = QVBoxLayout(feats_frame)
         feats_lay.setContentsMargins(16, 14, 16, 14)
-        feats_lay.setSpacing(8)
+        feats_lay.setSpacing(10)
 
         features = [
-            ("✨", "Unlimited AI Meeting Summaries", "Executive MoM, decisions, action items, risks & follow-ups after your 10-day trial"),
-            ("🧠", "Unlimited Ask VOX Intelligence", "Cross-meeting conversational Q&A with timestamp-grounded citations"),
-            ("⚡", "Unlimited Voice Typing (Always Free)", "Fast offline dictation stays free forever across every signed-in & guest account"),
-            ("🎙️", "Unlimited Meeting Transcription (Always Free)", "Dual-track mic + system audio recording and transcripts remain free forever"),
-            ("🔒", "100% Local PC Privacy", "Zero audio uploads to cloud servers — runs offline on your machine"),
+            ("sparkles", "Unlimited AI Meeting Summaries", "Executive MoM, decisions, action items, risks & follow-ups after your 10-day trial"),
+            ("brain", "Unlimited Ask VOX Intelligence", "Cross-meeting conversational Q&A with grounded citations"),
+            ("bolt", "Unlimited Voice Typing (Always Free)", "Fast offline dictation stays free forever on every account"),
+            ("mic", "Unlimited Meeting Transcription (Always Free)", "Dual-track mic + system audio recording and transcripts remain free forever"),
+            ("lock", "100% Local PC Privacy", "Zero audio uploads to cloud servers — runs offline on your machine"),
         ]
 
-        for icon, title, desc in features:
+        for icon_name, title, desc in features:
             f_row = QHBoxLayout()
-            f_row.setSpacing(10)
+            f_row.setSpacing(12)
 
-            ic_lbl = QLabel(icon)
-            ic_lbl.setFixedWidth(20)
-            f_row.addWidget(ic_lbl)
+            ic_lbl = QLabel()
+            ic_lbl.setFixedSize(28, 28)
+            ic_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ic_lbl.setPixmap(get_pixmap(icon_name, t["accent_dawn_text"], 14))
+            ic_lbl.setStyleSheet(
+                f"background-color: {t['accent_dawn']}; border-radius: 14px; border: none;"
+            )
+            f_row.addWidget(ic_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
             tx_lay = QVBoxLayout()
             tx_lay.setSpacing(1)
             t_lbl = QLabel(title)
-            t_lbl.setFont(get_ui_font(size_px=12, weight=700))
-            t_lbl.setStyleSheet(f"color: {self.tokens['text_primary']};")
+            t_lbl.setFont(get_ui_font(size_px=12.5, weight=600))
+            t_lbl.setStyleSheet(f"color: {t['text_primary']};")
             tx_lay.addWidget(t_lbl)
 
             d_lbl = QLabel(desc)
-            d_lbl.setFont(get_ui_font(size_px=11, weight=400))
-            d_lbl.setStyleSheet(f"color: {self.tokens['text_muted']};")
+            d_lbl.setFont(get_ui_font(size_px=11.5, weight=400))
+            d_lbl.setStyleSheet(f"color: {t['text_muted']};")
+            d_lbl.setWordWrap(True)
             tx_lay.addWidget(d_lbl)
 
             f_row.addLayout(tx_lay, 1)
@@ -210,118 +247,118 @@ class VoxProUpgradeDialog(QDialog):
 
         # Plan Cards Side-by-Side (Monthly & Annual)
         plans_row = QHBoxLayout()
-        plans_row.setSpacing(12)
+        plans_row.setSpacing(14)
 
         # Monthly Card
         self.card_monthly = QFrame()
-        self.card_monthly.setObjectName("voxWellCard")
+        self.card_monthly.setObjectName("proMonthlyCard")
         m_lay = QVBoxLayout(self.card_monthly)
-        m_lay.setContentsMargins(14, 14, 14, 14)
+        m_lay.setContentsMargins(16, 14, 16, 14)
         m_lay.setSpacing(6)
 
         m_head = QLabel("VOX Pro Monthly")
-        m_head.setFont(get_ui_font(size_px=13, weight=700))
+        m_head.setFont(get_ui_font(size_px=13.5, weight=600))
         m_lay.addWidget(m_head)
 
         m_price = QLabel("₹199")
-        m_price.setFont(get_ui_font(size_px=22, weight=800))
-        m_price.setStyleSheet(f"color: {self.tokens['accent_fathom']};")
+        m_price.setFont(get_ui_font(size_px=24, weight=700))
+        m_price.setStyleSheet(f"color: {t['accent']};")
         m_sub = QLabel("per month, cancel anytime")
-        m_sub.setFont(get_ui_font(size_px=11, weight=500))
-        m_sub.setStyleSheet(f"color: {self.tokens['text_muted']};")
+        m_sub.setFont(get_ui_font(size_px=11.5, weight=400))
+        m_sub.setStyleSheet(f"color: {t['text_muted']};")
         m_lay.addWidget(m_price)
         m_lay.addWidget(m_sub)
+        m_lay.addSpacing(4)
 
         self.btn_pay_monthly = QPushButton("Upgrade Monthly →")
+        self.btn_pay_monthly.setFixedHeight(36)
         self.btn_pay_monthly.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_pay_monthly.setObjectName("dawnBtn")
         self.btn_pay_monthly.clicked.connect(self._open_monthly_checkout)
         m_lay.addWidget(self.btn_pay_monthly)
-        plans_row.addWidget(self.card_monthly)
+        plans_row.addWidget(self.card_monthly, 1)
 
-        # Annual Card (Featured)
+        # Annual Card (Featured — scoped #proAnnualCard so border NEVER leaks to labels!)
         self.card_annual = QFrame()
-        self.card_annual.setObjectName("voxCard")
-        self.card_annual.setStyleSheet(f"border: 2px solid {self.tokens['accent_fathom']};")
+        self.card_annual.setObjectName("proAnnualCard")
         a_lay = QVBoxLayout(self.card_annual)
-        a_lay.setContentsMargins(14, 14, 14, 14)
+        a_lay.setContentsMargins(16, 14, 16, 14)
         a_lay.setSpacing(6)
 
         a_top = QHBoxLayout()
+        a_top.setSpacing(8)
         a_head = QLabel("VOX Pro Annual")
-        a_head.setFont(get_ui_font(size_px=13, weight=700))
+        a_head.setFont(get_ui_font(size_px=13.5, weight=600))
         a_top.addWidget(a_head)
+        a_top.addStretch()
         a_badge = QLabel("SAVE 33%")
         a_badge.setStyleSheet(
-            "background: #10B981; color: #FFFFFF; font-size: 10px; font-weight: 800; "
-            "padding: 2px 6px; border-radius: 999px;"
+            "background: #059669; color: #FFFFFF; font-size: 10px; font-weight: 700; "
+            "padding: 2px 8px; border-radius: 9px; min-height: 18px;"
         )
         a_top.addWidget(a_badge)
         a_lay.addLayout(a_top)
 
         a_price = QLabel("₹1,599")
-        a_price.setFont(get_ui_font(size_px=22, weight=800))
-        a_price.setStyleSheet(f"color: {self.tokens['accent_fathom']};")
+        a_price.setFont(get_ui_font(size_px=24, weight=700))
+        a_price.setStyleSheet(f"color: {t['accent']};")
         a_sub = QLabel("per year (~₹133/month)")
-        a_sub.setFont(get_ui_font(size_px=11, weight=500))
-        a_sub.setStyleSheet(f"color: {self.tokens['text_muted']};")
+        a_sub.setFont(get_ui_font(size_px=11.5, weight=400))
+        a_sub.setStyleSheet(f"color: {t['text_muted']};")
         a_lay.addWidget(a_price)
         a_lay.addWidget(a_sub)
+        a_lay.addSpacing(4)
 
-        self.btn_pay_annual = QPushButton("Upgrade Annual (Best Value) →")
+        self.btn_pay_annual = QPushButton("Upgrade Annual →")
+        self.btn_pay_annual.setFixedHeight(36)
         self.btn_pay_annual.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_pay_annual.setObjectName("primaryBtn")
         self.btn_pay_annual.clicked.connect(self._open_yearly_checkout)
         a_lay.addWidget(self.btn_pay_annual)
-        plans_row.addWidget(self.card_annual)
+        plans_row.addWidget(self.card_annual, 1)
 
         layout.addLayout(plans_row)
 
-        # Automatic Cloud Activation Card (Manual backdoor completely eliminated)
+        # Automatic Cloud Activation Card
         sync_box = QFrame()
-        sync_box.setObjectName("voxWellCard")
-        sync_lay = QVBoxLayout(sync_box)
-        sync_lay.setContentsMargins(14, 12, 14, 12)
-        sync_lay.setSpacing(8)
+        sync_box.setObjectName("proSyncCard")
+        sync_lay = QHBoxLayout(sync_box)
+        sync_lay.setContentsMargins(14, 10, 14, 10)
+        sync_lay.setSpacing(12)
 
-        sync_title_row = QHBoxLayout()
-        sync_title_row.setSpacing(8)
-        sync_icon = QLabel("⚡")
-        sync_title_row.addWidget(sync_icon)
+        sync_icon = QLabel()
+        sync_icon.setFixedSize(22, 22)
+        sync_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sync_icon.setPixmap(get_pixmap("bolt", t["accent"], 15))
+        sync_lay.addWidget(sync_icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        sync_txt_col = QVBoxLayout()
+        sync_txt_col.setSpacing(2)
         sync_title = QLabel("Automatic Cloud Activation")
-        sync_title.setFont(get_ui_font(size_px=12, weight=700))
-        sync_title.setStyleSheet(f"color: {self.tokens['text_primary']};")
-        sync_title_row.addWidget(sync_title)
-        sync_title_row.addStretch()
-        sync_lay.addLayout(sync_title_row)
+        sync_title.setFont(get_ui_font(size_px=12, weight=600))
+        sync_title.setStyleSheet(f"color: {t['text_primary']};")
+        sync_txt_col.addWidget(sync_title)
 
-        sync_desc = QLabel(
-            "After completing payment in your browser, VOX automatically activates your Pro subscription. "
-            "If you already completed checkout, click Refresh to synchronize immediately."
-        )
+        sync_desc = QLabel("Activates automatically after checkout. Already paid? Refresh to sync immediately.")
         sync_desc.setFont(get_ui_font(size_px=11, weight=400))
-        sync_desc.setStyleSheet(f"color: {self.tokens['text_secondary']};")
+        sync_desc.setStyleSheet(f"color: {t['text_secondary']};")
         sync_desc.setWordWrap(True)
-        sync_lay.addWidget(sync_desc)
-
-        sync_action_row = QHBoxLayout()
-        sync_action_row.setSpacing(10)
-
-        self.btn_sync = QPushButton("🔄 Refresh / Check Status")
-        self.btn_sync.setObjectName("secondaryBtn")
-        self.btn_sync.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_sync.clicked.connect(self._on_sync_clicked)
-        sync_action_row.addWidget(self.btn_sync)
-        sync_action_row.addStretch()
-
-        sync_lay.addLayout(sync_action_row)
+        sync_txt_col.addWidget(sync_desc)
 
         self.lbl_act_status = QLabel("")
         self.lbl_act_status.setFont(get_ui_font(size_px=11, weight=600))
         self.lbl_act_status.setVisible(False)
         self.lbl_act_status.setWordWrap(True)
-        sync_lay.addWidget(self.lbl_act_status)
+        sync_txt_col.addWidget(self.lbl_act_status)
+        sync_lay.addLayout(sync_txt_col, 1)
+
+        self.btn_sync = QPushButton(" Refresh Status")
+        self.btn_sync.setIcon(get_icon("refresh", t["text_secondary"], 13))
+        self.btn_sync.setIconSize(QSize(13, 13))
+        self.btn_sync.setFixedHeight(32)
+        self.btn_sync.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sync.clicked.connect(self._on_sync_clicked)
+        sync_lay.addWidget(self.btn_sync, 0, Qt.AlignmentFlag.AlignVCenter)
 
         layout.addWidget(sync_box)
 
@@ -331,6 +368,7 @@ class VoxProUpgradeDialog(QDialog):
 
         self.btn_close = QPushButton("Maybe Later")
         self.btn_close.setObjectName("ghostBtn")
+        self.btn_close.setFixedHeight(32)
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_close.clicked.connect(self.reject)
         footer_row.addWidget(self.btn_close)
@@ -352,33 +390,43 @@ class VoxProUpgradeDialog(QDialog):
         name = status.get("name") or "User"
         is_pro = bool(status.get("is_pro", False))
         plan_name = status.get("plan_name", "VOX Free")
+        t = self.tokens
 
         if is_signed_in:
             if is_pro:
-                self.lbl_user_icon.setText("👑")
+                self.lbl_user_icon.setPixmap(get_pixmap("crown", t["status_success"], 15))
+                self.lbl_user_icon.setStyleSheet(
+                    f"background-color: {t['status_success_bg']}; border-radius: 14px; border: none;"
+                )
                 self.lbl_user_info.setText(
                     f"<b>{name}</b> ({email})<br>"
-                    f"<span style='color: #10b981; font-weight: 700;'>● {plan_name} Active — Unlimited Access</span>"
+                    f"<span style='color: {t['status_success_text']}; font-weight: 600;'>{plan_name} Active — Unlimited Access</span>"
                 )
                 self.btn_account_action.setText("Switch Account")
                 self.btn_account_action.setEnabled(True)
                 if hasattr(self, "btn_paste_auth"):
                     self.btn_paste_auth.setVisible(False)
             else:
-                self.lbl_user_icon.setText("👤")
+                self.lbl_user_icon.setPixmap(get_pixmap("user", t["accent_dawn_text"], 15))
+                self.lbl_user_icon.setStyleSheet(
+                    f"background-color: {t['accent_dawn']}; border-radius: 14px; border: none;"
+                )
                 self.lbl_user_info.setText(
                     f"<b>{name}</b> ({email})<br>"
-                    f"<span style='color: #94a3b8;'>Current Plan: {plan_name} • Account linked</span>"
+                    f"<span style='color: {t['text_muted']};'>Current Plan: {plan_name} · Account linked</span>"
                 )
                 self.btn_account_action.setText("Switch Account")
                 self.btn_account_action.setEnabled(True)
                 if hasattr(self, "btn_paste_auth"):
                     self.btn_paste_auth.setVisible(False)
         else:
-            self.lbl_user_icon.setText("⚠️")
+            self.lbl_user_icon.setPixmap(get_pixmap("alert", t["status_warning"], 15))
+            self.lbl_user_icon.setStyleSheet(
+                f"background-color: {t['status_warning_bg']}; border-radius: 14px; border: none;"
+            )
             self.lbl_user_info.setText(
                 "<b>Guest Session (Not Signed In)</b><br>"
-                "<span style='color: #f59e0b;'>Please sign in with Google so your subscription is linked to your account.</span>"
+                f"<span style='color: {t['status_warning_text']};'>Sign in with Google so your subscription links to your account.</span>"
             )
             self.btn_account_action.setText("Sign In with Google")
             self.btn_account_action.setEnabled(True)
@@ -416,12 +464,12 @@ class VoxProUpgradeDialog(QDialog):
         if not isinstance(status, dict):
             status = {}
         if not status.get("signed_in"):
-            self._show_status("⚠️ Please sign in with Google first so your VOX Pro subscription is securely linked to your account.", is_error=True)
+            self._show_status("Please sign in with Google first so your VOX Pro subscription is securely linked to your account.", is_error=True)
             self._on_account_action_clicked()
             return
 
         if status.get("is_pro"):
-            self._show_status("🎉 You already have VOX Pro active! All features are unlocked.", is_error=False)
+            self._show_status("You already have VOX Pro active! All features are unlocked.", is_error=False)
             return
 
         now = time.monotonic()
@@ -469,7 +517,7 @@ class VoxProUpgradeDialog(QDialog):
         if ent and hasattr(ent, "get_state"):
             state = ent.get_state()
             if getattr(state, "is_pro", False):
-                self._show_status("🎉 VOX Pro is active! Enjoy unlimited intelligence.", is_error=False)
+                self._show_status("VOX Pro is active! Enjoy unlimited intelligence.", is_error=False)
                 eff = ent.get_effective_entitlement() if hasattr(ent, "get_effective_entitlement") else {"is_pro": True}
                 if not isinstance(eff, dict):
                     eff = {"is_pro": True}
@@ -489,7 +537,7 @@ class VoxProUpgradeDialog(QDialog):
 
             # Re-check state if updated synchronously
             if ent and hasattr(ent, "get_state") and getattr(ent.get_state(), "is_pro", False):
-                self._show_status("🎉 VOX Pro is active! Enjoy unlimited intelligence.", is_error=False)
+                self._show_status("VOX Pro is active! Enjoy unlimited intelligence.", is_error=False)
                 eff = ent.get_effective_entitlement() if hasattr(ent, "get_effective_entitlement") else {"is_pro": True}
                 if not isinstance(eff, dict):
                     eff = {"is_pro": True}
@@ -512,7 +560,7 @@ class VoxProUpgradeDialog(QDialog):
     def _on_entitlement_changed(self, ent_dict: dict) -> None:
         """Handle incoming entitlement update from background cloud sync."""
         if ent_dict and ent_dict.get("is_pro"):
-            self._show_status("🎉 VOX Pro is active! Enjoy unlimited intelligence.", is_error=False)
+            self._show_status("VOX Pro is active! Enjoy unlimited intelligence.", is_error=False)
             self.upgraded.emit(ent_dict)
             if hasattr(self, "btn_sync"):
                 self.btn_sync.setEnabled(False)

@@ -122,22 +122,22 @@ class VoxNotetakerDrawer(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 14)
+        root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
 
         # ---------------------------------------------------------------------
-        # 1. Top Window Controls Bar: [ < ] [ Live | Prep | Workspace ] ... [ Pin ] [ Share ] [ 🔗 ] [ — ] [ □ ] [ ✕ ]
+        # 1. Top Window Controls Bar: [ < ] [ Live | Prep | Workspace ] ... [Pin][Share][More][Link][—][□][x]
         # ---------------------------------------------------------------------
         top_bar = QHBoxLayout()
-        top_bar.setSpacing(6)
+        top_bar.setSpacing(3)
 
         self.btn_back = QPushButton("")
         self.btn_back.setObjectName("drawerBackBtn")
         self.btn_back.setToolTip("Dock back to floating bar")
         self.btn_back.setAccessibleName("Back to floating bar")
         self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_back.setFixedSize(28, 28)
-        self.btn_back.setIconSize(QSize(15, 15))
+        self.btn_back.setFixedSize(24, 24)
+        self.btn_back.setIconSize(QSize(13, 13))
         self.btn_back.clicked.connect(self.hide)
         top_bar.addWidget(self.btn_back)
 
@@ -147,55 +147,61 @@ class VoxNotetakerDrawer(QWidget):
             mb.setObjectName("drawerModeBtn")
             mb.setCheckable(True)
             mb.setFixedHeight(26)
+            mb.setMinimumWidth(82 if m_key == "workspace" else 44)
             mb.setCursor(Qt.CursorShape.PointingHandCursor)
             mb.clicked.connect(lambda _c=False, mk=m_key: self.select_dynamic_mode(mk))
             top_bar.addWidget(mb)
             self._mode_buttons[m_key] = mb
 
-        top_bar.addStretch()
+        top_bar.addStretch(1)
 
-        self.btn_pin_top = QPushButton("Pin")
-        self.btn_pin_top.setObjectName("drawerShareBtn")
+        self.btn_pin_top = QPushButton("")
+        self.btn_pin_top.setObjectName("drawerIconBtn")
         self.btn_pin_top.setCheckable(True)
-        self.btn_pin_top.setFixedHeight(26)
+        self.btn_pin_top.setFixedSize(24, 24)
+        self.btn_pin_top.setIconSize(QSize(12, 12))
         self.btn_pin_top.setToolTip("Keep drawer pinned above other windows")
         self.btn_pin_top.setAccessibleName("Pin drawer on top")
         self.btn_pin_top.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_pin_top.clicked.connect(self._toggle_pin_on_top)
         top_bar.addWidget(self.btn_pin_top)
 
+        self.btn_share = QPushButton("")
+        self.btn_share.setObjectName("drawerIconBtn")
+        self.btn_share.setFixedSize(24, 24)
+        self.btn_share.setIconSize(QSize(12, 12))
+        self.btn_share.setToolTip("Share meeting summary")
+        self.btn_share.setAccessibleName("Share meeting summary")
+        self.btn_share.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_share.clicked.connect(self._on_share_clicked)
+        top_bar.addWidget(self.btn_share)
+
         self.btn_more = QPushButton("")
         self.btn_more.setObjectName("drawerIconBtn")
         self.btn_more.setToolTip("More meeting options & export")
         self.btn_more.setAccessibleName("More meeting options")
-        self.btn_more.setFixedSize(28, 28)
-        self.btn_more.setIconSize(QSize(15, 15))
+        self.btn_more.setFixedSize(24, 24)
+        self.btn_more.setIconSize(QSize(13, 13))
         self.btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_more.clicked.connect(self._on_more_clicked)
         top_bar.addWidget(self.btn_more)
-
-        self.btn_share = QPushButton("Share")
-        self.btn_share.setObjectName("drawerShareBtn")
-        self.btn_share.setFixedHeight(28)
-        self.btn_share.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_share.clicked.connect(self._on_share_clicked)
-        top_bar.addWidget(self.btn_share)
 
         self.btn_copy_link = QPushButton("")
         self.btn_copy_link.setObjectName("drawerIconBtn")
         self.btn_copy_link.setToolTip("Copy meeting transcript")
         self.btn_copy_link.setAccessibleName("Copy meeting transcript")
-        self.btn_copy_link.setFixedSize(28, 28)
-        self.btn_copy_link.setIconSize(QSize(14, 14))
+        self.btn_copy_link.setFixedSize(24, 24)
+        self.btn_copy_link.setIconSize(QSize(12, 12))
         self.btn_copy_link.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy_link.clicked.connect(self._copy_meeting_transcript)
         top_bar.addWidget(self.btn_copy_link)
 
-        self.btn_min = QPushButton("—")
+        self.btn_min = QPushButton("")
         self.btn_min.setObjectName("drawerIconBtn")
         self.btn_min.setToolTip("Minimize drawer")
         self.btn_min.setAccessibleName("Minimize drawer")
         self.btn_min.setFixedSize(24, 24)
+        self.btn_min.setIconSize(QSize(12, 12))
         self.btn_min.clicked.connect(self.showMinimized)
         top_bar.addWidget(self.btn_min)
 
@@ -512,8 +518,9 @@ class VoxNotetakerDrawer(QWidget):
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
 
-        self.btn_universal_stop = QPushButton("■ Stop")
+        self.btn_universal_stop = QPushButton(" Stop")
         self.btn_universal_stop.setObjectName("universalStopBtn")
+        self.btn_universal_stop.setIconSize(QSize(12, 12))
         self.btn_universal_stop.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_universal_stop.setFixedHeight(36)
         self.btn_universal_stop.clicked.connect(self._on_universal_stop_clicked)
@@ -559,8 +566,9 @@ class VoxNotetakerDrawer(QWidget):
 
         prep_btns = QHBoxLayout()
         prep_btns.setSpacing(8)
-        self.btn_prep_join = QPushButton("▶ Join & Start Notes")
+        self.btn_prep_join = QPushButton(" Join && Start Notes")
         self.btn_prep_join.setObjectName("universalStopBtn")
+        self.btn_prep_join.setIconSize(QSize(12, 12))
         self.btn_prep_join.setFixedHeight(34)
         self.btn_prep_join.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_prep_join.clicked.connect(self._on_prep_join_clicked)
@@ -589,16 +597,17 @@ class VoxNotetakerDrawer(QWidget):
 
         ws_actions = QHBoxLayout()
         ws_actions.setSpacing(8)
-        self.btn_ws_start_rec = QPushButton("▶ Start Notetaker")
+        self.btn_ws_start_rec = QPushButton(" Start Notetaker")
         self.btn_ws_start_rec.setObjectName("universalStopBtn")
-        self.btn_ws_start_rec.setFixedHeight(32)
+        self.btn_ws_start_rec.setIconSize(QSize(13, 13))
+        self.btn_ws_start_rec.setFixedHeight(34)
         self.btn_ws_start_rec.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ws_start_rec.clicked.connect(self._start_adhoc_notetaker)
         ws_actions.addWidget(self.btn_ws_start_rec)
 
         self.btn_ws_open_studio = QPushButton("Open Full Studio")
         self.btn_ws_open_studio.setObjectName("quickChipBtn")
-        self.btn_ws_open_studio.setFixedHeight(32)
+        self.btn_ws_open_studio.setFixedHeight(34)
         self.btn_ws_open_studio.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ws_open_studio.clicked.connect(self._open_current_in_studio)
         ws_actions.addWidget(self.btn_ws_open_studio)
@@ -644,17 +653,21 @@ class VoxNotetakerDrawer(QWidget):
 
         self.workspace_actions_list = QListWidget()
         self.workspace_actions_list.setObjectName("drawerWorkspaceList")
-        self.workspace_actions_list.setMaximumHeight(140)
+        self.workspace_actions_list.setWordWrap(True)
+        self.workspace_actions_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.workspace_actions_list.setMaximumHeight(150)
         self.workspace_actions_list.itemChanged.connect(self._on_workspace_action_toggled)
         ws_lay.addWidget(self.workspace_actions_list)
 
-        lbl_recent_mtgs = QLabel("Recent Meetings (Click to open)")
+        lbl_recent_mtgs = QLabel("Recent Meetings")
         lbl_recent_mtgs.setObjectName("txStatsLabel")
         lbl_recent_mtgs.setFont(get_ui_font(11.5, 700))
         ws_lay.addWidget(lbl_recent_mtgs)
 
         self.workspace_recent_list = QListWidget()
         self.workspace_recent_list.setObjectName("drawerWorkspaceList")
+        self.workspace_recent_list.setWordWrap(True)
+        self.workspace_recent_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.workspace_recent_list.itemClicked.connect(self._on_workspace_recent_clicked)
         ws_lay.addWidget(self.workspace_recent_list, 1)
 
@@ -719,7 +732,10 @@ class VoxNotetakerDrawer(QWidget):
         if was_visible:
             self.show()
             self.raise_()
-        self.btn_pin_top.setText("Pinned" if self._is_pinned_on_top else "Pin")
+        self.btn_pin_top.setToolTip(
+            "Pinned above other windows (click to unpin)" if self._is_pinned_on_top else "Keep drawer pinned above other windows"
+        )
+        self._refresh_drawer_icons()
 
     def _toggle_drawer_notes_dictation(self) -> None:
         if not self.controller:
@@ -1339,32 +1355,35 @@ class VoxNotetakerDrawer(QWidget):
         if s == "recording":
             self.lbl_tele_status.setText("● Recording Audio")
             self.lbl_tele_status.setStyleSheet(
-                f"color: {t['status_success_text']}; font-weight: 600; font-size: 11px;"
+                f"color: {t['status_success_text']}; font-weight: 600; font-size: 11px; background: transparent;"
             )
-            self.btn_universal_stop.setText("■ Stop")
+            self.btn_universal_stop.setIcon(get_icon("stop", t["status_success_text"], 11))
+            self.btn_universal_stop.setText(" Stop")
             self.btn_universal_stop.setStyleSheet(
                 f"QPushButton#universalStopBtn {{ background: {t['surface']}; color: {t['status_success_text']}; "
                 f"border: 1.5px solid {t['status_success']}; border-radius: 18px; padding: 4px 16px; font-weight: 700; font-size: 12px; }}"
             )
         elif s == "paused":
-            self.lbl_tele_status.setText("⏸ Paused")
+            self.lbl_tele_status.setText("Paused")
             self.lbl_tele_status.setStyleSheet(
-                f"color: {t['status_warning_text']}; font-weight: 600; font-size: 11px;"
+                f"color: {t['status_warning_text']}; font-weight: 600; font-size: 11px; background: transparent;"
             )
-            self.btn_universal_stop.setText("◉ Resume")
+            self.btn_universal_stop.setIcon(get_icon("play", t["status_warning_text"], 11))
+            self.btn_universal_stop.setText(" Resume")
             self.btn_universal_stop.setStyleSheet(
                 f"QPushButton#universalStopBtn {{ background: {t['surface']}; color: {t['status_warning_text']}; "
                 f"border: 1.5px solid {t['status_warning']}; border-radius: 18px; padding: 4px 16px; font-weight: 700; font-size: 12px; }}"
             )
         else:
-            self.lbl_tele_status.setText("● Finalized")
+            self.lbl_tele_status.setText("Finalized")
             self.lbl_tele_status.setStyleSheet(
-                f"color: {t['text_muted']}; font-weight: 600; font-size: 11px;"
+                f"color: {t['text_muted']}; font-weight: 600; font-size: 11px; background: transparent;"
             )
-            self.btn_universal_stop.setText("▶ Start Notetaker")
+            self.btn_universal_stop.setIcon(get_icon("record", t["primary_btn_text"], 12))
+            self.btn_universal_stop.setText(" Start Notetaker")
             self.btn_universal_stop.setStyleSheet(
-                f"QPushButton#universalStopBtn {{ background: {t['status_success']}; color: {t['primary_btn_text']}; "
-                f"border: none; border-radius: 18px; padding: 4px 16px; font-weight: 700; font-size: 12px; }}"
+                f"QPushButton#universalStopBtn {{ background: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; "
+                f"border: none; border-radius: 18px; padding: 4px 16px; font-weight: 600; font-size: 12px; }}"
             )
 
     def _on_universal_stop_clicked(self) -> None:
@@ -1765,16 +1784,27 @@ class VoxNotetakerDrawer(QWidget):
         muted = t.get("text_muted", "#5F6368")
         accent = t.get("accent_fathom", "#1967D2")
         if hasattr(self, "btn_back"):
-            self.btn_back.setIcon(get_icon("chevron_left", muted, size=15))
+            self.btn_back.setIcon(get_icon("chevron_left", muted, size=14))
+        if hasattr(self, "btn_pin_top"):
+            pinned = bool(getattr(self, "_is_pinned_on_top", False))
+            self.btn_pin_top.setIcon(get_icon("pin", accent if pinned else muted, size=13, filled=pinned))
+        if hasattr(self, "btn_share"):
+            self.btn_share.setIcon(get_icon("share", muted, size=13))
         if hasattr(self, "btn_more"):
-            self.btn_more.setIcon(get_icon("more_horiz", muted, size=15))
+            self.btn_more.setIcon(get_icon("more_horiz", muted, size=14))
         if hasattr(self, "btn_copy_link"):
-            self.btn_copy_link.setIcon(get_icon("link", muted, size=14))
+            self.btn_copy_link.setIcon(get_icon("link", muted, size=13))
+        if hasattr(self, "btn_min"):
+            self.btn_min.setIcon(get_icon("minus", muted, size=12))
         if hasattr(self, "btn_expand"):
             exp_name = "collapse" if getattr(self, "_is_expanded", False) else "expand"
             self.btn_expand.setIcon(get_icon(exp_name, muted, size=13))
         if hasattr(self, "btn_close"):
             self.btn_close.setIcon(get_icon("close", muted, size=13))
+        if hasattr(self, "btn_ws_start_rec"):
+            self.btn_ws_start_rec.setIcon(get_icon("record", t["primary_btn_text"], size=13))
+        if hasattr(self, "btn_prep_join"):
+            self.btn_prep_join.setIcon(get_icon("play", t["primary_btn_text"], size=12))
         if hasattr(self, "btn_folder_pill"):
             self.btn_folder_pill.setIcon(get_icon("folder", muted, size=12))
         if hasattr(self, "btn_tx_search_toggle"):
@@ -1860,15 +1890,31 @@ class VoxNotetakerDrawer(QWidget):
                 font-size: 12px;
             }}
             QFrame#summaryProgressBanner {{
-                background: {t['surface_secondary']};
+                background: {t['surface_container']};
                 border-radius: 12px;
-                border: 1px solid {t['border']};
+                border: 1px solid {t['outline_variant']};
             }}
             QLabel#progTitle {{
-                color: {t['text']};
+                color: {t['text_primary']};
+                background: transparent;
+                border: none;
             }}
-            QLabel#progStep {{
+            QLabel#progStep, QLabel#txStatsLabel {{
                 color: {t['text_muted']};
+                background: transparent;
+                border: none;
+            }}
+            QPushButton#universalStopBtn {{
+                background: {t['primary_btn_bg']};
+                color: {t['primary_btn_text']};
+                border: none;
+                border-radius: 17px;
+                padding: 4px 16px;
+                font-weight: 600;
+                font-size: 12px;
+            }}
+            QPushButton#universalStopBtn:hover {{
+                background: {t['primary_btn_hover']};
             }}
             QFrame#skeletonBar {{
                 background: {t['border']};
@@ -1879,35 +1925,47 @@ class VoxNotetakerDrawer(QWidget):
                 color: {t['text_muted']};
                 border: 1px solid transparent;
                 border-radius: 13px;
-                padding: 2px 10px;
+                padding: 2px 9px;
                 font-size: 11.5px;
                 font-weight: 600;
             }}
             QPushButton#drawerModeBtn[active="true"] {{
-                background: {t.get('accent_fathom_tint', '#1E3A5F' if is_dark else '#E8F0FE')};
-                color: {t.get('accent_fathom', '#8AB4F8' if is_dark else '#1967D2')};
-                border-color: {t.get('accent_fathom', '#1967D2')};
+                background: {t.get('accent_dawn', '#1D3354' if is_dark else '#E8F0FE')};
+                color: {t.get('accent_dawn_text', '#D2E3FC' if is_dark else '#174EA6')};
+                border-color: {t.get('dawn_btn_border', '#2B4C7E' if is_dark else '#D2E3FC')};
             }}
-            QComboBox#drawerMeetingSelector, QListWidget#drawerWorkspaceList {{
-                background: {t['surface_secondary']};
-                color: {t['text']};
-                border: 1px solid {t['border']};
-                border-radius: 8px;
-                padding: 3px 8px;
+            QListWidget#drawerWorkspaceList {{
+                background: {t['surface_container']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 10px;
+                padding: 4px;
                 font-size: 12px;
             }}
+            QListWidget#drawerWorkspaceList::item {{
+                padding: 6px 8px;
+                border-radius: 7px;
+            }}
+            QListWidget#drawerWorkspaceList::item:hover {{
+                background: {t['surface_hover']};
+            }}
+            QListWidget#drawerWorkspaceList::item:selected {{
+                background: {t['accent_dawn']};
+                color: {t['accent_dawn_text']};
+            }}
             QPushButton#quickChipBtn {{
-                background: {t['surface_secondary']};
+                background: {t['surface']};
                 color: {t['text_secondary']};
-                border: 1px solid {t['border']};
+                border: 1px solid {t['outline_variant']};
                 border-radius: 12px;
-                padding: 3px 10px;
+                min-height: 24px;
+                padding: 2px 11px;
                 font-size: 11.5px;
                 font-weight: 500;
             }}
             QPushButton#quickChipBtn:hover {{
                 background: {t['surface_hover']};
-                color: {t['text']};
+                color: {t['text_primary']};
             }}
             QLineEdit#askAnythingInput, QLineEdit#txSearchInput {{
                 background: {t['surface_secondary']};

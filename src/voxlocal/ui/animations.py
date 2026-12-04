@@ -269,18 +269,27 @@ class ThemeToggleCapsule(QPushButton):
 
     def _update_appearance(self) -> None:
         is_dark = self._theme == "dark"
-        self.setText("  " + ("● Dark" if is_dark else "○ Light"))
+        self.setText("Dark" if is_dark else "Light")
         tip = "Switch to Light Mode" if is_dark else "Switch to Dark Mode"
         self.setToolTip(f"{tip} (Ctrl+T)")
+        try:
+            from voxlocal.ui.icons import get_icon
+            t = get_theme_tokens(self._theme)
+            icon_color = t["accent_gold"] if not is_dark else t["accent"]
+            self.setIcon(get_icon("moon" if is_dark else "sun", icon_color, 13))
+            from PyQt6.QtCore import QSize
+            self.setIconSize(QSize(13, 13))
+        except Exception:
+            pass
         self._sync_stylesheet()
 
     def _sync_stylesheet(self) -> None:
         t = get_theme_tokens(self._theme)
         is_dark = self._theme == "dark"
-        bg = t["secondary_btn_bg"]
-        border = t["border"]
-        hover_border = t["accent_dawn"] if is_dark else t["accent_fathom"]
-        color = t["text"]
+        bg = t["surface_container"]
+        border = t["outline_variant"]
+        hover_border = t["accent"] if is_dark else t["border"]
+        color = t["text_primary"]
 
         self.setStyleSheet(
             f"""
@@ -289,14 +298,13 @@ class ThemeToggleCapsule(QPushButton):
                 color: {color};
                 border: 1px solid {border};
                 border-radius: 15px;
-                padding: 4px 14px 4px 10px;
+                padding: 4px 12px;
                 font-size: 11.5px;
-                font-weight: 700;
-                letter-spacing: 0.03em;
+                font-weight: 600;
             }}
             QPushButton:hover {{
                 border-color: {hover_border};
-                background-color: {t['sidebar_hover']};
+                background-color: {t['surface_hover']};
             }}
             """
         )
@@ -753,20 +761,27 @@ class ToastNotification(QFrame):
         top_row.addWidget(self._lbl_title)
         top_row.addStretch()
 
-        btn_close = QPushButton("✕")
-        btn_close.setFixedSize(20, 20)
+        btn_close = QPushButton("")
+        btn_close.setFixedSize(22, 22)
         btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.setToolTip("Dismiss")
+        try:
+            from voxlocal.ui.icons import get_icon
+            from PyQt6.QtCore import QSize
+            btn_close.setIcon(get_icon("close", t["text_secondary"], 11))
+            btn_close.setIconSize(QSize(11, 11))
+        except Exception:
+            btn_close.setText("x")
         btn_close.setStyleSheet(
             f"""
             QPushButton {{
                 background: transparent;
-                color: {t['text_secondary']};
                 border: none;
-                font-size: 11px;
-                font-weight: 700;
+                border-radius: 11px;
+                padding: 0px;
             }}
             QPushButton:hover {{
-                color: {t['text']};
+                background-color: {t['surface_hover']};
             }}
             """
         )

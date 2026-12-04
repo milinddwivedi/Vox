@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -33,7 +33,9 @@ from voxlocal.calendar.auth_service import sanitize_oauth_error_for_user
 from voxlocal.calendar.base import CalendarMeeting
 from voxlocal.calendar.graph_provider import copy_to_clipboard_win32
 from voxlocal.core.logger import get_logger
-from voxlocal.ui.theme import get_dialog_stylesheet, get_theme_tokens, get_ui_font
+from voxlocal.ui.icons import get_icon
+from voxlocal.ui.meeting_ui_helpers import VoxFlatComboBox, VoxInfoTooltipButton
+from voxlocal.ui.theme import get_dialog_stylesheet, get_scrollbar_qss, get_theme_tokens, get_ui_font
 
 logger = get_logger("ui.calendar_page")
 
@@ -550,36 +552,44 @@ class CalendarPage(QWidget):
 
         # ---- Page Header ----
         hdr = QHBoxLayout()
-        hdr.setSpacing(12)
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-
-        lbl_eye = QLabel("CALENDAR ECOSYSTEM")
-        lbl_eye.setObjectName("calEyebrow")
-        title_col.addWidget(lbl_eye)
+        hdr.setSpacing(10)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
 
         self.lbl_title = QLabel("Calendar")
-        self.lbl_title.setFont(get_ui_font(26, 600, serif=True))
+        self.lbl_title.setFont(get_ui_font(26, 500))
         self.lbl_title.setAccessibleName("Calendar Workspace")
-        title_col.addWidget(self.lbl_title)
+        title_row.addWidget(self.lbl_title)
 
+        self.btn_cal_info = VoxInfoTooltipButton(
+            "Manage Outlook, Google Calendar, and Zoom accounts, inspect upcoming schedules, and connect meetings to Notetaker.",
+            theme=self._theme,
+            accessible_name="About Calendar",
+        )
+        title_row.addWidget(self.btn_cal_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+
+        # Hidden compatibility label
         self.lbl_subtitle = QLabel(
             "Manage Outlook, Google Calendar, and Zoom accounts, inspect upcoming schedules, and connect meetings to Notetaker."
         )
         self.lbl_subtitle.setObjectName("calSub")
-        self.lbl_subtitle.setWordWrap(True)
-        title_col.addWidget(self.lbl_subtitle)
-        hdr.addLayout(title_col, 1)
+        self.lbl_subtitle.setVisible(False)
+        hdr.addLayout(title_row, 1)
 
-        self.btn_sync_now = QPushButton("Sync Now")
+        self.btn_sync_now = QPushButton(" Sync Now")
         self.btn_sync_now.setObjectName("calSecondaryBtn")
+        self.btn_sync_now.setIconSize(QSize(13, 13))
+        self.btn_sync_now.setFixedHeight(34)
         self.btn_sync_now.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_sync_now.setAccessibleName("Sync all calendars now")
         self.btn_sync_now.clicked.connect(self._on_sync_all_clicked)
         hdr.addWidget(self.btn_sync_now)
 
-        self.btn_add_account = QPushButton("+ Add Account")
+        self.btn_add_account = QPushButton(" Add Account")
         self.btn_add_account.setObjectName("calPrimaryBtn")
+        self.btn_add_account.setIconSize(QSize(13, 13))
+        self.btn_add_account.setFixedHeight(34)
         self.btn_add_account.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add_account.setAccessibleName("Add calendar account")
         self.btn_add_account.clicked.connect(lambda: self._open_connect_dialog())
@@ -730,10 +740,12 @@ class CalendarPage(QWidget):
         self.btn_view_week.clicked.connect(lambda: self.set_view_mode("week"))
         filter_bar.addWidget(self.btn_view_week)
 
-        self.btn_toggle_briefing = QPushButton("✦ Daily Pulse")
+        self.btn_toggle_briefing = QPushButton(" Daily Pulse")
         self.btn_toggle_briefing.setCheckable(True)
         self.btn_toggle_briefing.setChecked(False)
-        self.btn_toggle_briefing.setObjectName("calMiniBtn")
+        self.btn_toggle_briefing.setObjectName("calPulseBtn")
+        self.btn_toggle_briefing.setIconSize(QSize(13, 13))
+        self.btn_toggle_briefing.setFixedHeight(28)
         self.btn_toggle_briefing.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle_briefing.clicked.connect(self._toggle_briefing)
         filter_bar.addWidget(self.btn_toggle_briefing)
@@ -842,9 +854,13 @@ class CalendarPage(QWidget):
 
         search_row = QHBoxLayout()
         search_row.setSpacing(8)
-        self.cmb_account_filter = QComboBox()
+        self.cmb_account_filter = VoxFlatComboBox(
+            leading_icon_name="calendar",
+            theme=self._theme,
+            height=34,
+            min_width=190,
+        )
         self.cmb_account_filter.setObjectName("calCombo")
-        self.cmb_account_filter.setMinimumWidth(190)
         self.cmb_account_filter.setMaximumWidth(260)
         self.cmb_account_filter.addItem("All Accounts", "")
         self.cmb_account_filter.currentIndexChanged.connect(self._on_account_filter_changed)
@@ -853,7 +869,12 @@ class CalendarPage(QWidget):
         self.txt_search = QLineEdit()
         self.txt_search.setObjectName("calSearchInput")
         self.txt_search.setPlaceholderText("Search title, host, or platform...")
+        self.txt_search.setClearButtonEnabled(True)
+        self.txt_search.setFixedHeight(34)
         self.txt_search.setMinimumWidth(180)
+        self._cal_search_action = self.txt_search.addAction(
+            get_icon("search", "#64748B", 13), QLineEdit.ActionPosition.LeadingPosition
+        )
         self.txt_search.textChanged.connect(self._on_search_changed)
         search_row.addWidget(self.txt_search, 1)
 
@@ -1023,7 +1044,7 @@ class CalendarPage(QWidget):
         ib_hdr.addWidget(self.btn_insp_copy_brief)
         ib_lay.addLayout(ib_hdr)
 
-        self.lbl_insp_brief_meta = QLabel("Prior context from your local SQLite meetings.")
+        self.lbl_insp_brief_meta = QLabel("Prior context from your recorded meetings.")
         self.lbl_insp_brief_meta.setObjectName("calMutedText")
         self.lbl_insp_brief_meta.setWordWrap(True)
         ib_lay.addWidget(self.lbl_insp_brief_meta)
@@ -1181,7 +1202,7 @@ class CalendarPage(QWidget):
             self.btn_insp_recording.setVisible(False)
             self.btn_insp_details.setEnabled(False)
             self.btn_insp_copy_brief.setEnabled(False)
-            self.lbl_insp_brief_meta.setText("Prior context from your local SQLite meetings.")
+            self.lbl_insp_brief_meta.setText("Prior context from your recorded meetings.")
             self.txt_insp_brief.setText("Select an upcoming meeting to generate a local carry-over brief.")
             return
 
@@ -1240,7 +1261,7 @@ class CalendarPage(QWidget):
                 has_real_db = False
 
         if not has_real_db:
-            self.lbl_insp_brief_meta.setText("Local SQLite history ready after your first recorded call.")
+            self.lbl_insp_brief_meta.setText("Meeting history ready after your first recorded call.")
             self.txt_insp_brief.setText("Prior decisions and unresolved action items for matching calls will appear here.")
             self.btn_insp_copy_brief.setEnabled(False)
             return
@@ -1475,7 +1496,7 @@ class CalendarPage(QWidget):
                 b2b_alerts.append(f"'{m1.title[:16]}' & '{m2.title[:16]}' ({int(gap)}m gap)")
 
         if b2b_alerts:
-            self.lbl_buffer_status.setText(f"⚠️ Back-to-back: {', '.join(b2b_alerts[:2])}")
+            self.lbl_buffer_status.setText(f"Back-to-back: {', '.join(b2b_alerts[:2])}")
             self.lbl_buffer_status.setStyleSheet("color: #E06C75; font-size: 11px; font-weight: 600;")
             self.lbl_buffer_status.setVisible(True)
         else:
@@ -1483,14 +1504,14 @@ class CalendarPage(QWidget):
 
         # Executive Briefing & Recap text
         if cur_hour < 12:
-            phase_title = "☀️ MORNING EXECUTIVE BRIEFING"
+            phase_title = "MORNING EXECUTIVE BRIEFING"
             phase_intro = f"You have {len(today_m)} meeting{'s' if len(today_m) != 1 else ''} scheduled today totaling {dur_str}."
         elif cur_hour < 17:
-            phase_title = "⚡ MIDDAY FLOW & PRIORITIES"
+            phase_title = "MIDDAY FLOW & PRIORITIES"
             completed = sum(1 for m in today_m if m.local_end_time < now_local)
             phase_intro = f"Midday update: {completed} of {len(today_m)} meetings completed. Total meeting load is {dur_str}."
         else:
-            phase_title = "🌙 EVENING RECAP & WRAP-UP"
+            phase_title = "EVENING RECAP & WRAP-UP"
             phase_intro = f"Daily wrap-up: {len(today_m)} meeting{'s' if len(today_m) != 1 else ''} on today's calendar."
 
         self.lbl_briefing_title.setText(phase_title)
@@ -1519,7 +1540,7 @@ class CalendarPage(QWidget):
             brief_lines.append("VOX Notetaker has pre-primed acoustic vocabulary for these participants.")
             summary_markdown_lines.append(f"\n**Key Attendees**: {', '.join(all_attendees[:10])}")
 
-        brief_lines.append("\n💡 1-click Join and Notetaker capture are ready for your upcoming calls.")
+        brief_lines.append("\n1-click Join and Notetaker capture are ready for your upcoming calls.")
         self.lbl_briefing_content.setText("\n".join(brief_lines))
         self._daily_summary_text = "\n".join(summary_markdown_lines)
 
@@ -2590,6 +2611,18 @@ class CalendarPage(QWidget):
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
+        if hasattr(self, "btn_cal_info"):
+            self.btn_cal_info.set_theme(self._theme)
+        if hasattr(self, "cmb_account_filter") and hasattr(self.cmb_account_filter, "set_theme"):
+            self.cmb_account_filter.set_theme(self._theme)
+        if hasattr(self, "btn_sync_now"):
+            self.btn_sync_now.setIcon(get_icon("refresh", t["text_secondary"], 13))
+        if hasattr(self, "btn_add_account"):
+            self.btn_add_account.setIcon(get_icon("plus", t["primary_btn_text"], 13))
+        if hasattr(self, "btn_toggle_briefing"):
+            self.btn_toggle_briefing.setIcon(get_icon("sparkles", t["accent"], 13))
+        if hasattr(self, "_cal_search_action"):
+            self._cal_search_action.setIcon(get_icon("search", t["text_muted"], 13))
         self.setStyleSheet(
             f"""
             CalendarPage, QWidget#calScrollHost {{
@@ -2608,19 +2641,19 @@ class CalendarPage(QWidget):
             }}
             QLabel#calKpiLabel, QLabel#calSectionHeader {{
                 color: {t['text_muted']};
-                font-size: 11px;
+                font-size: 10.5px;
                 font-weight: 700;
                 letter-spacing: 0.6px;
             }}
             QFrame#calCard, QFrame#calMeetingCard, QFrame#calSidePanel, QFrame#calTimelineBlock,
             QFrame#calHealthStrip, QFrame#calNavStrip, QFrame#calInspectorCard, QFrame#calWeekGridHost {{
                 background: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 12px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 14px;
             }}
             QFrame#calWeekDayCol {{
                 background: {t['background']};
-                border: 1px solid {t['border']};
+                border: 1px solid {t['outline_variant']};
                 border-radius: 10px;
             }}
             QFrame#calWeekDayColToday {{
@@ -2629,18 +2662,18 @@ class CalendarPage(QWidget):
                 border-radius: 10px;
             }}
             QFrame#calSpotlightCard {{
-                background: {t['surface_secondary']};
-                border: 1px solid {t['dawn_btn_border'] if self._theme == 'light' else t['border']};
-                border-radius: 12px;
+                background: {t['surface']};
+                border: 1px solid {t['dawn_btn_border'] if self._theme == 'light' else t['outline_variant']};
+                border-radius: 14px;
             }}
             QPushButton#calPrimaryBtn {{
                 background: {t['primary_btn_bg']};
                 color: {t['primary_btn_text']};
                 border: none;
-                border-radius: 8px;
-                padding: 8px 14px;
+                border-radius: 17px;
+                padding: 6px 16px;
                 font-weight: 600;
-                font-size: 13px;
+                font-size: 12.5px;
             }}
             QPushButton#calPrimaryBtn:hover {{
                 background: {t['primary_btn_hover']};
@@ -2648,9 +2681,9 @@ class CalendarPage(QWidget):
             QPushButton#calFathomBtn {{
                 background: {t['fathom_btn_bg']};
                 color: {t['fathom_btn_text']};
-                border: 1px solid {t['fathom_btn_border']};
-                border-radius: 8px;
-                padding: 6px 12px;
+                border: none;
+                border-radius: 9px;
+                padding: 5px 12px;
                 min-height: 22px;
                 font-weight: 600;
                 font-size: 12px;
@@ -2662,84 +2695,115 @@ class CalendarPage(QWidget):
                 background: {t['dawn_btn_bg']};
                 color: {t['dawn_btn_text']};
                 border: 1px solid {t['dawn_btn_border']};
-                border-radius: 8px;
-                padding: 6px 12px;
+                border-radius: 9px;
+                padding: 5px 12px;
                 min-height: 22px;
                 font-weight: 600;
                 font-size: 12px;
             }}
+            QPushButton#calDawnBtn:hover {{
+                background: {t['accent_dawn_hover']};
+            }}
             QPushButton#calSecondaryBtn {{
-                background: {t['secondary_btn_bg']};
-                color: {t['secondary_btn_text']};
-                border: 1px solid {t['secondary_btn_border']};
-                border-radius: 8px;
-                padding: 7px 12px;
+                background: {t['surface']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 17px;
+                padding: 5px 14px;
                 min-height: 22px;
                 font-weight: 500;
-                font-size: 12px;
+                font-size: 12.5px;
             }}
             QPushButton#calSecondaryBtn:hover {{
-                background: {t['secondary_btn_hover']};
+                background: {t['surface_hover']};
+                border-color: {t['border']};
             }}
             QPushButton#calFilterBtn {{
-                background: transparent;
+                background: {t['surface']};
                 color: {t['text_secondary']};
-                border: 1px solid {t['border']};
-                border-radius: 16px;
-                padding: 5px 12px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 13px;
+                min-height: 26px;
+                padding: 2px 12px;
                 font-size: 12px;
                 font-weight: 500;
             }}
             QPushButton#calFilterBtn:hover {{
-                background: {t['surface_secondary']};
+                background: {t['surface_hover']};
+                color: {t['text_primary']};
+                border-color: {t['border']};
             }}
             QPushButton#calFilterBtnActive {{
-                background: {t['primary_btn_bg']};
-                color: {t['primary_btn_text']};
-                border: 1px solid {t['primary_btn_bg']};
-                border-radius: 16px;
-                padding: 5px 12px;
+                background: {t['accent_dawn']};
+                color: {t['accent_dawn_text']};
+                border: 1px solid {t['dawn_btn_border']};
+                border-radius: 13px;
+                min-height: 26px;
+                padding: 2px 12px;
                 font-size: 12px;
                 font-weight: 600;
             }}
+            QPushButton#calPulseBtn {{
+                background: {t['accent_dawn_tint']};
+                color: {t['accent_dawn_text']};
+                border: 1px solid {t['dawn_btn_border']};
+                border-radius: 14px;
+                min-height: 28px;
+                padding: 2px 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#calPulseBtn:hover {{
+                background: {t['accent_dawn']};
+            }}
+            QPushButton#calPulseBtn:checked {{
+                background: {t['primary_btn_bg']};
+                color: {t['primary_btn_text']};
+                border-color: {t['primary_btn_bg']};
+            }}
             QPushButton#calMiniBtn {{
-                background: {t['surface_secondary']};
+                background: {t['surface_container']};
                 color: {t['text_secondary']};
-                border: 1px solid {t['border']};
-                border-radius: 6px;
-                padding: 4px 9px;
-                min-height: 18px;
-                font-size: 11px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 8px;
+                padding: 3px 10px;
+                min-height: 20px;
+                font-size: 11.5px;
                 font-weight: 500;
             }}
             QPushButton#calMiniBtn:hover {{
-                background: {t['secondary_btn_hover']};
+                background: {t['surface_hover']};
+                color: {t['text_primary']};
             }}
             QPushButton#calMiniDangerBtn {{
                 background: transparent;
                 color: {t['accent_crimson']};
-                border: 1px solid {t['border']};
-                border-radius: 6px;
-                padding: 4px 9px;
-                min-height: 18px;
-                font-size: 11px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 8px;
+                padding: 3px 10px;
+                min-height: 20px;
+                font-size: 11.5px;
                 font-weight: 500;
             }}
             QPushButton#calMiniDangerBtn:hover {{
                 background: {t['accent_coral_tint']};
             }}
-            QLineEdit#calSearchInput, QComboBox#calCombo {{
-                background: {t['input_bg']};
+            QLineEdit#calSearchInput {{
+                background: {t['surface']};
                 color: {t['text_primary']};
-                border: 1px solid {t['input_border']};
-                border-radius: 8px;
-                padding: 6px 10px;
-                font-size: 12px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 17px;
+                padding: 4px 12px;
+                font-size: 12.5px;
+            }}
+            QLineEdit#calSearchInput:focus {{
+                border: 1.5px solid {t['input_focus_border']};
             }}
             QScrollArea {{
                 background: transparent;
                 border: none;
             }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
         self.refresh()

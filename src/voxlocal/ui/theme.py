@@ -612,7 +612,23 @@ def get_dialog_qss(theme: str = "light") -> str:
     QDialog QCheckBox {{
         color: {t['text']};
         font-size: 12.5px;
-        spacing: 6px;
+        spacing: 8px;
+        background: transparent;
+    }}
+    QDialog QCheckBox::indicator {{
+        width: 16px;
+        height: 16px;
+        border-radius: 4px;
+        border: 1.5px solid {t['border']};
+        background-color: {t['surface']};
+    }}
+    QDialog QCheckBox::indicator:hover {{
+        border-color: {t['accent']};
+    }}
+    QDialog QCheckBox::indicator:checked {{
+        background-color: {t['accent']};
+        border-color: {t['accent']};
+        {('image: url(' + _get_checkbox_tick_url('#0B0F19' if (theme or 'light').lower().strip() == 'dark' else '#FFFFFF') + ');') if _get_checkbox_tick_url('#0B0F19' if (theme or 'light').lower().strip() == 'dark' else '#FFFFFF') else ''}
     }}
     QDialog QTabWidget::pane {{
         background-color: {t['surface']};
@@ -675,17 +691,321 @@ def show_themed_confirm(
     return box.clickedButton() == btn_yes
 
 
+_CHECKMARK_ICON_CACHE: Dict[str, str] = {}
+
+
+def _get_cached_vector_icon_url(icon_name: str, color: str = "#FFFFFF", size: int = 12) -> str:
+    """Render a crisp cached vector PNG in temp storage for Qt QSS subcontrol images."""
+    key = f"{icon_name}:{color}:{size}"
+    if key in _CHECKMARK_ICON_CACHE:
+        return _CHECKMARK_ICON_CACHE[key]
+    try:
+        import tempfile
+        from voxlocal.ui.icons import get_pixmap
+
+        safe = str(color or "#FFFFFF").lstrip("#").lower()
+        p = Path(tempfile.gettempdir()) / f"vox_m3_{icon_name}_{safe}_{size}.png"
+        if not p.exists():
+            pm = get_pixmap(icon_name, color, size)
+            pm.save(str(p), "PNG")
+        url = str(p).replace("\\", "/")
+        _CHECKMARK_ICON_CACHE[key] = url
+        return url
+    except Exception:
+        _CHECKMARK_ICON_CACHE[key] = ""
+        return ""
+
+
+def _get_checkbox_tick_url(color: str = "#FFFFFF") -> str:
+    return _get_cached_vector_icon_url("check", color, 12)
+
+
 def get_chrome_stylesheet(theme: str = "light") -> str:
-    """Targeted Material 3 / Fluent desktop chrome rules with zero universal QWidget wildcard."""
+    """Targeted Material 3 / Fluent desktop chrome & baseline control rules (zero universal QWidget wildcard)."""
     t = get_theme_tokens(theme)
+    is_dark = (theme or "light").lower().strip() == "dark"
     font_css = get_html_font_family()
     scrollbar_qss = get_scrollbar_qss(theme)
     dialog_qss = get_dialog_qss(theme)
+    tick_color = "#0B0F19" if is_dark else "#FFFFFF"
+    tick_url = _get_checkbox_tick_url(tick_color)
+    tick_img_rule = f"image: url({tick_url});" if tick_url else ""
+    chev_up_url = _get_cached_vector_icon_url("chevron_up", t["text_secondary"], 10)
+    chev_dn_url = _get_cached_vector_icon_url("chevron_down", t["text_secondary"], 10)
+    spin_arrows_qss = (
+        f"QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url({chev_up_url}); width: 9px; height: 9px; }}"
+        f"QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url({chev_dn_url}); width: 9px; height: 9px; }}"
+        if (chev_up_url and chev_dn_url)
+        else ""
+    )
     return f"""
     QMainWindow {{
         background-color: {t['bg']};
         color: {t['text']};
         font-family: {font_css};
+    }}
+    QScrollArea {{
+        background: transparent;
+        border: none;
+    }}
+    QFrame#voxCard, QFrame#cardSurface {{
+        background-color: {t['surface']};
+        border: 1px solid {t['outline_variant']};
+        border-radius: 12px;
+    }}
+    QFrame#voxWellCard {{
+        background-color: {t['surface_container']};
+        border: 1px solid {t['outline_variant']};
+        border-radius: 12px;
+    }}
+    QFrame#lumenBanner {{
+        background-color: {t['accent_lumen']};
+        border: 1px solid {t['accent_lumen_border']};
+        border-radius: 12px;
+    }}
+    QFrame#dawnBanner {{
+        background-color: {t['accent_dawn_tint']};
+        border: 1px solid {t['dawn_btn_border']};
+        border-radius: 12px;
+    }}
+    QPushButton {{
+        background-color: {t['secondary_btn_bg']};
+        color: {t['secondary_btn_text']};
+        border: 1px solid {t['outline_variant']};
+        border-radius: 9px;
+        padding: 5px 12px;
+        font-family: {font_css};
+        font-size: 12.5px;
+        font-weight: 500;
+    }}
+    QPushButton:hover {{
+        background-color: {t['surface_hover']};
+        border-color: {t['border']};
+    }}
+    QPushButton:pressed {{
+        background-color: {t['surface_container_high']};
+    }}
+    QPushButton:disabled {{
+        color: {t['text_dim']};
+        border-color: {t['outline_variant']};
+    }}
+    QPushButton#primaryBtn {{
+        background-color: {t['primary_btn_bg']};
+        color: {t['primary_btn_text']};
+        border: none;
+        border-radius: 9px;
+        padding: 6px 14px;
+        font-weight: 600;
+    }}
+    QPushButton#primaryBtn:hover {{
+        background-color: {t['primary_btn_hover']};
+    }}
+    QPushButton#dawnBtn {{
+        background-color: {t['dawn_btn_bg']};
+        color: {t['dawn_btn_text']};
+        border: 1px solid {t['dawn_btn_border']};
+        border-radius: 9px;
+        padding: 6px 14px;
+        font-weight: 600;
+    }}
+    QPushButton#dawnBtn:hover {{
+        background-color: {t['accent_dawn_hover']};
+    }}
+    QPushButton#fathomBtn {{
+        background-color: {t['fathom_btn_bg']};
+        color: {t['fathom_btn_text']};
+        border: 1px solid {t['fathom_btn_border']};
+        border-radius: 9px;
+        padding: 6px 14px;
+        font-weight: 600;
+    }}
+    QPushButton#fathomBtn:hover {{
+        background-color: {t['fathom_btn_hover']};
+    }}
+    QPushButton#dangerBtn {{
+        background-color: transparent;
+        color: {t['status_danger_text']};
+        border: 1px solid {t['status_danger']};
+        border-radius: 9px;
+        padding: 6px 14px;
+        font-weight: 600;
+    }}
+    QPushButton#dangerBtn:hover {{
+        background-color: {t['status_danger_bg']};
+    }}
+    QPushButton#ghostBtn {{
+        background-color: transparent;
+        color: {t['text_secondary']};
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 5px 10px;
+        font-weight: 500;
+    }}
+    QPushButton#ghostBtn:hover {{
+        background-color: {t['surface_hover']};
+        color: {t['text_primary']};
+    }}
+    QPushButton#pillTabBtn {{
+        background-color: transparent;
+        color: {t['text_secondary']};
+        border: 1px solid transparent;
+        border-radius: 14px;
+        padding: 5px 14px;
+        font-size: 12.5px;
+        font-weight: 500;
+    }}
+    QPushButton#pillTabBtn:hover {{
+        background-color: {t['surface_hover']};
+        color: {t['text_primary']};
+    }}
+    QPushButton#pillTabBtn[active="true"] {{
+        background-color: {t['accent_dawn']};
+        color: {t['accent_dawn_text']};
+        border: 1px solid {t['dawn_btn_border']};
+        font-weight: 600;
+    }}
+    QLineEdit, QTextEdit, QPlainTextEdit {{
+        background-color: {t['input_bg']};
+        color: {t['text_primary']};
+        border: 1px solid {t['outline_variant']};
+        border-radius: 9px;
+        padding: 6px 11px;
+        font-family: {font_css};
+        font-size: 13px;
+        selection-background-color: {t['accent_dawn']};
+        selection-color: {t['accent_dawn_text']};
+    }}
+    QLineEdit:hover, QTextEdit:hover, QPlainTextEdit:hover {{
+        border-color: {t['border']};
+    }}
+    QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{
+        border: 1.5px solid {t['input_focus_border']};
+    }}
+    QSpinBox, QDoubleSpinBox {{
+        background-color: {t['surface_container']};
+        color: {t['text_primary']};
+        border: 1px solid {t['outline_variant']};
+        border-radius: 8px;
+        padding: 4px 10px;
+        min-height: 22px;
+        font-family: {font_css};
+        font-size: 12.5px;
+        font-weight: 500;
+    }}
+    QSpinBox:hover, QDoubleSpinBox:hover {{
+        background-color: {t['surface_hover']};
+        border-color: {t['border']};
+    }}
+    QSpinBox:focus, QDoubleSpinBox:focus {{
+        background-color: {t['surface']};
+        border: 1.5px solid {t['input_focus_border']};
+    }}
+    QSpinBox::up-button, QDoubleSpinBox::up-button {{
+        subcontrol-origin: border;
+        subcontrol-position: top right;
+        width: 20px;
+        border: none;
+        border-left: 1px solid {t['outline_variant']};
+        border-top-right-radius: 7px;
+        background: transparent;
+    }}
+    QSpinBox::down-button, QDoubleSpinBox::down-button {{
+        subcontrol-origin: border;
+        subcontrol-position: bottom right;
+        width: 20px;
+        border: none;
+        border-left: 1px solid {t['outline_variant']};
+        border-bottom-right-radius: 7px;
+        background: transparent;
+    }}
+    QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+    QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+        background-color: {t['surface_container_high']};
+    }}
+    {spin_arrows_qss}
+    QComboBox {{
+        background-color: {t['surface_container']};
+        color: {t['text_primary']};
+        border: 1px solid {t['outline_variant']};
+        border-radius: 8px;
+        padding: 4px 24px 4px 10px;
+        font-family: {font_css};
+        font-size: 12.5px;
+    }}
+    QComboBox:hover {{
+        background-color: {t['surface_hover']};
+        border-color: {t['border']};
+    }}
+    QComboBox:focus {{
+        border: 1.5px solid {t['input_focus_border']};
+    }}
+    QCheckBox {{
+        color: {t['text_primary']};
+        spacing: 8px;
+        font-family: {font_css};
+        font-size: 12.5px;
+        background: transparent;
+    }}
+    QCheckBox::indicator {{
+        width: 16px;
+        height: 16px;
+        border-radius: 4px;
+        border: 1.5px solid {t['border']};
+        background-color: {t['surface']};
+    }}
+    QCheckBox::indicator:hover {{
+        border-color: {t['accent']};
+        background-color: {t['accent_dawn_tint']};
+    }}
+    QCheckBox::indicator:checked {{
+        background-color: {t['accent']};
+        border-color: {t['accent']};
+        {tick_img_rule}
+    }}
+    QListWidget, QTableWidget, QTreeWidget {{
+        background-color: {t['surface']};
+        color: {t['text_primary']};
+        border: 1px solid {t['outline_variant']};
+        border-radius: 10px;
+        outline: none;
+        gridline-color: {t['line']};
+    }}
+    QListWidget::item {{
+        border-radius: 8px;
+        padding: 6px 10px;
+    }}
+    QListWidget::item:hover {{
+        background-color: {t['surface_hover']};
+    }}
+    QListWidget::item:selected {{
+        background-color: {t['accent_dawn']};
+        color: {t['accent_dawn_text']};
+    }}
+    QProgressBar {{
+        background-color: {t['progressbar_bg']};
+        border: none;
+        border-radius: 4px;
+        text-align: center;
+    }}
+    QProgressBar::chunk {{
+        background-color: {t['accent']};
+        border-radius: 4px;
+    }}
+    QLabel#keycapBadge {{
+        background-color: {t['surface']};
+        color: {t['text_primary']};
+        border: 1px solid {t['keycap_border']};
+        border-bottom: 2px solid {t['keycap_border']};
+        border-radius: 5px;
+        padding: 2px 7px;
+        font-family: 'Google Sans Code', 'Consolas', monospace;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    QLabel#mutedLabel {{
+        color: {t['text_muted']};
+        font-size: 12px;
+        background: transparent;
     }}
     {scrollbar_qss}
     {dialog_qss}

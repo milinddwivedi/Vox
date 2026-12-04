@@ -102,7 +102,7 @@ class MeetingPromptPopup(QWidget):
                 hasattr(self.controller, "_capture_state")
                 and getattr(self.controller, "_capture_state", "") in ("recording", "paused")
             )
-            self.btn_record.setText("⚡ Switch Call" if is_rec else "Start Notetaker")
+            self.btn_record.setText("Switch Call" if is_rec else "Start Notetaker")
         self._update_countdown_label()
         self.reposition_smart()
 
@@ -340,10 +340,14 @@ class MeetingPromptPopup(QWidget):
         self.lbl_hdr_status.setMinimumWidth(0)
         hdr_row.addWidget(self.lbl_hdr_status, 1)
 
-        btn_close = QPushButton("✕")
+        btn_close = QPushButton("")
         btn_close.setFixedSize(22, 22)
+        from PyQt6.QtCore import QSize
+        from voxlocal.ui.icons import get_icon
+        btn_close.setIcon(get_icon("close", t["text_muted"], 11))
+        btn_close.setIconSize(QSize(11, 11))
         btn_close.setStyleSheet(
-            f"background: transparent; color: {t['text_muted']}; border: none; font-size: 13px; font-weight: bold; border-radius: 4px;"
+            "background: transparent; border: none; border-radius: 11px; padding: 0px;"
         )
         btn_close.clicked.connect(self._on_dismiss)
         hdr_row.addWidget(btn_close)
@@ -414,7 +418,7 @@ class MeetingPromptPopup(QWidget):
             hasattr(self.controller, "_capture_state")
             and getattr(self.controller, "_capture_state", "") in ("recording", "paused")
         )
-        self.btn_record = QPushButton("⚡ Switch Call" if is_already_rec else "Start Notetaker")
+        self.btn_record = QPushButton("Switch Call" if is_already_rec else "Start Notetaker")
         self.btn_record.setMinimumWidth(0)
         self.btn_record.setStyleSheet(
             f"""

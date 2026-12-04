@@ -1950,7 +1950,9 @@ class NotetakerPage(QWidget):
                 act_row.addStretch(1)
 
             join_url = getattr(mtg, "join_url", "")
-            btn_act = QPushButton("▶ Join & Notetake" if join_url else "▶ Notetake")
+            btn_act = QPushButton("Join && Notetake" if join_url else "Notetake")
+            btn_act.setIcon(get_icon("play", t_cal["dawn_btn_text"], 11))
+            btn_act.setIconSize(QSize(11, 11))
             btn_act.setObjectName("dawnBtn")
             btn_act.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_act.clicked.connect(lambda _=False, m=mtg: self._start_for_calendar_meeting(m))

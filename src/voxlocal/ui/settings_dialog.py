@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QKeyEvent, QKeySequence
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -34,9 +34,14 @@ from PyQt6.QtWidgets import (
 from voxlocal.core.logger import get_logger
 from voxlocal.ui.animations import set_reduced_motion_preference
 from voxlocal.ui.components import VoxAudioVisualizerBar, VoxToggleSwitch
+from voxlocal.ui.icons import get_icon
+from voxlocal.ui.meeting_ui_helpers import VoxFlatComboBox, VoxInfoTooltipButton
 from voxlocal.ui.theme import (
     MARGINS_CARD,
     SPACING_CARD_ITEMS_PX,
+    _get_cached_vector_icon_url,
+    _get_checkbox_tick_url,
+    get_scrollbar_qss,
     get_theme_tokens,
     get_ui_font,
 )
@@ -96,11 +101,11 @@ class ShortcutCaptureDialog(QDialog):
 
         instructions = QLabel(
             "Press any key on your keyboard (e.g. F8, F9, CapsLock, Right Alt, Ctrl + Win) or choose a preset below.\n"
-            "💡 Note: On PC laptops, the standalone 'Fn' key is handled by BIOS hardware and does not emit a Windows key. "
+            "Note: On PC laptops, the standalone 'Fn' key is handled by BIOS hardware and does not emit a Windows key. "
             "Use F8, F9, CapsLock, or Right Alt for reliable one-touch voice typing."
         )
         instructions.setWordWrap(True)
-        instructions.setStyleSheet(f"font-size: 11px; color: {t['text_muted']}; line-height: 1.4;")
+        instructions.setStyleSheet(f"font-size: 11.5px; color: {t['text_muted']};")
         layout.addWidget(instructions)
 
         self.display_chip = QLabel(
@@ -302,6 +307,8 @@ class SettingsWorkspaceWidget(QWidget):
         self._theme = getattr(controller, "theme", "light")
         self._nav_buttons: List[QPushButton] = []
         self._toggles: List[VoxToggleSwitch] = []
+        self._flat_combos: List[VoxFlatComboBox] = []
+        self._info_buttons: List[VoxInfoTooltipButton] = []
         self._hotkey_buttons: Dict[str, QPushButton] = {}
         self._calendar_poll_timer: Optional[QTimer] = None
         self._mic_probe = None
@@ -334,7 +341,7 @@ class SettingsWorkspaceWidget(QWidget):
         nav_layout.setSpacing(4)
 
         lbl_settings_hdr = QLabel("Settings")
-        lbl_settings_hdr.setFont(get_ui_font(22, 500, serif=True))
+        lbl_settings_hdr.setFont(get_ui_font(22, 500))
         nav_layout.addWidget(lbl_settings_hdr)
         nav_layout.addSpacing(8)
 
@@ -342,6 +349,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.lbl_group1.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.08em;")
         nav_layout.addWidget(self.lbl_group1)
 
+        _sec_icons = ("sliders", "settings", "meetings", "code", "user", "shield")
         added_g2 = False
         for idx, (title, _desc, grp) in enumerate(self.SECTIONS):
             if grp == "group2" and not added_g2:
@@ -351,7 +359,9 @@ class SettingsWorkspaceWidget(QWidget):
                 self.lbl_group2.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.08em;")
                 nav_layout.addWidget(self.lbl_group2)
 
-            btn = QPushButton(title.replace("&", "&&"))
+            btn = QPushButton("  " + title.replace("&", "&&"))
+            btn.setProperty("vox_icon_name", _sec_icons[idx] if idx < len(_sec_icons) else "settings")
+            btn.setIconSize(QSize(15, 15))
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(34)
@@ -390,9 +400,32 @@ class SettingsWorkspaceWidget(QWidget):
         self.stack.setCurrentIndex(idx)
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == idx)
+        self._refresh_sub_nav_icons()
         if idx == 4:
             self._update_account_ui()
             self._refresh_calendar_status()
+
+    def _refresh_sub_nav_icons(self) -> None:
+        t = get_theme_tokens(self._theme)
+        idle_col = t.get("text_secondary", "#475569")
+        act_col = t.get("accent_dawn_text", t.get("accent", "#1967D2"))
+        for btn in self._nav_buttons:
+            iname = btn.property("vox_icon_name")
+            if iname:
+                checked = bool(btn.isChecked())
+                btn.setIcon(get_icon(str(iname), act_col if checked else idle_col, 15, filled=checked))
+
+    def _make_combo(self, *, min_width: int = 190, max_width: int = 320, leading_icon: str = "") -> VoxFlatComboBox:
+        cmb = VoxFlatComboBox(
+            leading_icon_name=leading_icon,
+            theme=self._theme,
+            height=32,
+            min_width=min_width,
+        )
+        if max_width > 0:
+            cmb.setMaximumWidth(max_width)
+        self._flat_combos.append(cmb)
+        return cmb
 
     # ------------------------------------------------------------------
     # Row builders
@@ -401,26 +434,35 @@ class SettingsWorkspaceWidget(QWidget):
         w = QWidget()
         w.setObjectName("settingsScrollBody")
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(24, 20, 24, 24)
-        lay.setSpacing(16)
+        lay.setContentsMargins(28, 22, 28, 26)
+        lay.setSpacing(14)
 
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(8)
         lbl_t = QLabel(title)
-        lbl_t.setFont(get_ui_font(24, 500, serif=True))
-        lay.addWidget(lbl_t)
-
-        lbl_s = QLabel(subtitle)
-        lbl_s.setObjectName("settingsMuted")
-        lbl_s.setWordWrap(True)
-        lay.addWidget(lbl_s)
+        lbl_t.setFont(get_ui_font(24, 500))
+        hdr_row.addWidget(lbl_t)
+        info_btn = VoxInfoTooltipButton(subtitle, theme=self._theme, accessible_name=f"About {title} settings")
+        self._info_buttons.append(info_btn)
+        hdr_row.addWidget(info_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+        lay.addLayout(hdr_row)
         return w, lay
 
     def _make_card(self) -> tuple[QFrame, QVBoxLayout]:
         card = QFrame()
         card.setObjectName("settingsCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(*MARGINS_CARD)
-        lay.setSpacing(SPACING_CARD_ITEMS_PX)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(10)
         return card, lay
+
+    def _maybe_add_row_divider(self, parent_lay: QVBoxLayout) -> None:
+        if parent_lay.count() > 0:
+            div = QFrame()
+            div.setObjectName("settingsRowDivider")
+            div.setFixedHeight(1)
+            parent_lay.addWidget(div)
 
     def _add_toggle_row(
         self,
@@ -429,10 +471,11 @@ class SettingsWorkspaceWidget(QWidget):
         desc: str,
         on_toggle: Callable[[bool], None],
     ) -> VoxToggleSwitch:
+        self._maybe_add_row_divider(parent_lay)
         row = QHBoxLayout()
         row.setSpacing(12)
         col = QVBoxLayout()
-        col.setSpacing(4)
+        col.setSpacing(2)
         lbl_t = QLabel(title)
         lbl_t.setStyleSheet("font-size: 13px; font-weight: 600;")
         lbl_d = QLabel(desc)
@@ -458,6 +501,7 @@ class SettingsWorkspaceWidget(QWidget):
         desc: str,
         control: QWidget,
     ) -> None:
+        self._maybe_add_row_divider(parent_lay)
         row = QHBoxLayout()
         row.setSpacing(12)
         text_wrap = QWidget()
@@ -465,7 +509,7 @@ class SettingsWorkspaceWidget(QWidget):
         text_wrap.setMinimumWidth(220)
         col = QVBoxLayout(text_wrap)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(4)
+        col.setSpacing(2)
         lbl_t = QLabel(title)
         lbl_t.setStyleSheet("font-size: 13px; font-weight: 600;")
         lbl_d = QLabel(desc)
@@ -505,13 +549,11 @@ class SettingsWorkspaceWidget(QWidget):
 
         # Hotkeys card
         card_hk, hk_lay = self._make_card()
-        self.combo_dict_mode = QComboBox()
-        self.combo_dict_mode.setMinimumWidth(260)
-        self.combo_dict_mode.setMaximumWidth(320)
+        self.combo_dict_mode = self._make_combo(min_width=230, max_width=280)
         self.combo_dict_mode.setAccessibleName("Dictation trigger style")
-        self.combo_dict_mode.addItem("Hold to Speak (Hold key down, release to insert)", "push_to_talk")
-        self.combo_dict_mode.addItem("Click to Toggle (Click once to speak, click again to stop)", "toggle")
-        self.combo_dict_mode.addItem("Hybrid (Hold to speak or tap to toggle)", "hybrid")
+        self.combo_dict_mode.addItem("Hold to Speak", "push_to_talk")
+        self.combo_dict_mode.addItem("Click to Toggle", "toggle")
+        self.combo_dict_mode.addItem("Hybrid (Hold or Tap)", "hybrid")
         self.combo_dict_mode.currentIndexChanged.connect(self._on_dict_mode_changed)
         self._add_control_row(
             hk_lay,
@@ -545,10 +587,8 @@ class SettingsWorkspaceWidget(QWidget):
         mic_box = QHBoxLayout(mic_wrap)
         mic_box.setContentsMargins(0, 0, 0, 0)
         mic_box.setSpacing(6)
-        self.combo_mic = QComboBox()
+        self.combo_mic = self._make_combo(min_width=210, max_width=280, leading_icon="mic")
         self.combo_mic.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.combo_mic.setMinimumWidth(210)
-        self.combo_mic.setMaximumWidth(280)
         self.combo_mic.setAccessibleName("Microphone input device")
         self.combo_mic.setAccessibleDescription("Select primary audio input device for dictation and meeting recording")
         self.combo_mic.currentIndexChanged.connect(self._on_mic_selected)
@@ -600,12 +640,10 @@ class SettingsWorkspaceWidget(QWidget):
         gain_box.addWidget(self.lbl_mic_gain)
         self._add_control_row(mic_lay, "Microphone Gain", "Boost quiet headset or laptop microphones.", gain_wrap)
 
-        self.combo_lang = QComboBox()
-        self.combo_lang.setMinimumWidth(240)
-        self.combo_lang.setMaximumWidth(300)
+        self.combo_lang = self._make_combo(min_width=240, max_width=300, leading_icon="globe")
         self.combo_lang.setAccessibleName("Recognition language")
         self.combo_lang.setAccessibleDescription("Select spoken dictation language: English + Hindi, English only, or Hindi only")
-        self.combo_lang.addItem("English + Hindi (Bilingual / Hinglish)", "en+hi")
+        self.combo_lang.addItem("English + Hindi (Hinglish)", "en+hi")
         self.combo_lang.addItem("English only", "en")
         self.combo_lang.addItem("Hindi only", "hi")
         self.combo_lang.currentIndexChanged.connect(self._on_language_changed)
@@ -618,15 +656,13 @@ class SettingsWorkspaceWidget(QWidget):
             lambda v: self._save_cfg("hinglish_enabled", v),
         )
 
-        self.combo_model = QComboBox()
-        self.combo_model.setMinimumWidth(260)
-        self.combo_model.setMaximumWidth(320)
+        self.combo_model = self._make_combo(min_width=250, max_width=320)
         self.combo_model.setAccessibleName("Speech transcription model")
         self.combo_model.setAccessibleDescription("Select local Whisper model for transcription speed versus accuracy")
         for mdl_lbl, mdl in (
-            ("small (Recommended · Fast EN/HI ~0.5s)", "small"),
-            ("base.en (Ultra-Fast English ~0.2s)", "base.en"),
-            ("large-v3-turbo (Deep Multilingual ~1.7s)", "large-v3-turbo"),
+            ("small (Recommended · EN/HI)", "small"),
+            ("base.en (Ultra-Fast English)", "base.en"),
+            ("large-v3-turbo (Multilingual)", "large-v3-turbo"),
             ("large-v3 (Max Accuracy)", "large-v3"),
             ("medium", "medium"),
             ("base", "base"),
@@ -636,9 +672,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.combo_model.currentIndexChanged.connect(self._on_model_changed)
         self._add_control_row(mic_lay, "Speech Model", "All transcription runs locally on your PC.", self.combo_model)
 
-        self.combo_compute = QComboBox()
-        self.combo_compute.setMinimumWidth(260)
-        self.combo_compute.setMaximumWidth(320)
+        self.combo_compute = self._make_combo(min_width=230, max_width=300)
         self.combo_compute.setAccessibleName("Whisper compute precision")
         self.combo_compute.setAccessibleDescription("Hardware precision for Whisper speech inference: Fastest (int8), Balanced (default), or Maximum Accuracy (float16)")
         for label, val in (
@@ -651,9 +685,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.combo_compute.currentIndexChanged.connect(self._on_compute_changed)
         self._add_control_row(mic_lay, "Compute Precision", "Hardware precision for Whisper speech inference.", self.combo_compute)
 
-        self.combo_profile = QComboBox()
-        self.combo_profile.setMinimumWidth(220)
-        self.combo_profile.setMaximumWidth(260)
+        self.combo_profile = self._make_combo(min_width=220, max_width=260)
         self.combo_profile.setAccessibleName("Speed versus accuracy profile")
         self.combo_profile.setAccessibleDescription("Select performance profile: Fast, Balanced, or Maximum Accuracy")
         for prof_lbl, prof in (("Fast", "fast"), ("Balanced (Recommended)", "balanced"), ("Maximum Accuracy", "max_accuracy")):
@@ -669,7 +701,7 @@ class SettingsWorkspaceWidget(QWidget):
         page, lay = self._page_shell("System", "Customize VOX appearance, Flow Bar docking, sound cues, and behavior.")
 
         card_app, app_lay = self._make_card()
-        self.combo_theme = QComboBox()
+        self.combo_theme = self._make_combo(min_width=190, max_width=240)
         self.combo_theme.setAccessibleName("Appearance theme")
         self.combo_theme.setAccessibleDescription("Select application color theme: Light Sand, Dark Vast, or Windows System")
         self.combo_theme.addItem("Light (Sand)", "light")
@@ -678,7 +710,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.combo_theme.currentIndexChanged.connect(self._on_theme_selected)
         self._add_control_row(app_lay, "Appearance Theme", "Editorial Sand Light or Obsidian Vast Dark.", self.combo_theme)
 
-        self.combo_edge = QComboBox()
+        self.combo_edge = self._make_combo(min_width=190, max_width=240)
         self.combo_edge.setAccessibleName("Flow Bar screen dock edge")
         self.combo_edge.setAccessibleDescription("Pin the floating dictation pill to any screen edge")
         self.combo_edge.addItem("Bottom Edge", "bottom")
@@ -785,7 +817,7 @@ class SettingsWorkspaceWidget(QWidget):
             "Turn on Notetaker as soon as your meeting begins without waiting for confirmation.",
             self._on_auto_start_call_toggled,
         )
-        self.combo_rec_mode = QComboBox()
+        self.combo_rec_mode = self._make_combo(min_width=220, max_width=260)
         self.combo_rec_mode.setAccessibleName("Default call capture mode")
         self.combo_rec_mode.setAccessibleDescription("Capture only the meeting window (never your desktop)")
         self.combo_rec_mode.addItem("Audio + Call Window Video", "audio_video")
@@ -831,12 +863,12 @@ class SettingsWorkspaceWidget(QWidget):
             "Apply custom vocabulary & knowledge glossary terms while keeping immutable raw ASR text.",
             lambda v: self._save_cfg("meeting_glossary_correction", bool(v)),
         )
-        self.combo_llm_device = QComboBox()
+        self.combo_llm_device = self._make_combo(min_width=240, max_width=300)
         self.combo_llm_device.setAccessibleName("Meeting Intelligence Execution Device")
         self.combo_llm_device.setAccessibleDescription(
             "Select Vulkan GPU (auto CPU fallback), Vulkan GPU preferred, or CPU-only execution for Qwen3.5-4B"
         )
-        self.combo_llm_device.addItem("Auto (Vulkan GPU → CPU Fallback)", "auto")
+        self.combo_llm_device.addItem("Auto (GPU → CPU Fallback)", "auto")
         self.combo_llm_device.addItem("Vulkan GPU", "vulkan")
         self.combo_llm_device.addItem("CPU Only", "cpu")
         self.combo_llm_device.currentIndexChanged.connect(
@@ -848,7 +880,7 @@ class SettingsWorkspaceWidget(QWidget):
             "Qwen3.5-4B local runtime for summaries, decisions, actions, knowledge & Ask VOX.",
             self.combo_llm_device,
         )
-        self.combo_drawer_start = QComboBox()
+        self.combo_drawer_start = self._make_combo(min_width=210, max_width=260)
         self.combo_drawer_start.setAccessibleName("Notepad on Call Start")
         self.combo_drawer_start.setAccessibleDescription("Drawer behavior when Notetaker begins recording")
         self.combo_drawer_start.addItem("Open Floating Drawer", "open")
@@ -863,12 +895,13 @@ class SettingsWorkspaceWidget(QWidget):
         self.spin_max_len.setRange(15, 360)
         self.spin_max_len.setSingleStep(15)
         self.spin_max_len.setSuffix(" min")
+        self.spin_max_len.setMinimumWidth(110)
         self.spin_max_len.setAccessibleName("Maximum Recording Length")
         self.spin_max_len.setAccessibleDescription("Safety cap per single call recording")
         self.spin_max_len.valueChanged.connect(lambda v: self._save_cfg("notetaker_max_length_min", int(v)))
         self._add_control_row(nt_lay, "Maximum Recording Length", "Safety cap per single call recording.", self.spin_max_len)
 
-        self.combo_lead_min = QComboBox()
+        self.combo_lead_min = self._make_combo(min_width=185, max_width=240)
         self.combo_lead_min.setAccessibleName("Calendar Reminder Lead Time")
         self.combo_lead_min.setAccessibleDescription("When to surface upcoming meeting reminder cards")
         for mins in (1, 2, 5, 10):
@@ -881,17 +914,22 @@ class SettingsWorkspaceWidget(QWidget):
         lay.addWidget(card_nt)
 
         card_models, mod_lay = self._make_card()
-        lbl_mod_hdr = QLabel("Meeting AI Models (100% Local · Separate from Voice Dictation)")
-        lbl_mod_hdr.setStyleSheet("font-size: 13px; font-weight: 700;")
-        lbl_mod_sub = QLabel(
+        mod_hdr_row = QHBoxLayout()
+        mod_hdr_row.setSpacing(6)
+        lbl_mod_hdr = QLabel("Meeting AI Models (100% Local)")
+        lbl_mod_hdr.setStyleSheet("font-size: 13.5px; font-weight: 600;")
+        mod_hdr_row.addWidget(lbl_mod_hdr)
+        btn_mod_info = VoxInfoTooltipButton(
             "Dedicated local English Meeting ASR, neural speaker diarization, hardware-adaptive Qwen3.5 intelligence "
             "(4B universal / 9B Enterprise for 16 GB+ laptops), and BGE-Small-EN RAG embeddings. "
-            "Voice Dictation Whisper models remain untouched."
+            "Voice Dictation Whisper models remain separate and untouched.",
+            theme=self._theme,
+            accessible_name="About local meeting AI models",
         )
-        lbl_mod_sub.setObjectName("settingsMuted")
-        lbl_mod_sub.setWordWrap(True)
-        mod_lay.addWidget(lbl_mod_hdr)
-        mod_lay.addWidget(lbl_mod_sub)
+        self._info_buttons.append(btn_mod_info)
+        mod_hdr_row.addWidget(btn_mod_info, 0, Qt.AlignmentFlag.AlignVCenter)
+        mod_hdr_row.addStretch(1)
+        mod_lay.addLayout(mod_hdr_row)
 
         # Hardware-adaptive Local LLM Model Tier selector (16 GB Enterprise 9B vs 8 GB Standard 4B)
         ram_gb_label = ""
@@ -923,11 +961,10 @@ class SettingsWorkspaceWidget(QWidget):
         tier_col.addWidget(lbl_tier_d)
         tier_row.addLayout(tier_col, 1)
 
-        self.combo_llm_tier = QComboBox()
-        self.combo_llm_tier.addItem("Auto (9B on 16 GB+ when installed, else 4B)", "auto")
+        self.combo_llm_tier = self._make_combo(min_width=250, max_width=320)
+        self.combo_llm_tier.addItem("Auto (9B on 16 GB+, else 4B)", "auto")
         self.combo_llm_tier.addItem("Standard 4B (Fast · 8 GB+ Safe)", "standard_4b")
-        self.combo_llm_tier.addItem("Enterprise 9B (High Accuracy · 16 GB+)", "enterprise_9b")
-        self.combo_llm_tier.setMinimumWidth(260)
+        self.combo_llm_tier.addItem("Enterprise 9B (16 GB+ Laptops)", "enterprise_9b")
         self.combo_llm_tier.currentIndexChanged.connect(self._on_llm_tier_changed)
         tier_row.addWidget(self.combo_llm_tier)
         mod_lay.addLayout(tier_row)
@@ -1048,63 +1085,67 @@ class SettingsWorkspaceWidget(QWidget):
 
         s_lay.addSpacing(6)
 
-        # Quota Meters
+        # Quota Meters (calm Material 3 tonal bars)
         meter_grid = QVBoxLayout()
-        meter_grid.setSpacing(8)
+        meter_grid.setSpacing(10)
 
         # 1. Voice Typing Words
         w_box = QVBoxLayout()
+        w_box.setSpacing(4)
         self.lbl_usage_words = QLabel("Voice Typing: 0 / 3,000 words this week")
-        self.lbl_usage_words.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self.lbl_usage_words.setStyleSheet("font-size: 11.5px; font-weight: 500;")
         self.bar_words = QProgressBar()
-        self.bar_words.setFixedHeight(6)
+        self.bar_words.setObjectName("settingsUsageBar")
+        self.bar_words.setFixedHeight(4)
         self.bar_words.setTextVisible(False)
-        self.bar_words.setStyleSheet("QProgressBar { background: rgba(120, 120, 120, 0.2); border-radius: 3px; } QProgressBar::chunk { background: #3b82f6; border-radius: 3px; }")
         w_box.addWidget(self.lbl_usage_words)
         w_box.addWidget(self.bar_words)
         meter_grid.addLayout(w_box)
 
         # 2. Meeting Audio Minutes
         m_box = QVBoxLayout()
+        m_box.setSpacing(4)
         self.lbl_usage_minutes = QLabel("Meeting Audio: 0 / 180 mins this week")
-        self.lbl_usage_minutes.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self.lbl_usage_minutes.setStyleSheet("font-size: 11.5px; font-weight: 500;")
         self.bar_minutes = QProgressBar()
-        self.bar_minutes.setFixedHeight(6)
+        self.bar_minutes.setObjectName("settingsUsageBar")
+        self.bar_minutes.setFixedHeight(4)
         self.bar_minutes.setTextVisible(False)
-        self.bar_minutes.setStyleSheet("QProgressBar { background: rgba(120, 120, 120, 0.2); border-radius: 3px; } QProgressBar::chunk { background: #10b981; border-radius: 3px; }")
         m_box.addWidget(self.lbl_usage_minutes)
         m_box.addWidget(self.bar_minutes)
         meter_grid.addLayout(m_box)
 
         # 3. Meeting Count
         c_box = QVBoxLayout()
+        c_box.setSpacing(4)
         self.lbl_usage_meetings = QLabel("Meetings Recorded: 0 / 5 sessions this week")
-        self.lbl_usage_meetings.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self.lbl_usage_meetings.setStyleSheet("font-size: 11.5px; font-weight: 500;")
         self.bar_meetings = QProgressBar()
-        self.bar_meetings.setFixedHeight(6)
+        self.bar_meetings.setObjectName("settingsUsageBar")
+        self.bar_meetings.setFixedHeight(4)
         self.bar_meetings.setTextVisible(False)
-        self.bar_meetings.setStyleSheet("QProgressBar { background: rgba(120, 120, 120, 0.2); border-radius: 3px; } QProgressBar::chunk { background: #8b5cf6; border-radius: 3px; }")
         c_box.addWidget(self.lbl_usage_meetings)
         c_box.addWidget(self.bar_meetings)
         meter_grid.addLayout(c_box)
 
         # 4. Ask VOX Queries
         q_box = QVBoxLayout()
+        q_box.setSpacing(4)
         self.lbl_usage_ask_vox = QLabel("Ask VOX Queries: 0 / 10 queries this week")
-        self.lbl_usage_ask_vox.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self.lbl_usage_ask_vox.setStyleSheet("font-size: 11.5px; font-weight: 500;")
         self.bar_ask_vox = QProgressBar()
-        self.bar_ask_vox.setFixedHeight(6)
+        self.bar_ask_vox.setObjectName("settingsUsageBar")
+        self.bar_ask_vox.setFixedHeight(4)
         self.bar_ask_vox.setTextVisible(False)
-        self.bar_ask_vox.setStyleSheet("QProgressBar { background: rgba(120, 120, 120, 0.2); border-radius: 3px; } QProgressBar::chunk { background: #f59e0b; border-radius: 3px; }")
         q_box.addWidget(self.lbl_usage_ask_vox)
         q_box.addWidget(self.bar_ask_vox)
         meter_grid.addLayout(q_box)
 
         s_lay.addLayout(meter_grid)
 
-        s_lay.addSpacing(6)
-        lbl_reset_note = QLabel("ℹ️ Quota resets every Monday at 00:00 UTC (05:30 IST). Audio, notes, and local files never leave your PC.")
-        lbl_reset_note.setStyleSheet("font-size: 11px; opacity: 0.7;")
+        s_lay.addSpacing(4)
+        lbl_reset_note = QLabel("Quota resets every Monday at 00:00 UTC (05:30 IST). Audio, notes, and local files never leave your PC.")
+        lbl_reset_note.setObjectName("settingsMuted")
         lbl_reset_note.setWordWrap(True)
         s_lay.addWidget(lbl_reset_note)
 
@@ -1144,8 +1185,9 @@ class SettingsWorkspaceWidget(QWidget):
         self.btn_sync_sub.clicked.connect(self._on_sync_subscription_clicked)
         sub_btns.addWidget(self.btn_sync_sub)
 
-        self.btn_manage_web = QPushButton("Web Account Dashboard ↗")
+        self.btn_manage_web = QPushButton(" Web Account Dashboard")
         self.btn_manage_web.setObjectName("secondaryBtn")
+        self.btn_manage_web.setIconSize(QSize(13, 13))
         self.btn_manage_web.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_manage_web.clicked.connect(self._on_manage_web_clicked)
         sub_btns.addWidget(self.btn_manage_web)
@@ -1231,7 +1273,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.btn_disconnect_cal.clicked.connect(self._on_disconnect_calendar_clicked)
         cal_btns.addWidget(self.btn_disconnect_cal)
 
-        self.btn_open_calendar_hub = QPushButton("Manage Accounts & Calendars →")
+        self.btn_open_calendar_hub = QPushButton("Manage Accounts && Calendars →")
         self.btn_open_calendar_hub.setObjectName("dawnBtn")
         self.btn_open_calendar_hub.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_calendar_hub.clicked.connect(self.open_calendar_requested.emit)
@@ -1316,8 +1358,11 @@ class SettingsWorkspaceWidget(QWidget):
                 self.btn_auth_action.clicked.connect(self._on_login_clicked)
 
             if is_pro:
-                self.lbl_plan_badge.setText("👑 VOX PRO (Active) · Unlimited")
-                self.lbl_plan_badge.setStyleSheet("color: #10b981; font-weight: 700; font-size: 12px; padding: 4px 8px; border-radius: 6px; background: rgba(16, 185, 129, 0.12);")
+                self.lbl_plan_badge.setText("VOX PRO (Active) · Unlimited")
+                self.lbl_plan_badge.setStyleSheet(
+                    "color: #059669; font-weight: 700; font-size: 11.5px; padding: 3px 10px; "
+                    "border-radius: 10px; min-height: 20px; background: rgba(16, 185, 129, 0.14);"
+                )
                 self.btn_upgrade_pro.setVisible(False)
                 self.lbl_usage_words.setText(f"Voice Typing: {int(usage.get('dictation_words') or 0):,} words this week (Unlimited)")
                 self.bar_words.setMaximum(100)
@@ -1336,13 +1381,22 @@ class SettingsWorkspaceWidget(QWidget):
                 days_rem = int(status.get("trial_days_remaining", 0) or 0)
                 if not signed_in:
                     self.lbl_plan_badge.setText("GUEST · Sign in with Google for 10-Day AI Trial")
-                    self.lbl_plan_badge.setStyleSheet("color: #64748b; font-weight: 700; font-size: 12px; padding: 4px 8px; border-radius: 6px; background: rgba(100, 116, 139, 0.12);")
+                    self.lbl_plan_badge.setStyleSheet(
+                        "color: #64748b; font-weight: 700; font-size: 11.5px; padding: 3px 10px; "
+                        "border-radius: 10px; min-height: 20px; background: rgba(100, 116, 139, 0.12);"
+                    )
                 elif trial_active:
-                    self.lbl_plan_badge.setText(f"✦ 10-DAY FULL TRIAL ({days_rem} day{'s' if days_rem != 1 else ''} left)")
-                    self.lbl_plan_badge.setStyleSheet("color: #10b981; font-weight: 700; font-size: 12px; padding: 4px 8px; border-radius: 6px; background: rgba(16, 185, 129, 0.12);")
+                    self.lbl_plan_badge.setText(f"10-DAY FULL TRIAL ({days_rem} day{'s' if days_rem != 1 else ''} left)")
+                    self.lbl_plan_badge.setStyleSheet(
+                        "color: #059669; font-weight: 700; font-size: 11.5px; padding: 3px 10px; "
+                        "border-radius: 10px; min-height: 20px; background: rgba(16, 185, 129, 0.14);"
+                    )
                 else:
                     self.lbl_plan_badge.setText("TRIAL ENDED · Typing & Recording Free Forever")
-                    self.lbl_plan_badge.setStyleSheet("color: #f59e0b; font-weight: 700; font-size: 12px; padding: 4px 8px; border-radius: 6px; background: rgba(245, 158, 11, 0.12);")
+                    self.lbl_plan_badge.setStyleSheet(
+                        "color: #d97706; font-weight: 700; font-size: 11.5px; padding: 3px 10px; "
+                        "border-radius: 10px; min-height: 20px; background: rgba(245, 158, 11, 0.14);"
+                    )
                 self.btn_upgrade_pro.setVisible(True)
 
                 w_used = int(usage.get("dictation_words") or 0)
@@ -1455,10 +1509,10 @@ class SettingsWorkspaceWidget(QWidget):
             self.status_toast.emit("Synchronizing", "Refreshing entitlement token and usage with cloud...")
 
     def _build_privacy_page(self) -> QWidget:
-        page, lay = self._page_shell("Data and Privacy", "Manage local SQLite retention, backups, and selective data removal.")
+        page, lay = self._page_shell("Data and Privacy", "Manage local data retention, full backups, and selective data removal.")
 
         card_ret, ret_lay = self._make_card()
-        self.combo_retention = QComboBox()
+        self.combo_retention = self._make_combo(min_width=180, max_width=240)
         self.combo_retention.setAccessibleName("Data auto-retention window")
         self.combo_retention.setAccessibleDescription("Automatically prune old records past the selected window")
         for lbl, days in (("Keep Forever", 0), ("7 Days", 7), ("30 Days", 30), ("90 Days", 90)):
@@ -1476,7 +1530,7 @@ class SettingsWorkspaceWidget(QWidget):
 
         card_wipe, w_lay = self._make_card()
         lbl_w = QLabel("Selective Data Deletion")
-        lbl_w.setStyleSheet("font-size: 13.5px; font-weight: 700;")
+        lbl_w.setStyleSheet("font-size: 13.5px; font-weight: 600;")
         w_lay.addWidget(lbl_w)
 
         self._wipe_checks: Dict[str, QCheckBox] = {}
@@ -1484,12 +1538,14 @@ class SettingsWorkspaceWidget(QWidget):
             ("dictation", "Dictation History"),
             ("vocabulary", "Custom Dictionary Words"),
             ("snippets", "Voice Snippets"),
-            ("notes", "Scratchpad Notes & Version History"),
-            ("meetings", "Recorded Meetings, Transcripts & Audio/Video Files"),
+            ("notes", "Scratchpad Notes && Version History"),
+            ("meetings", "Recorded Meetings, Transcripts && Audio/Video Files"),
         ):
             cb = QCheckBox(lbl_txt)
-            cb.setAccessibleName(f"Select {lbl_txt} for deletion")
-            cb.setAccessibleDescription(f"Include {lbl_txt} in permanent deletion")
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            clean_acc = lbl_txt.replace("&&", "&")
+            cb.setAccessibleName(f"Select {clean_acc} for deletion")
+            cb.setAccessibleDescription(f"Include {clean_acc} in permanent deletion")
             self._wipe_checks[key] = cb
             w_lay.addWidget(cb)
 
@@ -2095,7 +2151,20 @@ class SettingsWorkspaceWidget(QWidget):
 
     def apply_theme(self, theme_name: str) -> None:
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
+        is_dark = self._theme == "dark"
         t = get_theme_tokens(self._theme)
+        tick_url = _get_checkbox_tick_url("#0B0F19" if is_dark else "#FFFFFF")
+        tick_img_rule = f"image: url({tick_url});" if tick_url else ""
+        chev_up_url = _get_cached_vector_icon_url("chevron_up", t["text_secondary"], 10)
+        chev_dn_url = _get_cached_vector_icon_url("chevron_down", t["text_secondary"], 10)
+        spin_arrows_qss = (
+            f"QSpinBox::up-arrow {{ image: url({chev_up_url}); width: 9px; height: 9px; }}"
+            f"QSpinBox::down-arrow {{ image: url({chev_dn_url}); width: 9px; height: 9px; }}"
+            if (chev_up_url and chev_dn_url)
+            else ""
+        )
+        if hasattr(self, "btn_manage_web"):
+            self.btn_manage_web.setIcon(get_icon("external_link", t["text_secondary"], 13))
         self.setStyleSheet(
             f"""
             SettingsWorkspaceWidget, QScrollArea, QWidget#settingsScrollBody {{ background-color: {t['bg']}; color: {t['text']}; }}
@@ -2103,77 +2172,134 @@ class SettingsWorkspaceWidget(QWidget):
             QLabel#settingsMuted {{ color: {t['text_muted']}; font-size: 11.5px; }}
             QFrame#settingsCard {{
                 background-color: {t['surface']};
-                border: 1px solid {t['border']};
-                border-radius: 12px;
+                border: 1px solid {t['outline_variant']};
+                border-radius: 14px;
+            }}
+            QFrame#settingsRowDivider {{
+                background-color: {t['outline_variant']};
+                border: none;
             }}
             QPushButton#keycapBtn {{
-                background-color: {t['surface_well']};
-                color: {t['text']};
+                background-color: {t['surface_container']};
+                color: {t['text_primary']};
                 border: 1px solid {t['keycap_border']};
-                border-bottom: 2px solid {t['line_hover']};
+                border-bottom: 2px solid {t['border']};
                 border-radius: 8px;
-                padding: 6px 12px;
+                padding: 5px 12px;
                 font-size: 11.5px;
-                font-weight: 700;
+                font-weight: 600;
             }}
-            QPushButton#keycapBtn:hover {{ background-color: {t['sidebar_active']}; }}
+            QPushButton#keycapBtn:hover {{ background-color: {t['accent_dawn']}; color: {t['accent_dawn_text']}; }}
             QPushButton#dawnBtn {{
                 background-color: {t['dawn_btn_bg']};
                 color: {t['dawn_btn_text']};
                 border: 1px solid {t['dawn_btn_border']};
-                border-radius: 8px;
-                padding: 7px 14px;
-                font-weight: 700;
-            }}
-            QPushButton#dangerBtn {{
-                background-color: transparent;
-                color: {t['accent_crimson']};
-                border: 1px solid {t['accent_crimson']};
-                border-radius: 8px;
+                border-radius: 9px;
                 padding: 6px 14px;
-                font-weight: 600;
-            }}
-            QPushButton#dangerBtn:hover {{ background-color: rgba(255, 87, 87, 0.12); }}
-            QComboBox, QSpinBox, QLineEdit {{
-                background-color: {t['input_bg']};
-                color: {t['text']};
-                border: 1px solid {t['input_border']};
-                border-radius: 8px;
-                padding: 5px 10px;
-                font-size: 12.5px;
-                min-height: 20px;
-            }}
-            QComboBox:hover, QSpinBox:hover, QLineEdit:hover {{
-                border-color: {t['line_hover']};
-            }}
-            QComboBox:focus, QSpinBox:focus, QLineEdit:focus {{
-                border-color: {t['input_focus_border']};
-            }}
-            QComboBox QAbstractItemView {{
-                background-color: {t['surface']};
-                color: {t['text']};
-                border: 1px solid {t['border']};
-                selection-background-color: {t['sidebar_active']};
-                selection-color: {t['text']};
-            }}
-            QPushButton {{
-                background-color: {t['secondary_btn_bg']};
-                color: {t['text']};
-                border: 1px solid {t['border']};
-                border-radius: 8px;
-                padding: 6px 12px;
                 font-size: 12px;
                 font-weight: 600;
             }}
+            QPushButton#dawnBtn:hover {{ background-color: {t['accent_dawn_hover']}; }}
+            QPushButton#dangerBtn {{
+                background-color: transparent;
+                color: {t['status_danger_text']};
+                border: 1px solid {t['status_danger']};
+                border-radius: 9px;
+                padding: 6px 14px;
+                font-weight: 600;
+            }}
+            QPushButton#dangerBtn:hover {{ background-color: {t['status_danger_bg']}; }}
+            QLineEdit {{
+                background-color: {t['input_bg']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 9px;
+                padding: 5px 11px;
+                font-size: 12.5px;
+                min-height: 22px;
+            }}
+            QLineEdit:hover {{ border-color: {t['border']}; }}
+            QLineEdit:focus {{ border: 1.5px solid {t['input_focus_border']}; }}
+            QSpinBox {{
+                background-color: {t['surface_container']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 8px;
+                padding: 4px 10px;
+                font-size: 12.5px;
+                font-weight: 500;
+                min-height: 22px;
+            }}
+            QSpinBox:hover {{ background-color: {t['surface_hover']}; border-color: {t['border']}; }}
+            QSpinBox:focus {{ background-color: {t['surface']}; border: 1.5px solid {t['input_focus_border']}; }}
+            QSpinBox::up-button {{
+                subcontrol-origin: border;
+                subcontrol-position: top right;
+                width: 20px;
+                border: none;
+                border-left: 1px solid {t['outline_variant']};
+                border-top-right-radius: 7px;
+                background: transparent;
+            }}
+            QSpinBox::down-button {{
+                subcontrol-origin: border;
+                subcontrol-position: bottom right;
+                width: 20px;
+                border: none;
+                border-left: 1px solid {t['outline_variant']};
+                border-bottom-right-radius: 7px;
+                background: transparent;
+            }}
+            QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+                background-color: {t['surface_container_high']};
+            }}
+            {spin_arrows_qss}
+            QProgressBar#settingsUsageBar {{
+                background-color: {t['surface_container']};
+                border: none;
+                border-radius: 2px;
+            }}
+            QProgressBar#settingsUsageBar::chunk {{
+                background-color: {t['accent']};
+                border-radius: 2px;
+            }}
+            QPushButton {{
+                background-color: {t['surface']};
+                color: {t['text_primary']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 9px;
+                padding: 5px 12px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
             QPushButton:hover {{
-                background-color: {t['sidebar_hover']};
-                border-color: {t['line_hover']};
+                background-color: {t['surface_hover']};
+                border-color: {t['border']};
             }}
             QCheckBox {{
-                color: {t['text']};
+                color: {t['text_primary']};
                 background: transparent;
-                spacing: 8px;
+                spacing: 10px;
+                font-size: 13px;
+                padding: 2px 0px;
             }}
+            QCheckBox::indicator {{
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border: 1.5px solid {t['border']};
+                background-color: {t['surface']};
+            }}
+            QCheckBox::indicator:hover {{
+                border-color: {t['accent']};
+                background-color: {t['accent_dawn_tint']};
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {t['accent']};
+                border-color: {t['accent']};
+                {tick_img_rule}
+            }}
+            {get_scrollbar_qss(self._theme)}
             """
         )
         self.sub_nav.setStyleSheet(
@@ -2183,15 +2309,20 @@ class SettingsWorkspaceWidget(QWidget):
         for lbl in (self.lbl_group1, self.lbl_group2):
             lbl.setStyleSheet(f"color: {t['text_dim']}; font-size: 10px; font-weight: 700; letter-spacing: 0.08em; padding-left: 8px;")
         nav_qss = (
-            f"QPushButton {{ text-align: left; padding: 6px 12px; border-radius: 8px; border: none; "
-            f"background: transparent; color: {t['text_muted']}; font-size: 13px; font-weight: 500; }}"
-            f"QPushButton:hover {{ background: {t['sidebar_hover']}; color: {t['text']}; }}"
-            f"QPushButton:checked {{ background: {t['sidebar_active']}; color: {t['text']}; font-weight: 700; }}"
+            f"QPushButton {{ text-align: left; padding: 6px 12px; border-radius: 17px; border: none; "
+            f"background: transparent; color: {t['text_secondary']}; font-size: 13px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background: {t['sidebar_hover']}; color: {t['text_primary']}; }}"
+            f"QPushButton:checked {{ background: {t['sidebar_active']}; color: {t['accent_dawn_text']}; font-weight: 600; }}"
         )
         for btn in self._nav_buttons:
             btn.setStyleSheet(nav_qss)
+        self._refresh_sub_nav_icons()
         for sw in self._toggles:
             sw.set_theme(self._theme)
+        for cmb in getattr(self, "_flat_combos", []):
+            cmb.set_theme(self._theme)
+        for info_btn in getattr(self, "_info_buttons", []):
+            info_btn.set_theme(self._theme)
 
     set_theme = apply_theme
 

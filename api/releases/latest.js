@@ -12,8 +12,8 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.7.0",
-    "build_number": 270,
+    "version": "2.8.0",
+    "build_number": 280,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
@@ -21,8 +21,8 @@ module.exports = async function handler(req, res) {
     "product_name": "VOX \u2014 Local AI Voice Assistant",
     "release_date": "2026-12-04",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 229050886,
-    "sha256": "b2a2cad91c0525829ca9f06e400f5db82735ab582fa526b8b298f93034be7977",
+    "installer_size_bytes": 229073347,
+    "sha256": "d821cf54a3e0a207c548758a9f8c6d1b37fc0ca06abb0f8104faca2419952163",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,6 +35,7 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
+      "Corner-to-Corner 2026 Google Material 3 Unification (v2.8.0): Unified every page, tab, drawer, and dialog across the desktop app under one calm Google Material 3 design language—replacing unscoped page stylesheets and flat Win95 controls with scoped M3 styles, explicit 16x16 checkboxes with crisp vector checkmarks, custom spinbox chevrons, vivid Dark Mode active toggles, and 20 new 2x DPI vector icons (zero broken tofu emoji boxes anywhere); moved permanent instructional subtitles into circular hover/click (i) info badges across Home, Dictionary, Snippets, Style, Scratchpad, Insights, Calendar, Calendar Connect, and all 6 Settings tabs; upgraded all 14 Settings dropdowns plus Dictionary, Snippets, Calendar, Scratchpad, and Call Consent dropdowns to flat vector-chevron VoxFlatComboBox controls; removed local SQLite jargon from Calendar; added gridlined charts and horizontal proportion bars in Insights; rebuilt the VOX Pro Upgrade dialog with scoped borders and full-height visible CTAs; fixed Floating Scratchpad toolbar overlap & wrapping AI chips; fixed Live Notetaker Drawer squeezed top bar, unclipped Workspace pill & wrapped lists; fixed Meeting Knowledge clipping chips with wrapping VoxFlowLayout; and fixed & mnemonic escaping across Settings and dialogs.",
       "Notetaker & Ask VOX 2026 Material 3 Overhaul (v2.7.0 — 94 Improvements): Differentiated per-meeting post-call processing from global banners with an inline 5-step progress strip inside This Meeting (calm human stage labels without PyAnnote/WeSpeaker/Cohere/Qwen jargon or emojis), tonal Step X/5 pills on the owning meeting row in the left library, and a clickable top-bar background pill explicitly naming the processing meeting when browsing elsewhere; made Ask VOX warm and conversational like Gemini/ChatGPT (first-name greetings listing real human meeting titles and dates, zero robotic lecturing, and zero leaked Meeting #300/#299 internal database IDs); moved permanent subtitle clutter into hover/click (i) info badges beside Overall Meeting Intelligence, Meeting Knowledge, Ask VOX, and meeting diagnostics; replaced all Windows 95 QComboBox dropdowns with flat Material 3 vector-chevron controls; eliminated right-edge scope clipping; added clickable follow-up chips, floating scroll-to-bottom button, ghost-free chat clearing, clickable KPI navigation cards, auto-hiding Reset button, and synced left-library selection.",
       "Smart Onboarding Tour Lifecycle & Google Material 3 Redesign (v2.6.3): Shows once for genuine first-time users on first visible open (including first Dashboard open after silent Windows login boot); never auto-shows again after Finish, Skip, Esc, or closing via X; never nags established/upgrading users with existing history; and never interrupts an active Teams/Zoom/Meet call or dictation. Replaying from Sidebar Tour, Settings, or Command Palette always resets cleanly to Step 1 and centers safely on multi-monitor/DPI screens. Redesigned all 4 steps with Google Material 3 calm whitespace (55%+ less copy), smooth OutCubic animated progress bar and morphing step indicators, gentle page reveal transitions respecting reduced motion, live-breathing obsidian Flow Bar preview, miniature Light/Dark theme swatches, 1-click segmented Flow Bar edge pills, and crisp vector icons.",
       "Call-Only Video Privacy Guard, WASAPI Call Detection & Real-Time Meeting Mute Guard (v2.6.2): Eliminated Teams Meeting compact view PiP hijacking, false full-desktop capture when minimizing Teams, and GetDC(0) occlusion leaks across VOX Notetaker/Excel/browsers/desktop; enabled Per-Monitor V2 DPI awareness, DWM shadow cropping, DPI partial-render margin trimming, clean 16:9 HD canvas normalization, multi-monitor negative coordinate clamping, and Teams/Zoom Web browser tab-switch privacy blocking; added pure-ctypes Windows 11 WASAPI live call detection (fixing missed popups when ConsentStore freezes or mic is muted), live Open Notes meeting title resolution, and real-time meeting-mute mic suppression across Teams, Zoom, Google Meet, Webex, and Windows hardware mute.",
