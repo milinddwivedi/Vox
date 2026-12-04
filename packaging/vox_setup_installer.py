@@ -269,7 +269,7 @@ def register_windows_uninstaller(install_dir: Path, uninstaller_exe: Path, versi
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY) as key:
             winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
-            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version or "2.10.2")
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version or "2.11.0")
             winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "VOX Local AI")
             winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(install_dir))
             winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(install_dir / EXE_NAME))

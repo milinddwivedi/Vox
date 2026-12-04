@@ -559,6 +559,8 @@ class PostCallEnglishASRPipeline:
         threshold: float = DEFAULT_DIARIZATION_THRESHOLD,
         min_cluster_sec: float = DEFAULT_MIN_CLUSTER_SEC,
         cancel_check: Optional[Callable[[], bool]] = None,
+        expected_remote_count: Optional[int] = None,
+        extract_voiceprints: bool = True,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Run sherpa-onnx PyAnnote + WeSpeaker neural diarization on system audio track."""
         ok_dia, msg_dia = self.model_manager.verify_artifact("meeting_diarization")
@@ -616,11 +618,53 @@ class PostCallEnglishASRPipeline:
                 del sd
                 gc.collect()
             turns, stats = consolidate_diarization_turns(raw_turns, min_cluster_sec=min_cluster_sec)
+            cluster_profiles_json: Dict[str, Dict[str, Any]] = {}
+            merged_1on1 = False
+            if extract_voiceprints and turns and not (cancel_check and cancel_check()):
+                try:
+                    from voxlocal.engine.speaker_intelligence import (
+                        consolidate_1on1_oversplit_clusters,
+                        extract_cluster_embeddings,
+                    )
+
+                    wespeaker_path = str(dia_dir / "wespeaker_en_voxceleb_resnet34_LM.onnx")
+                    cluster_profiles = extract_cluster_embeddings(
+                        sys_audio,
+                        turns,
+                        wespeaker_path,
+                        num_threads=min(4, self.num_threads),
+                    )
+                    turns, cluster_profiles, merged_1on1 = consolidate_1on1_oversplit_clusters(
+                        turns,
+                        cluster_profiles,
+                        expected_remote_count=expected_remote_count,
+                    )
+                    if merged_1on1:
+                        stats["num_clusters_final"] = len(cluster_profiles)
+                        stats["speaker_durations"] = {
+                            k: round(float(v.get("speech_sec") or 0.0), 2)
+                            for k, v in cluster_profiles.items()
+                        }
+                    cluster_profiles_json = {
+                        lbl: {
+                            "raw_label": str(p.get("raw_label") or lbl),
+                            "speech_sec": round(float(p.get("speech_sec") or 0.0), 2),
+                            "turn_count": int(p.get("turn_count") or 0),
+                            "embedding_b64": str(p.get("embedding_b64") or ""),
+                            "embedding_dim": int(p.get("embedding_dim") or 0),
+                        }
+                        for lbl, p in cluster_profiles.items()
+                    }
+                except Exception as vp_exc:
+                    logger.debug("Voiceprint cluster extraction skipped: %s", vp_exc)
+
             stats["enabled"] = True
             stats["elapsed_sec"] = round(time.perf_counter() - t0, 2)
             stats["threshold"] = float(threshold)
             stats["raw_turns"] = len(raw_turns)
             stats["merged_turns"] = len(turns)
+            stats["merged_1on1_oversplit"] = bool(merged_1on1)
+            stats["cluster_profiles"] = cluster_profiles_json
             stats["fallback_reason"] = ""
             logger.info(
                 "Neural diarization complete in %.2fs: %d turns -> %d speakers (raw clusters=%d)",
@@ -649,6 +693,8 @@ class PostCallEnglishASRPipeline:
         diarization_threshold: float = DEFAULT_DIARIZATION_THRESHOLD,
         echo_bleed_suppression: bool = True,
         glossary_correction: bool = True,
+        expected_remote_count: Optional[int] = None,
+        extract_voiceprints: bool = True,
         progress_callback: Optional[Callable[[str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
         pause_check: Optional[Callable[[], bool]] = None,
@@ -803,7 +849,52 @@ class PostCallEnglishASRPipeline:
                 threshold=diarization_threshold,
                 min_cluster_sec=DEFAULT_MIN_CLUSTER_SEC,
                 cancel_check=cancel_check,
+                expected_remote_count=expected_remote_count,
+                extract_voiceprints=extract_voiceprints,
             )
+
+        # Fallback voiceprint centroid extraction for single-speaker calls when diarization
+        # was disabled or produced 0 turns on short audio, so voiceprint matching still works
+        if (
+            extract_voiceprints
+            and not diar_stats.get("cluster_profiles")
+            and sys_chunks
+            and sys_audio.size >= int(1.5 * SR)
+            and not (cancel_check and cancel_check())
+        ):
+            try:
+                dia_dir = self.model_manager.get_artifact_dir("meeting_diarization")
+                wespeaker_path = dia_dir / "wespeaker_en_voxceleb_resnet34_LM.onnx"
+                if wespeaker_path.is_file():
+                    from voxlocal.engine.speaker_intelligence import extract_cluster_embeddings
+
+                    synth_turns = [
+                        {
+                            "start_sec": float(ch["start_sec"]),
+                            "end_sec": float(ch["end_sec"]),
+                            "speaker": "Speaker 1",
+                        }
+                        for ch in sys_chunks
+                    ]
+                    fb_profiles = extract_cluster_embeddings(
+                        sys_audio,
+                        synth_turns,
+                        str(wespeaker_path),
+                        num_threads=min(4, self.num_threads),
+                    )
+                    if fb_profiles:
+                        diar_stats["cluster_profiles"] = {
+                            lbl: {
+                                "raw_label": str(p.get("raw_label") or lbl),
+                                "speech_sec": round(float(p.get("speech_sec") or 0.0), 2),
+                                "turn_count": int(p.get("turn_count") or 0),
+                                "embedding_b64": str(p.get("embedding_b64") or ""),
+                                "embedding_dim": int(p.get("embedding_dim") or 0),
+                            }
+                            for lbl, p in fb_profiles.items()
+                        }
+            except Exception as fb_vp_exc:
+                logger.debug("Fallback single-speaker voiceprint extraction skipped: %s", fb_vp_exc)
 
         self.last_diarization_stats = diar_stats
 
@@ -819,6 +910,7 @@ class PostCallEnglishASRPipeline:
                         diar_turns,
                         default_speaker=remote_speaker_label or "Speaker 1",
                     )
+                    raw_cluster_lbl = spk
                     # If 1 remote speaker & caller passed an explicit person name (1-on-1 call), keep explicit name
                     # ONLY when the user hasn't already defined a custom speaker_alias for this cluster.
                     if (
@@ -829,9 +921,12 @@ class PostCallEnglishASRPipeline:
                     ):
                         spk = remote_speaker_label
                 else:
+                    raw_cluster_lbl = "Speaker 1"
                     spk = remote_speaker_label or "Speaker 1"
+                seg["raw_speaker"] = raw_cluster_lbl
             else:
                 spk = mic_speaker_label
+                seg["raw_speaker"] = mic_speaker_label
             seg["speaker"] = aliases.get(spk, spk)
 
         raw_segments.sort(key=lambda s: (float(s["start_time"]), float(s["end_time"])))

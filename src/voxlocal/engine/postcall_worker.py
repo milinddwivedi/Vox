@@ -114,6 +114,12 @@ def run_postcall_worker_cli(job_json_path: str) -> int:
             diarization_threshold=float(spec.get("diarization_threshold", 0.72) or 0.72),
             echo_bleed_suppression=bool(spec.get("echo_bleed_suppression", True)),
             glossary_correction=bool(spec.get("glossary_correction", True)),
+            expected_remote_count=(
+                int(spec["expected_remote_count"])
+                if spec.get("expected_remote_count") is not None
+                else None
+            ),
+            extract_voiceprints=bool(spec.get("extract_voiceprints", True)),
             progress_callback=_emit_progress,
             cancel_check=lambda: cancel_flag_path.exists(),
             pause_check=lambda: pause_flag_path.exists(),
@@ -226,6 +232,8 @@ class PostCallSubprocessRunner:
         diarization_threshold: float = 0.72,
         echo_bleed_suppression: bool = True,
         glossary_correction: bool = True,
+        expected_remote_count: Optional[int] = None,
+        extract_voiceprints: bool = True,
         progress_callback: Optional[Callable[[str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
         pause_check: Optional[Callable[[], bool]] = None,
@@ -256,6 +264,8 @@ class PostCallSubprocessRunner:
             "diarization_threshold": float(diarization_threshold),
             "echo_bleed_suppression": bool(echo_bleed_suppression),
             "glossary_correction": bool(glossary_correction),
+            "expected_remote_count": expected_remote_count,
+            "extract_voiceprints": bool(extract_voiceprints),
             "progress_path": str(progress_path),
             "result_path": str(result_path),
             "checkpoint_path": str(checkpoint_path),

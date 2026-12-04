@@ -59,6 +59,10 @@ class AppConfig:
     meeting_diarization_threshold: float = 0.72
     meeting_echo_bleed_suppression: bool = True
     meeting_glossary_correction: bool = True
+    # 4-Layer Local Speaker Intelligence (Calendar + WeSpeaker Voiceprints + Live UIA + Transcript)
+    speaker_auto_identify_enabled: bool = True
+    voiceprint_recognition_enabled: bool = True
+    live_participant_capture_enabled: bool = True
 
     # Phase 2 Adaptive Pipeline & Live Meeting Flags (retired for meetings; retained on schema for backward-compatible config loading)
     enable_phase2_asr_pipeline: bool = False

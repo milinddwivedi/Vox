@@ -428,6 +428,44 @@ class LocalDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_ask_vox_scope_session
                     ON ask_vox_messages(scope_key, archived, id);
+
+                CREATE TABLE IF NOT EXISTS speaker_voiceprints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    display_name TEXT NOT NULL,
+                    normalized_name TEXT NOT NULL UNIQUE,
+                    email TEXT DEFAULT '',
+                    embedding_blob BLOB NOT NULL,
+                    embedding_dim INTEGER NOT NULL DEFAULT 256,
+                    embedding_model TEXT NOT NULL DEFAULT 'wespeaker_en_voxceleb_resnet34_LM',
+                    sample_count INTEGER NOT NULL DEFAULT 1,
+                    total_speech_sec REAL NOT NULL DEFAULT 0.0,
+                    source TEXT NOT NULL DEFAULT 'user_confirmed',
+                    confidence REAL NOT NULL DEFAULT 0.90,
+                    last_meeting_id INTEGER NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS meeting_speaker_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    meeting_id INTEGER NOT NULL,
+                    raw_label TEXT NOT NULL,
+                    resolved_name TEXT NOT NULL,
+                    resolution_source TEXT DEFAULT 'unassigned',
+                    confidence REAL DEFAULT 0.0,
+                    suggested_name TEXT DEFAULT '',
+                    suggested_source TEXT DEFAULT '',
+                    suggested_confidence REAL DEFAULT 0.0,
+                    speech_sec REAL DEFAULT 0.0,
+                    embedding_blob BLOB NULL,
+                    embedding_dim INTEGER DEFAULT 256,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(meeting_id, raw_label),
+                    FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_meeting_speaker_profiles_mid
+                    ON meeting_speaker_profiles(meeting_id);
                 """
             )
             # Safe schema migrations for existing databases
@@ -455,6 +493,8 @@ class LocalDatabase:
                 ("calendar_organizer", "ALTER TABLE meetings ADD COLUMN calendar_organizer TEXT DEFAULT '';"),
                 ("calendar_provider", "ALTER TABLE meetings ADD COLUMN calendar_provider TEXT DEFAULT '';"),
                 ("calendar_account_id", "ALTER TABLE meetings ADD COLUMN calendar_account_id TEXT DEFAULT '';"),
+                ("live_participants_json", "ALTER TABLE meetings ADD COLUMN live_participants_json TEXT DEFAULT '[]';"),
+                ("live_speaker_timeline_json", "ALTER TABLE meetings ADD COLUMN live_speaker_timeline_json TEXT DEFAULT '[]';"),
                 ("user_id", "ALTER TABLE meetings ADD COLUMN user_id TEXT DEFAULT 'default';"),
                 ("completeness_report_json", "ALTER TABLE meetings ADD COLUMN completeness_report_json TEXT DEFAULT '';"),
                 ("finalization_reason", "ALTER TABLE meetings ADD COLUMN finalization_reason TEXT DEFAULT '';"),
@@ -1356,6 +1396,8 @@ class LocalDatabase:
             "calendar_organizer",
             "calendar_provider",
             "calendar_account_id",
+            "live_participants_json",
+            "live_speaker_timeline_json",
             "user_id",
             "completeness_report_json",
             "finalization_reason",
@@ -1867,6 +1909,334 @@ class LocalDatabase:
             ).fetchall()
             return {str(r["raw_label"]): str(r["display_name"]) for r in rows}
 
+    @staticmethod
+    def _normalize_speaker_key(name: str) -> str:
+        return " ".join(str(name or "").strip().lower().split())
+
+    def upsert_speaker_voiceprint(
+        self,
+        display_name: str,
+        embedding_bytes: bytes,
+        *,
+        email: str = "",
+        speech_sec: float = 0.0,
+        source: str = "user_confirmed",
+        confidence: float = 0.92,
+        meeting_id: Optional[int] = None,
+        dim: int = 256,
+        embedding_dim: Optional[int] = None,
+        model_name: str = "wespeaker_en_voxceleb_resnet34_LM_cmn",
+    ) -> Optional[int]:
+        """Store or update a local L2-normalized WeSpeaker voiceprint using weighted running averaging."""
+        import numpy as np
+
+        if embedding_dim is not None and embedding_dim > 0:
+            dim = int(embedding_dim)
+
+        disp = " ".join(str(display_name or "").strip().split())
+        norm = self._normalize_speaker_key(disp)
+        if not disp or not norm or not embedding_bytes:
+            return None
+        try:
+            in_vec = np.frombuffer(bytes(embedding_bytes), dtype=np.float32).copy()
+        except Exception:
+            return None
+        if in_vec.size < 32 or not np.all(np.isfinite(in_vec)):
+            return None
+        nrm = float(np.linalg.norm(in_vec))
+        if nrm <= 1e-6:
+            return None
+        in_vec = (in_vec / nrm).astype(np.float32)
+        actual_dim = int(in_vec.size)
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM speaker_voiceprints WHERE normalized_name = ?",
+                (norm,),
+            ).fetchone()
+            if existing is not None:
+                old_blob = existing["embedding_blob"]
+                old_cnt = max(1, int(existing["sample_count"] or 1))
+                old_speech = float(existing["total_speech_sec"] or 0.0)
+                old_src = str(existing["source"] or "")
+                old_conf = float(existing["confidence"] or 0.85)
+                merged_vec = in_vec
+                try:
+                    old_vec = np.frombuffer(bytes(old_blob), dtype=np.float32)
+                    if old_vec.size == actual_dim and np.all(np.isfinite(old_vec)):
+                        # Cap historical weight at 8 so voiceprints stay accurate yet adapt to new microphones
+                        w_old = float(min(old_cnt, 8))
+                        w_new = 1.5 if source == "user_confirmed" else 1.0
+                        comb = (old_vec * w_old) + (in_vec * w_new)
+                        cn = float(np.linalg.norm(comb))
+                        if cn > 1e-6 and np.all(np.isfinite(comb)):
+                            merged_vec = (comb / cn).astype(np.float32)
+                except Exception:
+                    merged_vec = in_vec
+
+                # Never downgrade a user_confirmed voiceprint's source or preferred capitalization
+                keep_disp = disp if (source == "user_confirmed" or old_src != "user_confirmed") else str(existing["display_name"] or disp)
+                keep_src = "user_confirmed" if ("user_confirmed" in (source, old_src)) else source
+                keep_conf = max(old_conf, float(confidence or 0.85))
+                keep_email = str(email or "").strip() or str(existing["email"] or "")
+                conn.execute(
+                    """
+                    UPDATE speaker_voiceprints
+                    SET display_name = ?,
+                        email = ?,
+                        embedding_blob = ?,
+                        embedding_dim = ?,
+                        embedding_model = ?,
+                        sample_count = ?,
+                        total_speech_sec = ?,
+                        source = ?,
+                        confidence = ?,
+                        last_meeting_id = COALESCE(?, last_meeting_id),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        keep_disp,
+                        keep_email,
+                        merged_vec.tobytes(),
+                        actual_dim,
+                        str(model_name or "wespeaker_en_voxceleb_resnet34_LM"),
+                        old_cnt + 1,
+                        round(old_speech + max(0.0, float(speech_sec or 0.0)), 2),
+                        keep_src,
+                        round(keep_conf, 3),
+                        int(meeting_id) if meeting_id is not None else None,
+                        now_ts,
+                        int(existing["id"]),
+                    ),
+                )
+                conn.commit()
+                return int(existing["id"])
+
+            cur = conn.execute(
+                """
+                INSERT INTO speaker_voiceprints (
+                    display_name, normalized_name, email, embedding_blob, embedding_dim,
+                    embedding_model, sample_count, total_speech_sec, source, confidence,
+                    last_meeting_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    disp,
+                    norm,
+                    str(email or "").strip(),
+                    in_vec.tobytes(),
+                    actual_dim,
+                    str(model_name or "wespeaker_en_voxceleb_resnet34_LM"),
+                    1,
+                    round(max(0.0, float(speech_sec or 0.0)), 2),
+                    str(source or "user_confirmed"),
+                    round(float(confidence or 0.90), 3),
+                    int(meeting_id) if meeting_id is not None else None,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid) if cur.lastrowid else None
+
+    def list_speaker_voiceprints(self, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._read_connect() as conn:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, display_name, normalized_name, email, embedding_blob, embedding_dim,
+                           embedding_model, sample_count, total_speech_sec, source, confidence,
+                           last_meeting_id, created_at, updated_at
+                    FROM speaker_voiceprints
+                    ORDER BY sample_count DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            except sqlite3.OperationalError:
+                return []
+
+    def delete_speaker_voiceprint(self, voiceprint_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM speaker_voiceprints WHERE id = ?", (int(voiceprint_id),))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def clear_all_speaker_voiceprints(self) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM speaker_voiceprints")
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def replace_meeting_speaker_profiles(
+        self,
+        meeting_id: int,
+        profiles: List[Dict[str, Any]],
+    ) -> None:
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM meeting_speaker_profiles WHERE meeting_id = ?", (int(meeting_id),))
+            for prof in (profiles or []):
+                raw_lbl = str(prof.get("raw_label") or "").strip()
+                if not raw_lbl:
+                    continue
+                res_name = str(prof.get("resolved_name") or raw_lbl).strip() or raw_lbl
+                emb = prof.get("embedding_blob")
+                if isinstance(emb, memoryview):
+                    emb = bytes(emb)
+                conn.execute(
+                    """
+                    INSERT INTO meeting_speaker_profiles (
+                        meeting_id, raw_label, resolved_name, resolution_source, confidence,
+                        suggested_name, suggested_source, suggested_confidence,
+                        speech_sec, embedding_blob, embedding_dim, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(meeting_id),
+                        raw_lbl,
+                        res_name,
+                        str(prof.get("resolution_source") or "unassigned"),
+                        round(float(prof.get("confidence") or 0.0), 3),
+                        str(prof.get("suggested_name") or "").strip(),
+                        str(prof.get("suggested_source") or "").strip(),
+                        round(float(prof.get("suggested_confidence") or 0.0), 3),
+                        round(float(prof.get("speech_sec") or 0.0), 2),
+                        emb if isinstance(emb, (bytes, bytearray)) else None,
+                        int(prof.get("embedding_dim") or 256),
+                        now_ts,
+                    ),
+                )
+            conn.commit()
+
+    def get_meeting_speaker_profiles(self, meeting_id: int) -> List[Dict[str, Any]]:
+        with self._read_connect() as conn:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, meeting_id, raw_label, resolved_name, resolution_source, confidence,
+                           suggested_name, suggested_source, suggested_confidence,
+                           speech_sec, embedding_blob, embedding_dim, updated_at
+                    FROM meeting_speaker_profiles
+                    WHERE meeting_id = ?
+                    ORDER BY speech_sec DESC, raw_label ASC
+                    """,
+                    (int(meeting_id),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            except sqlite3.OperationalError:
+                return []
+
+    def update_meeting_speaker_profile_name(
+        self,
+        meeting_id: int,
+        old_name_or_raw: str,
+        new_name: str,
+        *,
+        source: str = "user_confirmed",
+        confidence: float = 1.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Update a meeting speaker profile when user renames a speaker, returning the matched profile (with embedding)."""
+        old_c = str(old_name_or_raw or "").strip()
+        new_c = str(new_name or "").strip()
+        if not old_c or not new_c:
+            return None
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            try:
+                row = conn.execute(
+                    """
+                    SELECT * FROM meeting_speaker_profiles
+                    WHERE meeting_id = ? AND (resolved_name = ? OR raw_label = ?)
+                    ORDER BY CASE WHEN resolved_name = ? THEN 0 ELSE 1 END
+                    LIMIT 1
+                    """,
+                    (int(meeting_id), old_c, old_c, old_c),
+                ).fetchone()
+                if row is None:
+                    return None
+                conn.execute(
+                    """
+                    UPDATE meeting_speaker_profiles
+                    SET resolved_name = ?, resolution_source = ?, confidence = ?,
+                        suggested_name = '', suggested_source = '', suggested_confidence = 0.0,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_c, str(source), round(float(confidence), 3), now_ts, int(row["id"])),
+                )
+                conn.commit()
+                out = dict(row)
+                out["resolved_name"] = new_c
+                out["resolution_source"] = str(source)
+                out["confidence"] = round(float(confidence), 3)
+                return out
+            except sqlite3.OperationalError:
+                return None
+
+    def list_known_participant_names(self, limit: int = 150) -> List[str]:
+        """Collect clean known colleague/participant names across voiceprints, aliases, calendars & 1:1 calls."""
+        names: List[str] = []
+        seen: set[str] = set()
+
+        def _add(raw_n: str) -> None:
+            s = " ".join(str(raw_n or "").strip().split())
+            if not s or len(s) < 2 or len(s) > 64:
+                return
+            low = s.lower()
+            if low in ("you", "you (mic)", "me", "speaker", "unknown", "unassigned", "remote", "team", "wfx team"):
+                return
+            if re.fullmatch(r"speaker\s*\d+", low):
+                return
+            if low not in seen:
+                seen.add(low)
+                names.append(s)
+
+        with self._read_connect() as conn:
+            for sql in (
+                "SELECT display_name FROM speaker_voiceprints ORDER BY sample_count DESC, updated_at DESC LIMIT 120",
+                "SELECT DISTINCT display_name FROM speaker_aliases ORDER BY updated_at DESC LIMIT 120",
+            ):
+                try:
+                    for r in conn.execute(sql).fetchall():
+                        _add(r[0])
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                for r in conn.execute(
+                    "SELECT organizer, attendees FROM calendar_events WHERE COALESCE(organizer,'') != '' OR COALESCE(attendees,'') != '' ORDER BY start_time DESC LIMIT 100"
+                ).fetchall():
+                    if r[0]:
+                        _add(str(r[0]).split("<")[0])
+                    raw_a = str(r[1] or "").strip()
+                    if raw_a:
+                        try:
+                            items = json.loads(raw_a) if raw_a.startswith("[") else raw_a.split(",")
+                            for it in items:
+                                cand = str(it or "").split("<")[0].strip()
+                                if "@" in cand:
+                                    cand = cand.split("@", 1)[0].replace(".", " ").replace("_", " ").title()
+                                _add(cand)
+                        except Exception:
+                            pass
+            except sqlite3.OperationalError:
+                pass
+            try:
+                for r in conn.execute(
+                    "SELECT live_participants_json FROM meetings WHERE COALESCE(live_participants_json,'') NOT IN ('','[]') ORDER BY id DESC LIMIT 40"
+                ).fetchall():
+                    try:
+                        for it in (json.loads(r[0]) or []):
+                            _add(str(it or ""))
+                    except Exception:
+                        pass
+            except sqlite3.OperationalError:
+                pass
+        return names[: int(limit)]
+
     def get_meeting_speakers(self, meeting_id: int) -> list:
         """Return distinct speakers with turn counts and word statistics for a meeting."""
         with self._read_connect() as conn:
@@ -2111,6 +2481,8 @@ class LocalDatabase:
         with self._lock, self._connect() as conn:
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM rag_chunks_fts WHERE meeting_id = ?", (meeting_id,))
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM meeting_speaker_profiles WHERE meeting_id = ?", (meeting_id,))
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM rag_chunks WHERE meeting_id = ?", (meeting_id,))
             with contextlib.suppress(sqlite3.OperationalError):

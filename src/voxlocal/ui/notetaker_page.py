@@ -20,7 +20,9 @@ from PyQt6.QtGui import QColor, QFontMetrics, QKeySequence, QPainter, QPen, QSho
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QFileDialog,
     QFrame,
@@ -3465,56 +3467,317 @@ class NotetakerPage(QWidget):
         except Exception as exc:
             self.status_toast.emit("Video Playback", f"Could not open video: {exc}")
 
-    def _assign_speakers_dialog(self) -> None:
-        if self._selected_meeting_id is None:
-            return
-        speakers = self.controller.db.get_meeting_speakers(self._selected_meeting_id)
-        if not speakers:
-            self.status_toast.emit("Speakers", "No transcript speaker segments found yet.")
-            return
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Assign Participant Names")
-        dlg.setFixedWidth(420)
+    @staticmethod
+    def _speaker_source_badge_spec(source: str, is_local_mic: bool = False) -> Tuple[str, str]:
+        """Return (badge_label, tone_key) for Material 3 speaker provenance pill."""
+        if is_local_mic:
+            return "Local Mic", "neutral"
+        src = str(source or "").strip().lower()
+        if src == "user_confirmed":
+            return "Confirmed", "green"
+        if src.startswith("voiceprint"):
+            return "Voiceprint", "blue"
+        if src.startswith("uia"):
+            return "Live Call", "teal"
+        if src in ("calendar_1on1", "calendar_elimination", "title_1on1"):
+            return "Calendar", "indigo"
+        if src.startswith("transcript"):
+            return "Transcript", "purple"
+        return "Needs name", "amber"
+
+    def _build_assign_speakers_dialog(
+        self, meeting_id: int
+    ) -> Optional[Tuple[QDialog, Dict[str, QLineEdit], QCheckBox]]:
+        """Build the Google Material 3 Participants & Speakers dialog (testable without blocking exec)."""
+        speakers_raw = self.controller.db.get_meeting_speakers(meeting_id)
+        if not speakers_raw:
+            return None
+
+        # Normalize speaker rows (fixes legacy dict-string rendering bug when get_meeting_speakers returns List[Dict])
+        speaker_rows: List[Dict[str, Any]] = []
+        seen_spk: set[str] = set()
+        for item in speakers_raw:
+            if isinstance(item, dict):
+                sname = str(item.get("speaker") or "").strip()
+                tcnt = int(item.get("turn_count") or 0)
+                wcnt = int(item.get("word_count") or 0)
+            else:
+                sname = str(item or "").strip()
+                tcnt, wcnt = 0, 0
+            if not sname or sname in seen_spk:
+                continue
+            seen_spk.add(sname)
+            speaker_rows.append({"speaker": sname, "turn_count": tcnt, "word_count": wcnt})
+
+        if not speaker_rows:
+            return None
+
+        # Keep remote speakers first, Local Mic ("You (Mic)") cleanly at the bottom
+        speaker_rows.sort(key=lambda r: (1 if r["speaker"] == "You (Mic)" else 0, -int(r["turn_count"])))
+
+        # Load per-meeting speaker provenance profiles & suggestion candidates
+        profiles_by_name: Dict[str, Dict[str, Any]] = {}
+        try:
+            if hasattr(self.controller.db, "get_meeting_speaker_profiles"):
+                for prof in self.controller.db.get_meeting_speaker_profiles(meeting_id) or []:
+                    rname = str(prof.get("resolved_name") or "").strip()
+                    rlbl = str(prof.get("raw_label") or "").strip()
+                    if rname and rname not in profiles_by_name:
+                        profiles_by_name[rname] = prof
+                    if rlbl and rlbl not in profiles_by_name:
+                        profiles_by_name[rlbl] = prof
+        except Exception:
+            pass
+
+        # Build clean autocomplete candidate pool (calendar roster + live call + voiceprints + known colleagues)
+        autocomplete_names: List[str] = []
+        try:
+            from voxlocal.engine.speaker_intelligence import (
+                deduplicate_participant_names,
+                parse_calendar_participant_roster,
+            )
+
+            m_obj = self.controller.db.get_meeting(meeting_id) or {}
+            cal_names, _ = parse_calendar_participant_roster(
+                organizer=str(m_obj.get("calendar_organizer") or ""),
+                attendees=m_obj.get("calendar_attendees") or "",
+                meeting_title=str(m_obj.get("title") or ""),
+            )
+            live_names: List[str] = []
+            try:
+                lp = json.loads(str(m_obj.get("live_participants_json") or "[]"))
+                if isinstance(lp, list):
+                    live_names = [str(x).strip() for x in lp if str(x).strip()]
+            except Exception:
+                pass
+            known_names = (
+                self.controller.db.list_known_participant_names(limit=150)
+                if hasattr(self.controller.db, "list_known_participant_names")
+                else []
+            )
+            autocomplete_names = deduplicate_participant_names(cal_names + live_names + list(known_names or []))
+        except Exception:
+            autocomplete_names = []
+
+        t = get_theme_tokens(self._theme)
+        is_dark = self._theme == "dark"
+        badge_styles = {
+            "blue": (
+                "rgba(138, 180, 248, 0.16)" if is_dark else "#E8F0FE",
+                "#8AB4F8" if is_dark else "#1A73E8",
+            ),
+            "green": (
+                "rgba(129, 201, 149, 0.16)" if is_dark else "#E6F4EA",
+                "#81C995" if is_dark else "#137333",
+            ),
+            "teal": (
+                "rgba(120, 217, 236, 0.16)" if is_dark else "#E4F7FB",
+                "#78D9EC" if is_dark else "#007B83",
+            ),
+            "indigo": (
+                "rgba(168, 199, 250, 0.16)" if is_dark else "#EEF2FF",
+                "#A8C7FA" if is_dark else "#3949AB",
+            ),
+            "purple": (
+                "rgba(215, 174, 251, 0.16)" if is_dark else "#F3E8FD",
+                "#D7AEFB" if is_dark else "#7627BB",
+            ),
+            "amber": (
+                "rgba(253, 214, 99, 0.16)" if is_dark else "#FEF7E0",
+                "#FDD663" if is_dark else "#B06000",
+            ),
+            "neutral": (
+                "rgba(255, 255, 255, 0.08)" if is_dark else "#F1F3F4",
+                t["text_secondary"],
+            ),
+        }
+
+        dlg = QDialog(self if isinstance(self, QWidget) else None)
+        dlg.setWindowTitle("Participants & Speakers")
+        dlg.setMinimumWidth(480)
+        dlg.setMaximumWidth(560)
         dlg.setPalette(get_theme_palette(self._theme))
         dlg.setStyleSheet(get_dialog_qss(self._theme))
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(10)
-        lay.addWidget(QLabel("Map detected speaker labels to real participant names:"))
+        root = QVBoxLayout(dlg)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(14)
+
+        lbl_title = QLabel("Participants & Speakers")
+        lbl_title.setStyleSheet(f"font-size: 16px; font-weight: 600; color: {t['text_primary']};")
+        root.addWidget(lbl_title)
+
+        lbl_sub = QLabel(
+            "Confirm or rename detected speakers. Confirmed names stay on this PC and help VOX recognize colleagues automatically."
+        )
+        lbl_sub.setWordWrap(True)
+        lbl_sub.setStyleSheet(f"font-size: 12.5px; color: {t['text_secondary']};")
+        root.addWidget(lbl_sub)
+
+        scroll = QScrollArea(dlg)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMaximumHeight(360)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll_body = QWidget()
+        scroll_body.setStyleSheet("background: transparent;")
+        rows_lay = QVBoxLayout(scroll_body)
+        rows_lay.setContentsMargins(0, 2, 4, 2)
+        rows_lay.setSpacing(10)
 
         edits: Dict[str, QLineEdit] = {}
-        for spk in speakers:
-            row = QHBoxLayout()
-            lbl = QLabel(str(spk))
-            lbl.setMinimumWidth(140)
-            edit = QLineEdit(str(spk))
-            edits[str(spk)] = edit
-            row.addWidget(lbl)
-            row.addWidget(edit, 1)
-            lay.addLayout(row)
+        card_bg = t["surface_container"]
+        card_border = t["outline_variant"]
+
+        for rinfo in speaker_rows:
+            sname = rinfo["speaker"]
+            tcnt = rinfo["turn_count"]
+            wcnt = rinfo["word_count"]
+            is_mic = sname == "You (Mic)"
+            prof = profiles_by_name.get(sname) or {}
+            res_src = str(prof.get("resolution_source") or ("unassigned" if re.fullmatch(r"Speaker\s*\d+", sname, re.I) else "user_confirmed"))
+            speech_sec = float(prof.get("speech_sec") or 0.0)
+            sugg_name = str(prof.get("suggested_name") or "").strip()
+            sugg_src = str(prof.get("suggested_source") or "").strip()
+
+            card = QFrame(scroll_body)
+            card.setObjectName("speakerCard")
+            card.setStyleSheet(
+                f"QFrame#speakerCard {{ background: {card_bg}; border: 1px solid {card_border}; border-radius: 12px; }}"
+            )
+            c_lay = QVBoxLayout(card)
+            c_lay.setContentsMargins(14, 11, 14, 11)
+            c_lay.setSpacing(8)
+
+            top_row = QHBoxLayout()
+            top_row.setSpacing(8)
+            lbl_name = QLabel(sname)
+            lbl_name.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent;")
+            top_row.addWidget(lbl_name)
+
+            meta_parts: List[str] = []
+            if speech_sec >= 1.0:
+                mins, secs = divmod(int(round(speech_sec)), 60)
+                meta_parts.append(f"{mins}m {secs:02d}s" if mins else f"{secs}s")
+            if tcnt > 0:
+                meta_parts.append(f"{tcnt} turn{'s' if tcnt != 1 else ''}")
+            if wcnt > 0:
+                meta_parts.append(f"{wcnt} words")
+            if meta_parts:
+                lbl_meta = QLabel(" · ".join(meta_parts))
+                lbl_meta.setStyleSheet(f"font-size: 11.5px; color: {t['text_muted']}; border: none; background: transparent;")
+                top_row.addWidget(lbl_meta)
+
+            top_row.addStretch(1)
+
+            badge_text, tone_key = self._speaker_source_badge_spec(res_src, is_local_mic=is_mic)
+            bg_b, fg_b = badge_styles[tone_key]
+            lbl_badge = QLabel(badge_text)
+            lbl_badge.setStyleSheet(
+                f"font-size: 11px; font-weight: 600; color: {fg_b}; background: {bg_b}; "
+                f"border: none; border-radius: 10px; padding: 3px 10px;"
+            )
+            top_row.addWidget(lbl_badge)
+            c_lay.addLayout(top_row)
+
+            edit = QLineEdit(sname, card)
+            edit.setPlaceholderText("Enter participant name...")
+            edit.setMinimumHeight(34)
+            if autocomplete_names and not is_mic:
+                comp = QCompleter(autocomplete_names, edit)
+                comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+                comp.setFilterMode(Qt.MatchFlag.MatchContains)
+                edit.setCompleter(comp)
+            edits[sname] = edit
+            c_lay.addWidget(edit)
+
+            if sugg_name and sugg_name != sname and not is_mic:
+                sugg_row = QHBoxLayout()
+                sugg_row.setContentsMargins(0, 0, 0, 0)
+                sugg_row.setSpacing(6)
+                src_pretty = self._speaker_source_badge_spec(sugg_src, is_local_mic=False)[0]
+                btn_sugg = QPushButton(f'Use "{sugg_name}" · {src_pretty}', card)
+                btn_sugg.setObjectName("speakerSuggestionChip")
+                btn_sugg.setCursor(Qt.CursorShape.PointingHandCursor)
+                bg_s, fg_s = badge_styles["blue"]
+                btn_sugg.setStyleSheet(
+                    f"QPushButton#speakerSuggestionChip {{ font-size: 11.5px; font-weight: 600; color: {fg_s}; background: {bg_s}; "
+                    f"border: none; border-radius: 13px; padding: 5px 13px; min-height: 18px; }}"
+                    f"QPushButton#speakerSuggestionChip:hover {{ background: {'rgba(138, 180, 248, 0.26)' if is_dark else '#D2E3FC'}; }}"
+                )
+                btn_sugg.clicked.connect(lambda _=False, ed=edit, nm=sugg_name: ed.setText(nm))
+                sugg_row.addWidget(btn_sugg)
+                sugg_row.addStretch(1)
+                c_lay.addLayout(sugg_row)
+
+            rows_lay.addWidget(card)
+
+        rows_lay.addStretch(1)
+        scroll.setWidget(scroll_body)
+        root.addWidget(scroll)
+
+        chk_remember = QCheckBox("Remember renamed speakers' voiceprints locally for future meetings", dlg)
+        chk_remember.setChecked(bool(getattr(self.controller.config, "voiceprint_recognition_enabled", True)))
+        chk_remember.setStyleSheet(f"font-size: 12.5px; color: {t['text_secondary']};")
+        root.addWidget(chk_remember)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
         btn_row.addStretch(1)
-        btn_c = QPushButton("Cancel")
+        btn_c = QPushButton("Cancel", dlg)
+        btn_c.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_c.clicked.connect(dlg.reject)
-        btn_ok = QPushButton("Save Names")
+        btn_ok = QPushButton("Save Names", dlg)
+        btn_ok.setObjectName("speakerSavePrimaryBtn")
+        btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ok.setDefault(True)
+        btn_ok.setStyleSheet(
+            f"QPushButton#speakerSavePrimaryBtn {{ background: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; font-weight: 600; "
+            f"border: none; border-radius: 16px; padding: 8px 22px; min-height: 18px; }}"
+            f"QPushButton#speakerSavePrimaryBtn:hover {{ background: {t['primary_btn_hover']}; }}"
+        )
         btn_ok.clicked.connect(dlg.accept)
         btn_row.addWidget(btn_c)
         btn_row.addWidget(btn_ok)
-        lay.addLayout(btn_row)
+        root.addLayout(btn_row)
 
+        return dlg, edits, chk_remember
+
+    def _assign_speakers_dialog(self) -> None:
+        if self._selected_meeting_id is None:
+            return
+        built = self._build_assign_speakers_dialog(self._selected_meeting_id)
+        if built is None:
+            self.status_toast.emit("Speakers", "No transcript speaker segments found yet.")
+            return
+        dlg, edits, chk_remember = built
         if dlg.exec() == QDialog.DialogCode.Accepted:
             changed = 0
+            renamed_count = 0
+            remember_vp = bool(chk_remember.isChecked())
             for old_name, edit in edits.items():
                 new_name = edit.text().strip()
                 if new_name and new_name != old_name:
+                    renamed_count += 1
                     if hasattr(self.controller, "rename_meeting_speaker_and_reindex"):
-                        changed += int(
-                            self.controller.rename_meeting_speaker_and_reindex(
-                                self._selected_meeting_id, old_name, new_name
+                        try:
+                            changed += int(
+                                self.controller.rename_meeting_speaker_and_reindex(
+                                    self._selected_meeting_id,
+                                    old_name,
+                                    new_name,
+                                    remember_voice=remember_vp,
+                                )
+                                or 0
                             )
-                            or 0
-                        )
+                        except TypeError:
+                            changed += int(
+                                self.controller.rename_meeting_speaker_and_reindex(
+                                    self._selected_meeting_id, old_name, new_name
+                                )
+                                or 0
+                            )
                     else:
                         changed += self.controller.db.rename_meeting_speaker(
                             self._selected_meeting_id, old_name, new_name
@@ -3522,7 +3785,8 @@ class NotetakerPage(QWidget):
             self.studio.load_meeting(self._selected_meeting_id)
             if hasattr(self.studio, "tab_knowledge"):
                 self.studio.tab_knowledge.refresh_items()
-            self.status_toast.emit("Speakers Updated", f"Updated {changed} transcript segments.")
+            vp_suffix = " Voiceprint memory updated locally." if (renamed_count > 0 and remember_vp) else ""
+            self.status_toast.emit("Speakers Updated", f"Updated {changed} transcript segments.{vp_suffix}")
 
     def _show_export_menu(self) -> None:
         if self._selected_meeting_id is None:

@@ -912,6 +912,34 @@ class SettingsWorkspaceWidget(QWidget):
             "Separate voices locally and attribute speakers in transcripts.",
             lambda v: self._save_cfg("notetaker_auto_detect_speakers", v),
         )
+        self.sw_speaker_auto_id = self._add_toggle_row(
+            nt_lay,
+            "Automatic Speaker Identification",
+            "Identify real participant names locally using calendar invites, active call roster, and voiceprints.",
+            lambda v: self._save_cfg("speaker_auto_identify_enabled", bool(v)),
+        )
+        self.sw_voiceprint_rec = self._add_toggle_row(
+            nt_lay,
+            "Remember Local Voiceprints",
+            "Learn colleagues' voices on this PC only to recognize speakers across future meetings.",
+            lambda v: self._save_cfg("voiceprint_recognition_enabled", bool(v)),
+        )
+        self.sw_live_participants = self._add_toggle_row(
+            nt_lay,
+            "Read Active Call Participants",
+            "Passively read visible Teams, Zoom, and Google Meet participant names during recording (no bots).",
+            lambda v: self._save_cfg("live_participant_capture_enabled", bool(v)),
+        )
+        self.btn_manage_voiceprints = QPushButton("Manage Voiceprints (0)")
+        self.btn_manage_voiceprints.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_manage_voiceprints.setAccessibleName("Manage Locally Saved Speaker Voiceprints")
+        self.btn_manage_voiceprints.clicked.connect(self._open_voiceprints_dialog)
+        self._add_control_row(
+            nt_lay,
+            "Saved Speaker Voiceprints (100% Local)",
+            "Review or permanently delete locally learned voice signatures stored in SQLite.",
+            self.btn_manage_voiceprints,
+        )
         self.sw_echo_bleed = self._add_toggle_row(
             nt_lay,
             "Echo-Bleed Suppression",
@@ -1713,6 +1741,9 @@ class SettingsWorkspaceWidget(QWidget):
             (self.sw_nt_auto_end, "notetaker_auto_end", True),
             (self.sw_nt_auto_open, "notetaker_auto_open_summary", True),
             (self.sw_nt_speakers, "notetaker_auto_detect_speakers", True),
+            (self.sw_speaker_auto_id, "speaker_auto_identify_enabled", True),
+            (self.sw_voiceprint_rec, "voiceprint_recognition_enabled", True),
+            (self.sw_live_participants, "live_participant_capture_enabled", True),
             (self.sw_echo_bleed, "meeting_echo_bleed_suppression", True),
             (self.sw_glossary_norm, "meeting_glossary_correction", True),
             (self.sw_vibe_vars, "vibe_coding_variable_recognition", True),
@@ -1761,6 +1792,197 @@ class SettingsWorkspaceWidget(QWidget):
         self._sync_timezone_controls()
         self._refresh_calendar_status()
         self._refresh_meeting_model_rows()
+        self._refresh_voiceprint_count()
+
+    def _refresh_voiceprint_count(self) -> None:
+        if not hasattr(self, "btn_manage_voiceprints"):
+            return
+        try:
+            vps = (
+                self.controller.get_speaker_voiceprints()
+                if hasattr(self.controller, "get_speaker_voiceprints")
+                else (
+                    self.controller.db.list_speaker_voiceprints(limit=200)
+                    if hasattr(getattr(self.controller, "db", None), "list_speaker_voiceprints")
+                    else []
+                )
+            )
+            self.btn_manage_voiceprints.setText(f"Manage Voiceprints ({len(vps or [])})")
+        except Exception:
+            self.btn_manage_voiceprints.setText("Manage Voiceprints")
+
+    def _build_voiceprints_dialog(self) -> QDialog:
+        from voxlocal.ui.theme import get_dialog_qss, get_theme_palette
+
+        t = get_theme_tokens(self._theme)
+        is_dark = self._theme == "dark"
+        dlg = QDialog(self if isinstance(self, QWidget) else None)
+        dlg.setWindowTitle("Saved Speaker Voiceprints (100% Local)")
+        dlg.setMinimumWidth(480)
+        dlg.setMaximumWidth(560)
+        dlg.setPalette(get_theme_palette(self._theme))
+        dlg.setStyleSheet(get_dialog_qss(self._theme))
+        root = QVBoxLayout(dlg)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(14)
+
+        lbl_h = QLabel("Saved Speaker Voiceprints")
+        lbl_h.setStyleSheet(f"font-size: 16px; font-weight: 600; color: {t['text_primary']};")
+        root.addWidget(lbl_h)
+
+        lbl_sub = QLabel(
+            "Voice signatures are mathematical 256-number vectors stored strictly on this PC. "
+            "No voice data is ever uploaded. Delete any person below at any time."
+        )
+        lbl_sub.setWordWrap(True)
+        lbl_sub.setStyleSheet(f"font-size: 12.5px; color: {t['text_secondary']};")
+        root.addWidget(lbl_sub)
+
+        scroll = QScrollArea(dlg)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMaximumHeight(320)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        container = QWidget()
+        container.setStyleSheet("background: transparent;")
+        list_lay = QVBoxLayout(container)
+        list_lay.setContentsMargins(0, 2, 4, 2)
+        list_lay.setSpacing(8)
+        scroll.setWidget(container)
+        root.addWidget(scroll)
+
+        btn_clear_all = QPushButton("Clear All Voiceprints", dlg)
+        btn_clear_all.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        def _populate() -> None:
+            while list_lay.count():
+                it = list_lay.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.deleteLater()
+            vps = (
+                self.controller.get_speaker_voiceprints()
+                if hasattr(self.controller, "get_speaker_voiceprints")
+                else (
+                    self.controller.db.list_speaker_voiceprints(limit=200)
+                    if hasattr(getattr(self.controller, "db", None), "list_speaker_voiceprints")
+                    else []
+                )
+            ) or []
+            btn_clear_all.setEnabled(bool(vps))
+            self._refresh_voiceprint_count()
+
+            if not vps:
+                empty_lbl = QLabel(
+                    "No speaker voiceprints saved yet.\n"
+                    "VOX learns voices automatically after confirmed 1:1 calls or when you rename a speaker."
+                )
+                empty_lbl.setWordWrap(True)
+                empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                empty_lbl.setStyleSheet(
+                    f"font-size: 12.5px; color: {t['text_muted']}; padding: 28px 16px;"
+                )
+                list_lay.addWidget(empty_lbl)
+                list_lay.addStretch(1)
+                return
+
+            card_bg = t["surface_container"]
+            card_border = t["outline_variant"]
+            for vp in vps:
+                vp_id = int(vp.get("id") or 0)
+                dname = str(vp.get("display_name") or "Unknown")
+                scnt = int(vp.get("sample_count") or 1)
+                ssec = float(vp.get("total_speech_sec") or 0.0)
+                src = str(vp.get("source") or "auto")
+                mins, secs = divmod(int(round(ssec)), 60)
+                dur_txt = f"{mins}m {secs:02d}s" if mins else f"{secs}s"
+                src_txt = "Confirmed" if src == "user_confirmed" else "Auto-learned"
+
+                row_card = QFrame(container)
+                row_card.setObjectName("voiceprintRowCard")
+                row_card.setStyleSheet(
+                    f"QFrame#voiceprintRowCard {{ background: {card_bg}; border: 1px solid {card_border}; border-radius: 12px; }}"
+                )
+                rl = QHBoxLayout(row_card)
+                rl.setContentsMargins(14, 10, 12, 10)
+                rl.setSpacing(10)
+
+                info_col = QVBoxLayout()
+                info_col.setSpacing(2)
+                l_name = QLabel(dname)
+                l_name.setStyleSheet(
+                    f"font-size: 13px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent;"
+                )
+                l_meta = QLabel(f"{scnt} meeting{'s' if scnt != 1 else ''} · {dur_txt} speech · {src_txt}")
+                l_meta.setStyleSheet(
+                    f"font-size: 11.5px; color: {t['text_muted']}; border: none; background: transparent;"
+                )
+                info_col.addWidget(l_name)
+                info_col.addWidget(l_meta)
+                rl.addLayout(info_col, 1)
+
+                btn_del = QPushButton("Delete", row_card)
+                btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+                err_fg = "#F28B82" if is_dark else "#C5221F"
+                err_bg = "rgba(242, 139, 130, 0.14)" if is_dark else "#FCE8E6"
+                btn_del.setStyleSheet(
+                    f"QPushButton {{ font-size: 11.5px; font-weight: 600; color: {err_fg}; background: {err_bg}; "
+                    f"border: none; border-radius: 12px; padding: 5px 12px; }}"
+                )
+
+                def _on_del(_checked: bool = False, target_id: int = vp_id) -> None:
+                    if hasattr(self.controller, "delete_speaker_voiceprint"):
+                        self.controller.delete_speaker_voiceprint(target_id)
+                    elif hasattr(getattr(self.controller, "db", None), "delete_speaker_voiceprint"):
+                        self.controller.db.delete_speaker_voiceprint(target_id)
+                    _populate()
+
+                btn_del.clicked.connect(_on_del)
+                rl.addWidget(btn_del)
+                list_lay.addWidget(row_card)
+            list_lay.addStretch(1)
+
+        def _on_clear_all() -> None:
+            ans = QMessageBox.question(
+                dlg,
+                "Clear All Voiceprints",
+                "Permanently delete all locally saved speaker voiceprints? Existing meeting transcripts will not be modified.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                if hasattr(self.controller, "clear_speaker_voiceprints"):
+                    self.controller.clear_speaker_voiceprints()
+                elif hasattr(getattr(self.controller, "db", None), "clear_all_speaker_voiceprints"):
+                    self.controller.db.clear_all_speaker_voiceprints()
+                _populate()
+
+        btn_clear_all.clicked.connect(_on_clear_all)
+        _populate()
+
+        foot = QHBoxLayout()
+        foot.addWidget(btn_clear_all)
+        foot.addStretch(1)
+        btn_close = QPushButton("Done", dlg)
+        btn_close.setObjectName("voiceprintDoneBtn")
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.setDefault(True)
+        btn_close.setStyleSheet(
+            f"QPushButton#voiceprintDoneBtn {{ background: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; font-weight: 600; "
+            f"border: none; border-radius: 16px; padding: 8px 22px; min-height: 18px; }}"
+            f"QPushButton#voiceprintDoneBtn:hover {{ background: {t['primary_btn_hover']}; }}"
+        )
+        btn_close.clicked.connect(dlg.accept)
+        foot.addWidget(btn_close)
+        root.addLayout(foot)
+        return dlg
+
+    def _open_voiceprints_dialog(self) -> None:
+        dlg = self._build_voiceprints_dialog()
+        dlg.exec()
+        self._refresh_voiceprint_count()
 
     def _refresh_meeting_model_rows(self) -> None:
         if not hasattr(self, "_meeting_model_rows"):

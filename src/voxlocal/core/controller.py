@@ -338,6 +338,7 @@ class AppController(QObject):
         self.streaming_typer = StreamingVoiceTyper()
         self.meeting_recorder = MeetingRecorder()
         self._meeting_mute_guard = None
+        self._live_participant_tracker = None
         self.screen_recorder = ScreenRecorder(fps=getattr(self.config, "screen_fps", 15))
         self.call_detector = CallDetector()
         self._dismissed_call_keys = set()
@@ -1007,6 +1008,39 @@ class AppController(QObject):
                 guard.stop()
             except Exception:
                 pass
+
+    def _start_live_participant_tracker(self, platform: str = "") -> None:
+        self._stop_live_participant_tracker()
+        if getattr(self, "_shutting_down", False):
+            return
+        if not bool(getattr(self.config, "speaker_auto_identify_enabled", True)):
+            return
+        if not bool(getattr(self.config, "live_participant_capture_enabled", True)):
+            return
+        try:
+            from voxlocal.audio.live_participant_tracker import LiveParticipantTracker
+
+            tracker = LiveParticipantTracker(
+                hwnd_provider=lambda: int(getattr(self, "_active_meeting_target_hwnd", 0) or 0),
+                platform_hint=platform or "",
+                local_user_name=self._resolve_local_user_name(),
+                local_user_email=str(getattr(self.config, "calendar_account_email", "") or ""),
+                poll_interval=2.0,
+            )
+            tracker.start()
+            self._live_participant_tracker = tracker
+        except Exception as exc:
+            logger.debug("LiveParticipantTracker start skipped: %s", exc)
+
+    def _stop_live_participant_tracker(self) -> Tuple[List[str], List[Dict[str, Any]]]:
+        tracker = getattr(self, "_live_participant_tracker", None)
+        self._live_participant_tracker = None
+        if tracker is not None:
+            try:
+                return tracker.stop()
+            except Exception as exc:
+                logger.debug("LiveParticipantTracker stop note: %s", exc)
+        return [], []
 
     @property
     def active_meeting_id(self) -> Optional[int]:
@@ -3803,6 +3837,35 @@ class AppController(QObject):
                 pid=self._active_meeting_pid,
             )
 
+            # Associate active calendar event (including organizer/attendees) even when recording started manually
+            if (
+                not getattr(self, "_active_meeting_calendar_event_id", "")
+                and getattr(self, "calendar_engine", None) is not None
+                and hasattr(self, "match_active_call_to_calendar_meeting")
+            ):
+                try:
+                    raw_win_title = source_desc.window_title if source_desc else (
+                        getattr(active_sess, "window_title", "") if active_sess else ""
+                    )
+                    matched_cal = self.match_active_call_to_calendar_meeting(
+                        detected_platform=self._active_meeting_platform or "",
+                        window_title=raw_win_title or meeting_title,
+                    )
+                    if matched_cal is not None:
+                        self._active_meeting_calendar_event_id = getattr(matched_cal, "id", "") or ""
+                        self._active_meeting_calendar_join_url = getattr(matched_cal, "join_url", "") or ""
+                        self._active_meeting_calendar_attendees = getattr(matched_cal, "attendees_str", "") or ""
+                        self._active_meeting_calendar_organizer = getattr(matched_cal, "organizer", "") or ""
+                        self._active_meeting_calendar_provider = str(getattr(matched_cal, "provider_type", "") or "")
+                        self._active_meeting_calendar_account_id = str(getattr(matched_cal, "account_id", "") or "")
+                        if is_generic_placeholder and getattr(matched_cal, "title", ""):
+                            meeting_title = str(matched_cal.title).strip() or meeting_title
+                except Exception as cal_bind_exc:
+                    logger.debug("Manual recording calendar association note: %s", cal_bind_exc)
+
+            # Start lightweight read-only UIA participant & active-speaker tracker (only during recording)
+            self._start_live_participant_tracker(platform=self._active_meeting_platform or "")
+
             self._meeting_video_recorder = None
             if should_rec_screen:
                 try:
@@ -4029,6 +4092,8 @@ class AppController(QObject):
             preserve_tracks = self.config.preserve_separate_tracks
             mute_guard = getattr(self, "_meeting_mute_guard", None)
             self._meeting_mute_guard = None
+            live_tracker = getattr(self, "_live_participant_tracker", None)
+            self._live_participant_tracker = None
 
             # Remember stopped call session/HWND so manually stopping mid-call never re-prompts or restarts on the same window
             stopped_hwnd = self._active_meeting_target_hwnd
@@ -4064,10 +4129,23 @@ class AppController(QObject):
             except Exception:
                 pass
 
+        live_parts: List[str] = []
+        live_timeline: List[Dict[str, Any]] = []
+        if live_tracker is not None:
+            try:
+                live_parts, live_timeline = live_tracker.stop()
+            except Exception as lt_exc:
+                logger.debug("LiveParticipantTracker stop note: %s", lt_exc)
+
         # Mark meeting row as finalizing synchronously so idle state never leaves orphaned 'recording' status
         if meeting_id is not None and getattr(self, "db", None) is not None:
             try:
-                self.db.update_meeting(meeting_id, status="finalizing")
+                upd_fin: Dict[str, Any] = {"status": "finalizing"}
+                if live_parts:
+                    upd_fin["live_participants_json"] = json.dumps(live_parts, ensure_ascii=False)
+                if live_timeline:
+                    upd_fin["live_speaker_timeline_json"] = json.dumps(live_timeline, ensure_ascii=False)
+                self.db.update_meeting(meeting_id, **upd_fin)
             except Exception as db_exc:
                 logger.debug("Non-fatal status transition to finalizing for meeting #%s: %s", meeting_id, db_exc)
 
@@ -4759,18 +4837,62 @@ class AppController(QObject):
                     self._handle_finalization_cancelled(meeting_id, current_stage=2)
                     return
 
+                from voxlocal.engine.speaker_intelligence import (
+                    apply_participant_name_spelling_correction,
+                    clean_participant_display_name,
+                    deduplicate_participant_names,
+                    parse_calendar_participant_roster,
+                    resolve_meeting_speakers,
+                )
+
                 meeting_rec = self.db.get_meeting(meeting_id) or {}
                 m_title = (meeting_rec.get("title") or getattr(self, "_current_meeting_title", "") or "").strip()
+                local_user_name_fin = self._resolve_local_user_name()
+                self_email = str(getattr(self.config, "calendar_account_email", "") or "").strip().lower()
+                raw_org = str(meeting_rec.get("calendar_organizer") or "").strip()
+                raw_atts = meeting_rec.get("calendar_attendees") or ""
+
+                # Load live Teams/Zoom/Meet UIA participant roster & active-speaker timeline captured during call
+                live_participants_list: List[str] = []
+                live_speaker_timeline_list: List[Dict[str, Any]] = []
+                try:
+                    lp_raw = str(meeting_rec.get("live_participants_json") or "").strip()
+                    if lp_raw.startswith("["):
+                        parsed_lp = json.loads(lp_raw)
+                        if isinstance(parsed_lp, list):
+                            live_participants_list = [str(x).strip() for x in parsed_lp if str(x).strip()]
+                except Exception:
+                    live_participants_list = []
+                try:
+                    lt_raw = str(meeting_rec.get("live_speaker_timeline_json") or "").strip()
+                    if lt_raw.startswith("["):
+                        parsed_lt = json.loads(lt_raw)
+                        if isinstance(parsed_lt, list):
+                            live_speaker_timeline_list = [x for x in parsed_lt if isinstance(x, dict)]
+                except Exception:
+                    live_speaker_timeline_list = []
+
+                cal_roster, is_cal_1on1 = parse_calendar_participant_roster(
+                    organizer=raw_org,
+                    attendees=raw_atts,
+                    meeting_title=m_title,
+                    local_user_name=local_user_name_fin,
+                    local_user_email=self_email,
+                )
+                expected_remote_count = 1 if (is_cal_1on1 and len(live_participants_list) <= 1) else None
+                speaker_auto_id_enabled = bool(getattr(self.config, "speaker_auto_identify_enabled", True))
+                voiceprints_enabled = speaker_auto_id_enabled and bool(
+                    getattr(self.config, "voiceprint_recognition_enabled", True)
+                )
+
                 remote_name = "Speaker 1"
                 if m_title and is_likely_person_name(m_title):
                     remote_name = m_title
 
                 # Extract calendar attendees and organizer for Whisper priming & 1-on-1 speaker naming
                 cal_names: List[str] = []
-                raw_org = str(meeting_rec.get("calendar_organizer") or "").strip()
                 if raw_org and raw_org not in cal_names:
                     cal_names.append(raw_org)
-                raw_atts = meeting_rec.get("calendar_attendees") or ""
                 if isinstance(raw_atts, str) and raw_atts.strip():
                     try:
                         parsed_atts = json.loads(raw_atts) if raw_atts.strip().startswith("[") else [a.strip() for a in raw_atts.split(",")]
@@ -4786,7 +4908,6 @@ class AppController(QObject):
                         if att_s and att_s not in cal_names:
                             cal_names.append(att_s)
 
-                self_email = str(getattr(self.config, "calendar_account_email", "") or "").strip().lower()
                 remote_candidates = [
                     n for n in cal_names
                     if n and (not self_email or self_email not in n.lower())
@@ -4797,6 +4918,8 @@ class AppController(QObject):
                         cand_name = cand_name.split("@", 1)[0].replace(".", " ").replace("_", " ").title()
                     if cand_name:
                         remote_name = cand_name
+                if remote_name == "Speaker 1" and len(cal_roster) == 1:
+                    remote_name = cal_roster[0]
 
                 vocab = self.db.list_vocabulary(active_only=True)
                 participant_hints: List[str] = []
@@ -4806,6 +4929,9 @@ class AppController(QObject):
                     participant_hints.extend(
                         [n.split("<")[0].strip() for n in cal_names[:8] if n.strip()]
                     )
+                if live_participants_list:
+                    participant_hints.extend(live_participants_list[:8])
+                participant_hints = deduplicate_participant_names(participant_hints)
                 eff_hotwords = DictationProcessor.build_whisper_hotwords(
                     vocab,
                     language=self.config.language,
@@ -4904,17 +5030,24 @@ class AppController(QObject):
                         self._active_postcall_runner = asr_pipe
                     try:
                         run_fn = asr_pipe.transcribe_meeting_dual_track if use_inprocess else asr_pipe.run
-                        segments = run_fn(
+                        diar_is_on = (
+                            bool(getattr(self.config, "notetaker_auto_detect_speakers", True))
+                            and bool(getattr(self.config, "meeting_diarization_enabled", True))
+                        )
+                        run_kwargs: Dict[str, Any] = dict(
                             mixed_wav_path=audio_p,
                             mic_wav_path=mic_p,
                             sys_wav_path=sys_p,
                             vocabulary=vocab,
                             glossary_items=glossary_items,
                             speaker_aliases=speaker_aliases,
-                            remote_speaker_label=remote_name,
+                            remote_speaker_label=(
+                                "Speaker 1"
+                                if (speaker_auto_id_enabled and diar_is_on and not is_mocked_pipeline)
+                                else remote_name
+                            ),
                             mic_speaker_label="You (Mic)",
-                            diarization_enabled=bool(getattr(self.config, "notetaker_auto_detect_speakers", True))
-                            and bool(getattr(self.config, "meeting_diarization_enabled", True)),
+                            diarization_enabled=diar_is_on,
                             diarization_threshold=float(getattr(self.config, "meeting_diarization_threshold", 0.72) or 0.72),
                             echo_bleed_suppression=bool(getattr(self.config, "meeting_echo_bleed_suppression", True)),
                             glossary_correction=bool(getattr(self.config, "meeting_glossary_correction", True)),
@@ -4928,6 +5061,10 @@ class AppController(QObject):
                             cancel_check=is_cancelled,
                             pause_check=self._should_pause_finalization_for_live_work,
                         )
+                        if not is_mocked_pipeline:
+                            run_kwargs["expected_remote_count"] = expected_remote_count
+                            run_kwargs["extract_voiceprints"] = voiceprints_enabled
+                        segments = run_fn(**run_kwargs)
                         track_stats = dict(asr_pipe.last_track_stats or {})
                         diar_stats = dict(asr_pipe.last_diarization_stats or {})
                         used_backend = "cohere_onnx"
@@ -4960,6 +5097,7 @@ class AppController(QObject):
                 current_stage = 3
                 cleaned_lines: List[str] = []
                 comp_report: Optional[Dict[str, Any]] = None
+                resolved_roster_names: List[str] = list(deduplicate_participant_names(cal_roster + live_participants_list))
 
                 if segments:
                     _set_post_call_stage("verifying", "Stage 3/5: Verifying speaker diarization & transcript completeness...")
@@ -5025,10 +5163,117 @@ class AppController(QObject):
                             seg["uncertainty_reasons"] = existing_r
                             seg["is_uncertain"] = bool(seg.get("is_uncertain")) or is_unc
                             cleaned_segments.append(seg)
-                            mm = int(float(seg.get("start_time", 0.0)) // 60)
-                            ss = int(float(seg.get("start_time", 0.0)) % 60)
-                            spk = str(seg.get("speaker", "Speaker"))
-                            cleaned_lines.append(f"[{mm:02d}:{ss:02d}] {spk}: {txt_p}")
+
+                    # Stage 3b: 4-Layer Local Speaker Intelligence (Voiceprints + Calendar/1:1 + Live UIA + Transcript Clues)
+                    resolved_roster_names: List[str] = list(deduplicate_participant_names(cal_roster + live_participants_list))
+                    if cleaned_segments and speaker_auto_id_enabled:
+                        try:
+                            existing_aliases_map = (
+                                self.db.get_speaker_aliases(meeting_id)
+                                if hasattr(self.db, "get_speaker_aliases")
+                                else {}
+                            )
+                            saved_vps = (
+                                self.db.list_speaker_voiceprints(limit=200)
+                                if (voiceprints_enabled and hasattr(self.db, "list_speaker_voiceprints"))
+                                else []
+                            )
+                            known_contacts_list = (
+                                self.db.list_known_participant_names(limit=150)
+                                if hasattr(self.db, "list_known_participant_names")
+                                else []
+                            )
+                            spk_res = resolve_meeting_speakers(
+                                segments=cleaned_segments,
+                                cluster_profiles=(diar_stats.get("cluster_profiles") or {}) if isinstance(diar_stats, dict) else {},
+                                existing_aliases=existing_aliases_map,
+                                saved_voiceprints=saved_vps,
+                                calendar_organizer=raw_org,
+                                calendar_attendees=raw_atts,
+                                meeting_title=m_title,
+                                live_participants=live_participants_list,
+                                live_speaker_timeline=live_speaker_timeline_list,
+                                known_contacts=known_contacts_list,
+                                local_user_name=local_user_name_fin,
+                                local_user_email=self_email,
+                                enable_voiceprints=voiceprints_enabled,
+                            )
+                            resolved_aliases = dict(spk_res.get("aliases") or {})
+                            resolved_profiles = list(spk_res.get("profiles") or [])
+                            resolved_roster_names = list(spk_res.get("roster") or resolved_roster_names)
+
+                            # Apply resolved speaker names & safe ASR participant spelling correction
+                            correction_pool = deduplicate_participant_names(
+                                resolved_roster_names
+                                + list(resolved_aliases.values())
+                                + ([local_user_name_fin] if local_user_name_fin else [])
+                            )
+                            for seg in cleaned_segments:
+                                if str(seg.get("source_track") or "system") != "mic":
+                                    raw_k = str(seg.get("raw_speaker") or "").strip()
+                                    cur_k = str(seg.get("speaker") or "").strip()
+                                    if raw_k and raw_k in resolved_aliases:
+                                        seg["speaker"] = resolved_aliases[raw_k]
+                                    elif cur_k in resolved_aliases:
+                                        seg["speaker"] = resolved_aliases[cur_k]
+                                if correction_pool and bool(getattr(self.config, "meeting_glossary_correction", True)):
+                                    cur_txt = str(seg.get("text") or "")
+                                    fixed_txt = apply_participant_name_spelling_correction(cur_txt, correction_pool)
+                                    if fixed_txt and fixed_txt != cur_txt:
+                                        seg["text"] = fixed_txt
+                                        if fixed_txt != str(seg.get("raw_text") or ""):
+                                            seg["corrected_text"] = fixed_txt
+
+                            if resolved_aliases and hasattr(self.db, "set_speaker_aliases"):
+                                self.db.set_speaker_aliases(meeting_id, resolved_aliases)
+                            if resolved_profiles and hasattr(self.db, "replace_meeting_speaker_profiles"):
+                                self.db.replace_meeting_speaker_profiles(meeting_id, resolved_profiles)
+
+                            # Auto-enroll strictly vetted high-certainty voiceprints locally
+                            if voiceprints_enabled and hasattr(self.db, "upsert_speaker_voiceprint"):
+                                for cand in spk_res.get("auto_enroll_candidates") or []:
+                                    try:
+                                        self.db.upsert_speaker_voiceprint(
+                                            display_name=str(cand["display_name"]),
+                                            embedding_bytes=bytes(cand["embedding_bytes"]),
+                                            dim=int(cand.get("embedding_dim") or 256),
+                                            speech_sec=float(cand.get("speech_sec") or 0.0),
+                                            source=str(cand.get("source") or "auto"),
+                                            confidence=float(cand.get("confidence") or 0.9),
+                                            meeting_id=meeting_id,
+                                        )
+                                    except Exception as enroll_exc:
+                                        logger.debug("Voiceprint auto-enroll note: %s", enroll_exc)
+
+                            if isinstance(diar_stats, dict):
+                                # Strip bulky base64 embeddings from completeness_report.json (already saved in SQLite!)
+                                if "cluster_profiles" in diar_stats:
+                                    diar_stats["cluster_profiles"] = {
+                                        k: {
+                                            "raw_label": v.get("raw_label", k),
+                                            "speech_sec": v.get("speech_sec", 0.0),
+                                            "turn_count": v.get("turn_count", 0),
+                                            "has_embedding": bool(v.get("embedding_b64")),
+                                        }
+                                        for k, v in (diar_stats.get("cluster_profiles") or {}).items()
+                                    }
+                                diar_stats["speaker_intelligence"] = {
+                                    "resolved_count": sum(
+                                        1 for p in resolved_profiles if p.get("resolution_source") != "unassigned"
+                                    ),
+                                    "total_remote_clusters": len(resolved_profiles),
+                                    "auto_enrolled": len(spk_res.get("auto_enroll_candidates") or []),
+                                    "roster_size": len(resolved_roster_names),
+                                    "live_uia_participants": len(live_participants_list),
+                                }
+                        except Exception as si_exc:
+                            logger.warning("4-layer speaker intelligence pass skipped cleanly: %s", si_exc)
+
+                    for seg in cleaned_segments:
+                        mm = int(float(seg.get("start_time", 0.0)) // 60)
+                        ss = int(float(seg.get("start_time", 0.0)) % 60)
+                        spk = str(seg.get("speaker", "Speaker"))
+                        cleaned_lines.append(f"[{mm:02d}:{ss:02d}] {spk}: {str(seg.get('text') or '')}")
 
                     comp_report = build_completeness_report(
                         meeting_id=meeting_id,
@@ -5206,6 +5451,15 @@ class AppController(QObject):
                             self.llm_engine.set_model_tier(getattr(self.config, "llm_model_tier", "auto"))
 
                         local_user_name = self._resolve_local_user_name()
+                        stage4_attendees_raw = str(meeting_obj.get("calendar_attendees") or "") if meeting_obj else ""
+                        if resolved_roster_names:
+                            merged_att = deduplicate_participant_names(
+                                [a.strip() for a in stage4_attendees_raw.split(",") if a.strip()]
+                                + resolved_roster_names
+                            )
+                            stage4_attendees_str = ", ".join(merged_att)
+                        else:
+                            stage4_attendees_str = stage4_attendees_raw
                         analysis = LocalMeetingSummarizer.analyze_full(
                             segments,
                             full_txt,
@@ -5216,7 +5470,7 @@ class AppController(QObject):
                             meeting_timestamp=meeting_obj.get("created_at") if meeting_obj else None,
                             timezone=(meeting_obj.get("timezone") if meeting_obj else None) or getattr(self.config, "timezone", "local"),
                             local_user_name=local_user_name,
-                            calendar_attendees=str(meeting_obj.get("calendar_attendees") or "") if meeting_obj else "",
+                            calendar_attendees=stage4_attendees_str,
                             calendar_organizer=str(meeting_obj.get("calendar_organizer") or "") if meeting_obj else "",
                         )
                         summary = analysis.get("mom_markdown", analysis.get("summary", ""))
@@ -6574,6 +6828,18 @@ class AppController(QObject):
                     self.llm_engine.set_preferred_device(getattr(self.config, "llm_device", "auto"))
                 if self.llm_engine is not None and hasattr(self.llm_engine, "set_model_tier"):
                     self.llm_engine.set_model_tier(getattr(self.config, "llm_model_tier", "auto"))
+                re_cal_atts = str(m_obj.get("calendar_attendees") or "")
+                try:
+                    from voxlocal.engine.speaker_intelligence import deduplicate_participant_names
+
+                    lp_re = json.loads(str(m_obj.get("live_participants_json") or "[]"))
+                    if isinstance(lp_re, list) and lp_re:
+                        re_merged = deduplicate_participant_names(
+                            [a.strip() for a in re_cal_atts.split(",") if a.strip()] + [str(x) for x in lp_re]
+                        )
+                        re_cal_atts = ", ".join(re_merged)
+                except Exception:
+                    pass
                 analysis = LocalMeetingSummarizer.analyze_full(
                     segs,
                     full_txt,
@@ -6584,7 +6850,7 @@ class AppController(QObject):
                     meeting_timestamp=m_obj.get("created_at"),
                     timezone=m_obj.get("timezone") or getattr(self.config, "timezone", "local"),
                     local_user_name=local_name,
-                    calendar_attendees=str(m_obj.get("calendar_attendees") or ""),
+                    calendar_attendees=re_cal_atts,
                     calendar_organizer=str(m_obj.get("calendar_organizer") or ""),
                 )
                 self.db.clear_meeting_outcomes(mid, preserve_completed=True)
@@ -7006,8 +7272,87 @@ class AppController(QObject):
         self._safe_emit(self.knowledge_updated)
         return res
 
-    def rename_meeting_speaker_and_reindex(self, meeting_id: int, old_name: str, new_name: str) -> int:
+    def rename_meeting_speaker_and_reindex(
+        self,
+        meeting_id: int,
+        old_name: str,
+        new_name: str,
+        *,
+        remember_voice: bool = True,
+    ) -> int:
+        # Inspect stored cluster profile BEFORE renaming so we preserve raw_label -> new_name alias
+        # and optionally enroll/refine the speaker's local WeSpeaker voiceprint.
+        matching_profiles: List[Dict[str, Any]] = []
+        try:
+            if hasattr(self.db, "get_meeting_speaker_profiles"):
+                all_profs = self.db.get_meeting_speaker_profiles(meeting_id) or []
+                matching_profiles = [
+                    p
+                    for p in all_profs
+                    if str(p.get("resolved_name") or "") == old_name or str(p.get("raw_label") or "") == old_name
+                ]
+        except Exception as prof_exc:
+            logger.debug("Speaker profile lookup note during rename: %s", prof_exc)
+
         cnt = self.db.rename_meeting_speaker(meeting_id, old_name, new_name)
+
+        # Keep meeting_speaker_profiles + speaker_aliases + local voiceprint memory in sync
+        try:
+            if hasattr(self.db, "update_meeting_speaker_profile_name"):
+                self.db.update_meeting_speaker_profile_name(
+                    meeting_id,
+                    old_name,
+                    new_name,
+                    source="user_confirmed",
+                    confidence=1.0,
+                )
+            if matching_profiles and hasattr(self.db, "get_speaker_aliases") and hasattr(self.db, "set_speaker_aliases"):
+                aliases = self.db.get_speaker_aliases(meeting_id) or {}
+                changed_alias = False
+                for p in matching_profiles:
+                    rk = str(p.get("raw_label") or "").strip()
+                    if rk and aliases.get(rk) != new_name:
+                        aliases[rk] = new_name
+                        changed_alias = True
+                if changed_alias:
+                    self.db.set_speaker_aliases(meeting_id, aliases)
+
+            if (
+                remember_voice
+                and bool(getattr(self.config, "voiceprint_recognition_enabled", True))
+                and matching_profiles
+                and hasattr(self.db, "upsert_speaker_voiceprint")
+            ):
+                from voxlocal.engine.speaker_intelligence import (
+                    clean_participant_display_name,
+                    is_valid_human_speaker_name,
+                )
+
+                clean_new = clean_participant_display_name(new_name)
+                if is_valid_human_speaker_name(
+                    clean_new,
+                    local_user_name=self._resolve_local_user_name(),
+                    local_user_email=str(getattr(self.config, "calendar_account_email", "") or ""),
+                ):
+                    with_emb = [
+                        p
+                        for p in matching_profiles
+                        if p.get("embedding_blob") and len(bytes(p["embedding_blob"])) >= 128
+                    ]
+                    if with_emb:
+                        best_prof = max(with_emb, key=lambda p: float(p.get("speech_sec") or 0.0))
+                        self.db.upsert_speaker_voiceprint(
+                            display_name=clean_new,
+                            embedding_bytes=bytes(best_prof["embedding_blob"]),
+                            dim=int(best_prof.get("embedding_dim") or 256),
+                            speech_sec=float(best_prof.get("speech_sec") or 0.0),
+                            source="user_confirmed",
+                            confidence=1.0,
+                            meeting_id=meeting_id,
+                        )
+        except Exception as vp_learn_exc:
+            logger.debug("Voiceprint enrollment note on speaker rename: %s", vp_learn_exc)
+
         if cnt > 0:
             self._safe_emit(self.knowledge_updated)
 
@@ -7032,6 +7377,24 @@ class AppController(QObject):
             else:
                 threading.Thread(target=_bg_reindex, name=f"ReindexMeeting-{meeting_id}", daemon=True).start()
         return cnt
+
+    def get_speaker_voiceprints(self) -> List[Dict[str, Any]]:
+        """List locally stored speaker voiceprints (for Settings -> Privacy / Voiceprint Manager)."""
+        if hasattr(self.db, "list_speaker_voiceprints"):
+            return self.db.list_speaker_voiceprints(limit=200)
+        return []
+
+    def delete_speaker_voiceprint(self, voiceprint_id: int) -> bool:
+        """Delete a single locally saved speaker voiceprint."""
+        if hasattr(self.db, "delete_speaker_voiceprint"):
+            return bool(self.db.delete_speaker_voiceprint(int(voiceprint_id)))
+        return False
+
+    def clear_speaker_voiceprints(self) -> int:
+        """Permanently delete all locally stored speaker voiceprints."""
+        if hasattr(self.db, "clear_all_speaker_voiceprints"):
+            return int(self.db.clear_all_speaker_voiceprints() or 0)
+        return 0
 
     # -------------------------------------------------------------------------
     # Commercial Account, Entitlements & Metering Integration (P0)
@@ -7315,6 +7678,7 @@ class AppController(QObject):
 
         logger.info("Shutting down AppController...")
         self._stop_meeting_mute_guard()
+        self._stop_live_participant_tracker()
         self.stop_ask_vox_stream()
         self._cancel_finalization_event.set()
         self._fin_queue_stop.set()
