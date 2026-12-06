@@ -282,6 +282,7 @@ class SettingsWorkspaceWidget(QWidget):
     status_toast = pyqtSignal(str, str)
     mic_level_updated = pyqtSignal(float)
     open_calendar_requested = pyqtSignal()
+    _model_download_progress = pyqtSignal(str, int, str)
     _model_download_finished = pyqtSignal(str, bool, str)
     _rebuild_index_finished = pyqtSignal(bool, str)
     _mics_loaded = pyqtSignal(list)
@@ -316,6 +317,7 @@ class SettingsWorkspaceWidget(QWidget):
 
         self._build_ui()
         self.mic_level_updated.connect(lambda lvl: self.mic_level_bar.set_level(lvl) if hasattr(self, "mic_level_bar") else None)
+        self._model_download_progress.connect(self._on_model_download_progress)
         self._model_download_finished.connect(self._on_model_download_finished)
         self._rebuild_index_finished.connect(self._on_rebuild_index_finished)
         self._mics_loaded.connect(self._apply_mic_devices)
@@ -966,7 +968,7 @@ class SettingsWorkspaceWidget(QWidget):
         self._add_control_row(
             nt_lay,
             "Meeting Intelligence Execution",
-            "Qwen3.5-4B local runtime for summaries, decisions, actions, knowledge & Ask VOX.",
+            "Local AI Brain runtime (4B or Pro 9B) for summaries, decisions, actions, knowledge & Ask VOX.",
             self.combo_llm_device,
         )
         self.combo_drawer_start = self._make_combo(min_width=210, max_width=260)
@@ -1009,9 +1011,8 @@ class SettingsWorkspaceWidget(QWidget):
         lbl_mod_hdr.setStyleSheet("font-size: 13.5px; font-weight: 600;")
         mod_hdr_row.addWidget(lbl_mod_hdr)
         btn_mod_info = VoxInfoTooltipButton(
-            "Dedicated local English Meeting ASR, neural speaker diarization, hardware-adaptive Qwen3.5 intelligence "
-            "(4B universal / 9B Enterprise for 16 GB+ laptops), and BGE-Small-EN RAG embeddings. "
-            "Voice Dictation Whisper models remain separate and untouched.",
+            "Every Meeting AI engine runs 100% locally on your Windows PC — zero audio or transcripts leave your device. "
+            "Your Voice Typing (Whisper) models are managed separately in General.",
             theme=self._theme,
             accessible_name="About local meeting AI models",
         )
@@ -1022,15 +1023,17 @@ class SettingsWorkspaceWidget(QWidget):
 
         # Hardware-adaptive Local LLM Model Tier selector (16 GB Enterprise 9B vs 8 GB Standard 4B)
         ram_gb_label = ""
+        self._host_supports_9b = False
         try:
             from voxlocal.engine.llama_server_engine import LlamaServerManager
             tot_mb, _av_mb = LlamaServerManager._get_memory_mb()
             if tot_mb is not None and tot_mb > 0:
                 ram_gb = round(tot_mb / 1024.0)
                 if tot_mb >= 14000:
-                    ram_gb_label = f"Detected ~{ram_gb} GB RAM — Enterprise 9B recommended for highest decision & nuance accuracy."
+                    self._host_supports_9b = True
+                    ram_gb_label = f"Detected ~{ram_gb} GB RAM — Pro AI Brain (9B) recommended for the smartest Ask VOX & executive summaries."
                 else:
-                    ram_gb_label = f"Detected ~{ram_gb} GB RAM — Standard 4B recommended for smooth low-memory operation."
+                    ram_gb_label = f"Detected ~{ram_gb} GB RAM — Standard AI Brain (4B) recommended for fast, low-memory performance."
         except Exception:
             ram_gb_label = ""
 
@@ -1038,11 +1041,11 @@ class SettingsWorkspaceWidget(QWidget):
         tier_row.setSpacing(10)
         tier_col = QVBoxLayout()
         tier_col.setSpacing(2)
-        lbl_tier_t = QLabel("Meeting Intelligence Model Tier")
+        lbl_tier_t = QLabel("AI Brain Quality Mode")
         lbl_tier_t.setStyleSheet("font-size: 12px; font-weight: 600;")
         lbl_tier_d = QLabel(
             ram_gb_label
-            or "Auto uses Enterprise 9B when installed on 16 GB+ laptops and falls back automatically to Standard 4B when RAM is tight."
+            or "Auto uses Pro 9B whenever installed on 16 GB+ PCs and falls back smoothly to Fast 4B when RAM is tight."
         )
         lbl_tier_d.setObjectName("settingsMuted")
         lbl_tier_d.setWordWrap(True)
@@ -1051,22 +1054,45 @@ class SettingsWorkspaceWidget(QWidget):
         tier_row.addLayout(tier_col, 1)
 
         self.combo_llm_tier = self._make_combo(min_width=250, max_width=320)
-        self.combo_llm_tier.addItem("Auto (9B on 16 GB+, else 4B)", "auto")
-        self.combo_llm_tier.addItem("Standard 4B (Fast · 8 GB+ Safe)", "standard_4b")
-        self.combo_llm_tier.addItem("Enterprise 9B (16 GB+ Laptops)", "enterprise_9b")
+        self.combo_llm_tier.addItem("Auto (Pro 9B on 16 GB+, else Fast 4B)", "auto")
+        self.combo_llm_tier.addItem("Fast AI Brain — 4B (8 GB+ Safe)", "standard_4b")
+        self.combo_llm_tier.addItem("Pro AI Brain — 9B (16 GB+ Smartest)", "enterprise_9b")
         self.combo_llm_tier.currentIndexChanged.connect(self._on_llm_tier_changed)
         tier_row.addWidget(self.combo_llm_tier)
         mod_lay.addLayout(tier_row)
 
         self._meeting_model_rows: Dict[str, tuple[QLabel, QPushButton, QPushButton]] = {}
+        self._meeting_model_progress_bars: Dict[str, QProgressBar] = {}
         model_defs = (
-            ("meeting_asr", "Cohere Transcribe 2B (ONNX INT8 · ~2.75 GB)", "Primary Indian & US English post-call meeting ASR (CPU)"),
-            ("meeting_diarization", "Sherpa Neural Diarization (PyAnnote 3.0 + WeSpeaker · ~32 MB)", "Multi-speaker segmentation & clustering (CPU)"),
-            ("meeting_llm", "Qwen3.5-4B Standard (Q4_K_M GGUF · ~2.55 GB)", "Universal fast local Meeting Intelligence (8 GB+ Safe Floor)"),
-            ("meeting_llm_enterprise", "Qwen3.5-9B Enterprise (Q4_K_M GGUF · ~5.29 GB · Optional)", "Higher nuance, spec precision & executive reasoning for 16 GB+ enterprise laptops"),
-            ("meeting_embeddings", "BGE-Small-EN v1.5 (ONNX INT8 · ~34 MB)", "384-d semantic vectors for cross-meeting local RAG search"),
+            (
+                "meeting_asr",
+                "Meeting Speech-to-Text · Cohere Transcribe 2B (~2.75 GB)",
+                "Purpose: Converts recorded meeting audio into an accurate English transcript (tuned for Indian & US accents).",
+            ),
+            (
+                "meeting_diarization",
+                "Voice Separation & Speaker Recognition · PyAnnote + WeSpeaker (~32 MB)",
+                "Purpose: Separates different voices on calls and learns local voiceprints so VOX names who is speaking automatically.",
+            ),
+            (
+                "meeting_llm",
+                "Fast AI Brain (Standard) · Qwen3.5-4B (~2.55 GB)",
+                "Purpose: Powers Ask VOX chat, summaries, decisions, and action items quickly on any 8 GB+ PC.",
+            ),
+            (
+                "meeting_llm_enterprise",
+                "Smartest AI Brain (Pro 9B) · Qwen3.5-9B (~5.29 GB)",
+                "Purpose: Upgrades Ask VOX and summaries with deeper ChatGPT-like reasoning, sharper multi-customer analysis, and higher precision (for 16 GB+ PCs).",
+            ),
+            (
+                "meeting_embeddings",
+                "Smart Cross-Meeting Search · BGE-Small-EN (~34 MB)",
+                "Purpose: Lets Ask VOX search across all your past meetings by meaning — even when you use different words.",
+            ),
         )
         for m_key, m_title, m_desc in model_defs:
+            row_wrap = QVBoxLayout()
+            row_wrap.setSpacing(4)
             row = QHBoxLayout()
             row.setSpacing(8)
             col = QVBoxLayout()
@@ -1082,31 +1108,55 @@ class SettingsWorkspaceWidget(QWidget):
 
             lbl_st = QLabel("Checking...")
             lbl_st.setStyleSheet("font-size: 11px; font-weight: 600;")
-            lbl_st.setMinimumWidth(90)
+            lbl_st.setMinimumWidth(120)
+            lbl_st.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             row.addWidget(lbl_st)
 
             btn_verify = QPushButton("Verify")
             btn_verify.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_verify.setFixedWidth(72)
+            btn_verify.setToolTip("Check that this local AI model is intact and ready to use.")
             btn_verify.clicked.connect(lambda _=False, k=m_key: self._verify_meeting_model(k))
             row.addWidget(btn_verify)
 
             btn_dl = QPushButton("Download")
             btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_dl.setFixedWidth(104)
+            btn_dl.setMinimumWidth(128)
             btn_dl.clicked.connect(lambda _=False, k=m_key: self._start_meeting_model_download(k))
             row.addWidget(btn_dl)
-            mod_lay.addLayout(row)
+            row_wrap.addLayout(row)
+
+            pbar = QProgressBar()
+            pbar.setObjectName("settingsUsageBar")
+            pbar.setRange(0, 100)
+            pbar.setValue(0)
+            pbar.setTextVisible(False)
+            pbar.setFixedHeight(5)
+            pbar.setVisible(False)
+            row_wrap.addWidget(pbar)
+
+            mod_lay.addLayout(row_wrap)
             self._meeting_model_rows[m_key] = (lbl_st, btn_dl, btn_verify)
+            self._meeting_model_progress_bars[m_key] = pbar
 
         idx_row = QHBoxLayout()
         idx_row.setSpacing(10)
-        lbl_idx = QLabel("Rebuild local FTS5 + BGE vector search index across all stored meetings & knowledge items.")
+        idx_col = QVBoxLayout()
+        idx_col.setSpacing(2)
+        lbl_idx_t = QLabel("Cross-Meeting Search Memory")
+        lbl_idx_t.setStyleSheet("font-size: 12px; font-weight: 600;")
+        lbl_idx = QLabel(
+            "Re-scans your saved meetings so Ask VOX can find answers accurately across all past calls "
+            "(useful after renaming speakers or upgrading VOX)."
+        )
         lbl_idx.setObjectName("settingsMuted")
         lbl_idx.setWordWrap(True)
-        idx_row.addWidget(lbl_idx, 1)
-        self.btn_rebuild_knowledge = QPushButton("Rebuild Knowledge Index")
+        idx_col.addWidget(lbl_idx_t)
+        idx_col.addWidget(lbl_idx)
+        idx_row.addLayout(idx_col, 1)
+        self.btn_rebuild_knowledge = QPushButton("Refresh Search Memory")
         self.btn_rebuild_knowledge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_rebuild_knowledge.setToolTip("Re-indexes saved meeting transcripts and knowledge for cross-meeting Ask VOX search.")
         self.btn_rebuild_knowledge.clicked.connect(self._start_rebuild_knowledge_index)
         idx_row.addWidget(self.btn_rebuild_knowledge)
         mod_lay.addLayout(idx_row)
@@ -1999,20 +2049,42 @@ class SettingsWorkspaceWidget(QWidget):
             except Exception:
                 statuses = {}
 
+            t = get_theme_tokens(self._theme)
             for m_key, (lbl_st, btn_dl, btn_verify) in self._meeting_model_rows.items():
                 info = dict(statuses.get(m_key) or {})
                 is_ok = bool(info.get("installed", False))
                 is_opt = bool(info.get("optional", False))
                 sz_mb = float(info.get("size_mb") or 0.0)
+                exp_mb = float(info.get("expected_size_mb") or 0.0)
+                pbar = getattr(self, "_meeting_model_progress_bars", {}).get(m_key)
+                if pbar is not None and not pbar.isVisible():
+                    pbar.setValue(0)
                 if is_ok:
-                    lbl_st.setText(f"Installed ({sz_mb:.0f} MB)" if sz_mb > 0 else "Installed")
+                    sz_str = f"{sz_mb / 1024.0:.2f} GB" if sz_mb >= 1024 else f"{sz_mb:.0f} MB"
+                    lbl_st.setText(f"Installed ({sz_str})" if sz_mb > 0 else "Installed")
+                    lbl_st.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {t['status_success_text']};")
                     btn_dl.setText("Re-download")
+                    btn_dl.setStyleSheet("")
                     btn_dl.setEnabled(True)
+                    btn_verify.setVisible(True)
                     btn_verify.setEnabled(True)
                 else:
-                    lbl_st.setText("Optional" if is_opt else "Missing")
-                    btn_dl.setText("Download")
+                    if is_opt and m_key == "meeting_llm_enterprise" and getattr(self, "_host_supports_9b", False):
+                        lbl_st.setText("Not installed · Recommended")
+                        lbl_st.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {t['status_info_text']};")
+                    else:
+                        lbl_st.setText("Not installed · Optional" if is_opt else "Missing")
+                        lbl_st.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {t['text_muted']};")
+                    dl_sz = f" ({exp_mb / 1024.0:.1f} GB)" if exp_mb >= 1024 else ""
+                    btn_dl.setText(f"Download{dl_sz}")
+                    btn_dl.setStyleSheet(
+                        f"QPushButton {{ background-color: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; "
+                        f"font-weight: 600; border: 1px solid {t['primary_btn_bg']}; border-radius: 9px; padding: 5px 12px; }}"
+                        f"QPushButton:hover {{ background-color: {t['primary_btn_hover']}; border-color: {t['primary_btn_hover']}; }}"
+                    )
                     btn_dl.setEnabled(True)
+                    # Hide Verify until downloaded so users never see an unexplained disabled button
+                    btn_verify.setVisible(False)
                     btn_verify.setEnabled(False)
         except RuntimeError:
             self._disconnect_controller_signals()
@@ -2046,50 +2118,90 @@ class SettingsWorkspaceWidget(QWidget):
     def _start_meeting_model_download(self, model_key: str) -> None:
         if not hasattr(self, "_meeting_model_rows") or model_key not in self._meeting_model_rows:
             return
-        lbl_st, btn_dl, _btn_verify = self._meeting_model_rows[model_key]
+        lbl_st, btn_dl, btn_verify = self._meeting_model_rows[model_key]
+        is_redownload = btn_dl.text().strip().lower().startswith("re-")
         btn_dl.setEnabled(False)
-        btn_dl.setText("Working...")
-        lbl_st.setText("Downloading...")
+        btn_dl.setText("Downloading...")
+        btn_verify.setEnabled(False)
+        lbl_st.setText("Starting download...")
+        pbar = getattr(self, "_meeting_model_progress_bars", {}).get(model_key)
+        if pbar is not None:
+            pbar.setValue(2)
+            pbar.setVisible(True)
+
+        def _on_prog(pct: int, msg: str) -> None:
+            self._model_download_progress.emit(model_key, int(pct), str(msg or ""))
 
         def _worker() -> None:
             try:
                 if hasattr(self.controller, "download_meeting_model"):
-                    ok, msg = self.controller.download_meeting_model(model_key)
+                    try:
+                        ok, msg = self.controller.download_meeting_model(
+                            model_key,
+                            progress_callback=_on_prog,
+                            force=is_redownload,
+                        )
+                    except TypeError:
+                        ok, msg = self.controller.download_meeting_model(model_key, progress_callback=_on_prog)
                 else:
                     from voxlocal.engine.meeting_model_manager import MeetingModelManager
                     models_dir = getattr(getattr(self.controller, "config", None), "models_dir", None)
-                    ok, msg = MeetingModelManager(models_dir).download_artifact(model_key)
+                    ok, msg = MeetingModelManager(models_dir).download_artifact(
+                        model_key,
+                        progress_callback=_on_prog,
+                        force=is_redownload,
+                    )
             except Exception as exc:
                 ok, msg = False, str(exc)
             self._model_download_finished.emit(model_key, ok, msg)
 
         threading.Thread(target=_worker, name=f"DownloadMeetingModel-{model_key}", daemon=True).start()
 
+    def _on_model_download_progress(self, model_key: str, pct: int, msg: str) -> None:
+        if hasattr(self, "_meeting_model_rows") and model_key in self._meeting_model_rows:
+            lbl_st, btn_dl, _ = self._meeting_model_rows[model_key]
+            lbl_st.setText(msg or f"Downloading ({pct}%)...")
+            btn_dl.setText(f"{max(1, min(99, int(pct)))}%")
+        pbar = getattr(self, "_meeting_model_progress_bars", {}).get(model_key)
+        if pbar is not None:
+            pbar.setVisible(True)
+            pbar.setValue(max(0, min(100, int(pct))))
+
     def _on_model_download_finished(self, model_key: str, ok: bool, msg: str) -> None:
+        pbar = getattr(self, "_meeting_model_progress_bars", {}).get(model_key)
+        if pbar is not None:
+            pbar.setVisible(False)
+            pbar.setValue(0)
         self._refresh_meeting_model_rows()
         if ok:
-            self.status_toast.emit("Meeting AI Model Ready", msg)
+            if model_key == "meeting_llm_enterprise":
+                self.status_toast.emit(
+                    "Pro AI Brain Ready",
+                    "Qwen3.5-9B is installed & verified. Ask VOX will now use your smartest local AI brain!",
+                )
+            else:
+                self.status_toast.emit("Meeting AI Model Ready", msg)
         else:
             if hasattr(self, "_meeting_model_rows") and model_key in self._meeting_model_rows:
                 lbl_st, btn_dl, _ = self._meeting_model_rows[model_key]
-                lbl_st.setText("Failed")
+                lbl_st.setText("Download failed — Retry")
                 btn_dl.setEnabled(True)
             self.status_toast.emit("Meeting AI Model Setup", msg)
 
     def _start_rebuild_knowledge_index(self) -> None:
         if hasattr(self, "btn_rebuild_knowledge"):
             self.btn_rebuild_knowledge.setEnabled(False)
-            self.btn_rebuild_knowledge.setText("Rebuilding...")
-        self.status_toast.emit("Knowledge Index", "Rebuilding local FTS5 & semantic RAG index...")
+            self.btn_rebuild_knowledge.setText("Refreshing...")
+        self.status_toast.emit("Search Memory", "Refreshing local search memory across all saved meetings...")
 
         def _worker() -> None:
             try:
                 if hasattr(self.controller, "rebuild_knowledge_index"):
                     stats = self.controller.rebuild_knowledge_index()
-                    msg = f"Indexed {stats.get('meetings_indexed', 0)} meetings ({stats.get('chunks_indexed', 0)} chunks)."
+                    msg = f"Refreshed search memory for {stats.get('meetings_indexed', 0)} meetings ({stats.get('chunks_indexed', 0)} indexed passages)."
                     self._rebuild_index_finished.emit(True, msg)
                 else:
-                    self._rebuild_index_finished.emit(False, "Knowledge indexer not attached.")
+                    self._rebuild_index_finished.emit(False, "Search memory indexer not attached.")
             except Exception as exc:
                 self._rebuild_index_finished.emit(False, str(exc))
 
@@ -2098,8 +2210,8 @@ class SettingsWorkspaceWidget(QWidget):
     def _on_rebuild_index_finished(self, ok: bool, msg: str) -> None:
         if hasattr(self, "btn_rebuild_knowledge"):
             self.btn_rebuild_knowledge.setEnabled(True)
-            self.btn_rebuild_knowledge.setText("Rebuild Knowledge Index")
-        self.status_toast.emit("Knowledge Index Ready" if ok else "Knowledge Index Error", msg)
+            self.btn_rebuild_knowledge.setText("Refresh Search Memory")
+        self.status_toast.emit("Search Memory Ready" if ok else "Search Memory Error", msg)
 
     @staticmethod
     def _set_combo_by_data(combo: QComboBox, target: Any) -> None:
@@ -2631,6 +2743,8 @@ class SettingsWorkspaceWidget(QWidget):
             self.btn_manage_web.setIcon(get_icon("external_link", t["text_secondary"], 13))
         if hasattr(self, "tz_chips_lay"):
             self._sync_timezone_controls()
+        if hasattr(self, "_meeting_model_rows"):
+            self._refresh_meeting_model_rows()
         self.setStyleSheet(
             f"""
             SettingsWorkspaceWidget, QScrollArea, QWidget#settingsScrollBody {{ background-color: {t['bg']}; color: {t['text']}; }}
@@ -2789,6 +2903,8 @@ class SettingsWorkspaceWidget(QWidget):
             cmb.set_theme(self._theme)
         for info_btn in getattr(self, "_info_buttons", []):
             info_btn.set_theme(self._theme)
+        if hasattr(self, "_meeting_model_rows"):
+            self._refresh_meeting_model_rows()
 
     set_theme = apply_theme
 

@@ -159,6 +159,16 @@ class LocalOnnxEmbedder:
             self._sess = None
             self._tok = None
 
+    BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+    def embed_query(self, query: str) -> Optional[np.ndarray]:
+        """Embed a search query using BGE-Small-EN v1.5's official asymmetric retrieval prefix."""
+        q_clean = str(query or "").strip()
+        if not q_clean:
+            return None
+        prefixed = f"{self.BGE_QUERY_PREFIX}{q_clean}"
+        return self.embed_texts([prefixed], batch_size=1)
+
     def embed_texts(self, texts: List[str], batch_size: int = 16) -> Optional[np.ndarray]:
         if not texts:
             return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
@@ -498,7 +508,10 @@ class LocalKnowledgeStore:
             all_chunks = [r for r in all_chunks if int(r.get("meeting_id") or 0) in allowed_ids]
         vec_hits: List[Tuple[int, float]] = []
         if all_chunks:
-            q_vec_mat = self.embedder.embed_texts([q])
+            if hasattr(self.embedder, "embed_query") and callable(getattr(self.embedder, "embed_query")):
+                q_vec_mat = self.embedder.embed_query(q)
+            else:
+                q_vec_mat = self.embedder.embed_texts([q])
             if q_vec_mat is not None and q_vec_mat.shape[0] == 1:
                 q_vec = q_vec_mat[0]
                 active_model = str(getattr(self.embedder, "model_name", "") or "")
@@ -528,7 +541,7 @@ class LocalKnowledgeStore:
             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (50.0 + rank))
 
         for rank, (cid, sim) in enumerate(vec_hits, 1):
-            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (50.0 + rank)) + max(0.0, sim) * 0.02
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (45.0 + rank)) + max(0.0, sim) * 0.045
 
         # Include lexical exact token overlap (entity tokens heavily weighted so rare subjects beat generic words)
         def _build_tok_pat(tok: str) -> re.Pattern:
@@ -583,10 +596,10 @@ class LocalKnowledgeStore:
 
         ranked_cids = sorted(rrf_scores.keys(), key=lambda cid: -rrf_scores[cid])
 
-        # Enforce cross-meeting diversity when querying across all meetings (max 4 chunks per meeting)
+        # Enforce cross-meeting diversity when querying across all meetings while giving rich coverage
         selected: List[Dict[str, Any]] = []
         per_meeting_cnt: Dict[int, int] = {}
-        max_per_meeting = top_k if meeting_id is not None else max(3, min(4, top_k // 2))
+        max_per_meeting = top_k if meeting_id is not None else max(4, min(6, top_k // 2))
         alias_cache: Dict[int, Dict[str, str]] = {}
 
         for cid in ranked_cids:

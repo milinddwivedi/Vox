@@ -189,10 +189,18 @@ class MeetingModelManager:
                     missing.append(f"{rel_file} (corrupt/incomplete: {sz} bytes)")
 
         if target_dir.is_dir() and not missing:
-            try:
-                size_bytes = sum(f.stat().st_size for f in target_dir.rglob("*") if f.is_file())
-            except OSError:
-                pass
+            # Shared directories (e.g. meeting_llm holding both 4B & 9B GGUFs) must report ONLY this model's files
+            if key in ("meeting_llm", "meeting_llm_enterprise"):
+                size_bytes = sum(
+                    (target_dir / rel_file).stat().st_size
+                    for rel_file in spec["required_files"]
+                    if (target_dir / rel_file).is_file()
+                )
+            else:
+                try:
+                    size_bytes = sum(f.stat().st_size for f in target_dir.rglob("*") if f.is_file())
+                except OSError:
+                    pass
 
         installed = len(missing) == 0
         out: Dict[str, Any] = {
@@ -231,6 +239,8 @@ class MeetingModelManager:
         self,
         key: str,
         progress_callback: Optional[Callable[[int, str], None]] = None,
+        *,
+        force: bool = False,
     ) -> Tuple[bool, str]:
         """Download and verify a Meeting AI artifact onto the configured models drive."""
         if key not in MEETING_ARTIFACTS:
@@ -238,7 +248,7 @@ class MeetingModelManager:
         spec = MEETING_ARTIFACTS[key]
         target_dir = self.get_artifact_dir(key)
 
-        if self.get_artifact_status(key)["installed"]:
+        if not force and self.get_artifact_status(key)["installed"]:
             if progress_callback:
                 progress_callback(100, f"{spec['display_name']} already installed & verified")
             return True, f"{spec['display_name']} already installed"
@@ -270,10 +280,20 @@ class MeetingModelManager:
 
                 def _on_prov(mid: str, rel: str, done_b: int, tot_b: int, _spd: float, stg: str) -> None:
                     if progress_callback and tot_b > 0:
-                        pct = int(max(5, min(99, (done_b * 100) // tot_b)))
-                        progress_callback(pct, stg)
+                        pct = int(max(1, min(99, (done_b * 100) // tot_b)))
+                        if tot_b >= 1_000_000_000:
+                            label = f"Downloading {done_b / (1024**3):.1f} / {tot_b / (1024**3):.1f} GB ({pct}%)"
+                        elif tot_b >= 1_000_000:
+                            label = f"Downloading {done_b / (1024**2):.0f} / {tot_b / (1024**2):.0f} MB ({pct}%)"
+                        else:
+                            label = f"{stg} ({pct}%)"
+                        progress_callback(pct, label)
 
-                ok_prov, msg_prov = prov.provision_model(key, progress_cb=_on_prov, verify_existing_hash=False)
+                ok_prov, msg_prov = prov.provision_model(
+                    key,
+                    progress_cb=_on_prov,
+                    verify_existing_hash=bool(force),
+                )
                 if ok_prov:
                     if progress_callback:
                         progress_callback(100, f"{spec['display_name']} ready")

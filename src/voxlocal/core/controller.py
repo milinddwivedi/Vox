@@ -7241,8 +7241,14 @@ class AppController(QObject):
         self,
         model_key: str,
         progress_callback: Optional[Callable[[int, str], None]] = None,
+        *,
+        force: bool = False,
     ) -> Tuple[bool, str]:
-        ok, msg = self.meeting_model_manager.download_artifact(model_key, progress_callback=progress_callback)
+        ok, msg = self.meeting_model_manager.download_artifact(
+            model_key,
+            progress_callback=progress_callback,
+            force=force,
+        )
         if ok and model_key in ("meeting_llm", "meeting_llm_enterprise") and self.llm_engine is not None:
             if hasattr(self.llm_engine, "set_model_tier"):
                 self.llm_engine.set_model_tier(str(getattr(self.config, "llm_model_tier", "auto") or "auto"))

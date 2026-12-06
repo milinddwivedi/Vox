@@ -393,9 +393,15 @@ class LlamaServerManager:
             total_mb, avail_mb = self._get_memory_mb()
             is_large = self._is_large_tier_model()
             if is_large:
-                # Enterprise 9B on 16 GB enterprise CPU laptop: cap ctx to keep total RSS ~6.0 GB
-                # (Map-Reduce chunking in LocalLLMEngine guarantees 100% lossless full-call recall at 8k-12k ctx)
-                launch_ctx = min(8192, self.ctx_size) if (avail_mb is None or avail_mb < 8500 or (total_mb is not None and total_mb < 20000)) else min(12288, self.ctx_size)
+                # Enterprise 9B CPU context scaling:
+                # 24 GB+ RAM with >=10 GB free -> 16,384 ctx (fits entire 1-hour meeting in Ask VOX!)
+                # 20 GB+ RAM -> 12,288 ctx; 16 GB laptop -> 8,192 ctx safe floor
+                if total_mb is not None and total_mb >= 24000 and avail_mb is not None and avail_mb >= 10000:
+                    launch_ctx = min(16384, self.ctx_size)
+                elif avail_mb is None or avail_mb < 8500 or (total_mb is not None and total_mb < 20000):
+                    launch_ctx = min(8192, self.ctx_size)
+                else:
+                    launch_ctx = min(12288, self.ctx_size)
             else:
                 low_mem = (avail_mb is not None and avail_mb < 5500) or (total_mb is not None and total_mb < 14000)
                 launch_ctx = min(8192, self.ctx_size) if low_mem else min(16384, self.ctx_size)
@@ -673,6 +679,7 @@ class LlamaServerManager:
             "max_tokens": int(max_tokens),
             "temperature": float(temperature),
             "stream": False,
+            "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": False},
         }
         schema_fallback_reason = ""
@@ -744,6 +751,9 @@ class LlamaServerManager:
                     if "chat_template_kwargs" in err_body and "chat_template_kwargs" in payload:
                         payload.pop("chat_template_kwargs", None)
                         continue
+                    if "cache_prompt" in err_body and "cache_prompt" in payload:
+                        payload.pop("cache_prompt", None)
+                        continue
                     if used_constrained_schema and any(k in low_err for k in ("schema", "grammar", "response_format")):
                         used_constrained_schema = False
                         schema_fallback_reason = f"Constrained json_schema fallback to json_object: {err_body[:160]}"
@@ -803,6 +813,7 @@ class LlamaServerManager:
             "max_tokens": int(max_tokens),
             "temperature": float(temperature),
             "stream": True,
+            "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": False},
         }
         url = f"http://127.0.0.1:{port}/v1/chat/completions"
@@ -836,6 +847,9 @@ class LlamaServerManager:
                     conn = None
                     if attempt == 1 and "chat_template_kwargs" in err_body and "chat_template_kwargs" in payload:
                         payload.pop("chat_template_kwargs", None)
+                        continue
+                    if attempt == 1 and "cache_prompt" in err_body and "cache_prompt" in payload:
+                        payload.pop("cache_prompt", None)
                         continue
                     raise urllib.error.HTTPError(url, http_resp.status, err_body, {}, None)
                 except urllib.error.HTTPError:

@@ -1037,17 +1037,161 @@ class LocalLLMEngine:
         structured_context: str = "",
         answer_intent: str = "general",
         local_user_name: str = "",
+        full_meeting_transcript: str = "",
+        ctx_size: int = 16384,
     ) -> List[Dict[str, str]]:
-        # Slice top-ranked citations FIRST (relevance order), then sort chronologically within a single meeting
-        # so the LLM reads the discussion in natural cause -> resolution -> action-item order without ever losing
-        # late-meeting action items to truncation!
+        """
+        Build ChatGPT-grade local LLM messages for Ask VOX:
+        - Mode A (Full-Meeting Brain): When scoped to a single meeting whose compact chronological
+          transcript fits inside the active context window, place the complete transcript +
+          structured intelligence into a static system prefix (maximizing llama-server KV prefix
+          cache reuse across multi-turn follow-ups!) and send prior turns as real native
+          user/assistant chat messages.
+        - Mode B (Hybrid Deep Retrieval): For ultra-long calls or cross-meeting ('All Meetings')
+          queries, pack high-recall ranked excerpts + rich structured intelligence + real native
+          multi-turn chat history.
+        """
+        eff_ctx = max(4096, int(ctx_size or 16384))
+        full_tx = str(full_meeting_transcript or "").strip()
+        if eff_ctx >= 20000:
+            full_tx_budget = 56000
+        elif eff_ctx >= 15000:
+            full_tx_budget = 48000
+        elif eff_ctx >= 11500:
+            full_tx_budget = 30000
+        else:
+            full_tx_budget = 14000
+
+        use_full_meeting_mode = bool(full_tx and context_meeting_title and len(full_tx) <= full_tx_budget)
+
+        scope_info = (
+            f" (scoped to '{context_meeting_title}')"
+            if context_meeting_title
+            else " (across the scoped meetings)"
+        )
+        first_name = str(local_user_name or "").strip().split()[0] if str(local_user_name or "").strip() else ""
+        if local_user_name and first_name and first_name.lower() != local_user_name.strip().lower():
+            user_ref = (
+                f" The user's first name is {first_name} (full name '{local_user_name}' for matching 'You (Mic)' "
+                f"speaker/owner attribution — address them casually as {first_name} if greeting)."
+            )
+        elif local_user_name:
+            user_ref = f" The local user ('You (Mic)') is {local_user_name}."
+        else:
+            user_ref = ""
+
+        # Subtle format guidance ONLY for explicit deliverable requests — never a rigid straitjacket!
+        intent_norm = str(answer_intent or "general").strip().lower()
+        deliverable_hints = {
+            "customer_notes": (
+                "Format as clean, client-ready meeting notes (short title/focus, grouped key discussion points, "
+                "a Markdown table `| Action | Owner | Target Date |` using 'Owner needed' when unstated, and open confirmations)."
+            ),
+            "follow_up_email": (
+                "Draft a polished, ready-to-send follow-up email with a clear **Subject:** line, brief recap, "
+                "agreed next steps with ONLY verified owners/dates ('Owner needed' / 'TBD' if unstated), and open questions."
+            ),
+            "multi_meeting_recap": (
+                "Group insights clearly by meeting (`### Meeting Title — Date`) and finish with a crisp combined action table if helpful."
+            ),
+        }
+        concise_hint = (
+            "Keep your answer concise and scannable (3-5 punchy bullets max)."
+            if str(answer_depth or "detailed").lower() == "concise"
+            else ""
+        )
+        style_hint = deliverable_hints.get(intent_norm, "") or concise_hint
+
+        sys_core = (
+            "You are VOX, an extraordinarily sharp, helpful, conversational local AI meeting analyst and executive Chief of Staff "
+            "(think like ChatGPT / Gemini, grounded strictly in the user's real meeting records).\n"
+            f"Guidelines:{user_ref}\n"
+            "1. THINK LIKE A REAL BRAIN, NOT A KEYWORD BOT: Understand the user's real intent even when they use different words, "
+            "synonyms, conceptual questions (e.g., 'which customers are frustrated?', 'give me a customer-by-customer breakdown', "
+            "'why did they push back?', 'what should I watch out for?'), or follow-up refinements. Connect related facts across "
+            "the entire meeting (cause -> discussion -> decision -> commitment -> open risk).\n"
+            "2. ADAPTIVE, CLEAN STRUCTURE: Start with a direct, high-clarity answer. Choose the most natural Markdown structure for "
+            "the user's exact question (prose, grouped subheadings, customer-by-customer breakdown, comparison table, or crisp bullets). "
+            "Do NOT force boilerplate sections the user didn't ask for. Never include bracketed timestamps (`[MM:SS]`), reference numbers (`[1]`), "
+            "or a 'Sources:' footer unless the user explicitly asks for timestamps.\n"
+            "3. STRICT FACTUAL GROUNDING: Every fact, customer name, number, decision, owner, and deadline MUST come strictly from the "
+            "provided meeting context. Never invent or guess unstated details. If the user asks for strategic advice, prep tips, or "
+            "recommendations ('how should I prepare?', 'what risks should we anticipate?'), anchor every suggestion in concrete facts "
+            "from the meeting and clearly distinguish recommendations from what was explicitly decided.\n"
+            "4. CRITICAL SPEAKER ATTRIBUTION: Transcript lines are tagged `[MM:SS|ExactSpeaker]`. Attribute statements strictly to the "
+            "ExactSpeaker tag on that line. Never merge two different speakers or pretend a generic `Speaker N` label is a named person.\n"
+            "5. NEVER EXPOSE DATABASE IDs: NEVER write internal IDs like 'Meeting #300', '#299', or 'ID 295'. Always refer to meetings "
+            "by their human title and readable date (e.g., 'Strata - WFX Meeting (Dec 3)').\n"
+            "6. HONESTY WHEN ABSENT: If a specific person, client, number, or topic truly was NOT discussed in the meeting context, "
+            "say so plainly and warmly without fabricating anything, and briefly offer relevant context if helpful."
+        )
+
+        # Build native multi-turn conversation history messages (up to 6 prior turns, generous length for real ChatGPT flow!)
+        history_msgs: List[Dict[str, str]] = []
+        if conversation_history:
+            per_ans_cap = 1400 if use_full_meeting_mode else 1000
+            for entry in list(conversation_history)[-6:]:
+                if isinstance(entry, dict):
+                    hq_s = str(entry.get("question") or entry.get("q") or "").strip()
+                    ha_s = str(entry.get("answer") or entry.get("a") or "").strip()[:per_ans_cap]
+                elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                    hq_s = str(entry[0] or "").strip()
+                    ha_s = str(entry[1] or "").strip()[:per_ans_cap]
+                else:
+                    continue
+                if hq_s and ha_s:
+                    history_msgs.append({"role": "user", "content": hq_s})
+                    history_msgs.append({"role": "assistant", "content": ha_s})
+
+        k_block = ""
+        if knowledge_items:
+            k_lines = [
+                f"- [{k.get('item_type', 'fact')}] {k.get('title', '')}: {k.get('content', '')}"
+                for k in knowledge_items[:8]
+            ]
+            k_block = "\n\nVERIFIED KNOWLEDGE MEMORY:\n" + "\n".join(k_lines)
+
+        if use_full_meeting_mode:
+            # Keep `system` 100% BYTE-IDENTICAL across every turn of this meeting (only static persona
+            # + COMPLETE CHRONOLOGICAL MEETING TRANSCRIPT) so llama-server/Qwen3.5 hybrid DeltaNet
+            # checkpoints at the `system` message boundary and restores all ~10k-12k transcript tokens
+            # in ~15ms on every follow-up turn! Per-turn `structured_context` and `knowledge_items`
+            # go into the current user turn so intent/entity changes NEVER bust the transcript KV cache.
+            if eff_ctx >= 15000:
+                struct_cap = 6000 if len(full_tx) > 40000 else 8500
+            elif eff_ctx >= 11500:
+                struct_cap = 5000
+            else:
+                struct_cap = 3200
+            sys_full = (
+                f"{sys_core}\n\n"
+                f"ACTIVE MEETING CONTEXT{scope_info}:\n\n"
+                f"COMPLETE CHRONOLOGICAL MEETING TRANSCRIPT:\n{full_tx}"
+            )
+            user_parts: List[str] = []
+            if structured_context and str(structured_context).strip():
+                user_parts.append(
+                    f"AUTHORITATIVE STRUCTURED MEETING INTELLIGENCE:\n"
+                    f"{str(structured_context).strip()[:struct_cap]}"
+                )
+            if k_block:
+                user_parts.append(k_block.strip())
+            q_line = f"USER QUESTION: {question}"
+            if style_hint:
+                q_line += f"\n\n[Guidance: {style_hint}]"
+            user_parts.append(q_line)
+            user_prompt = "\n\n".join(user_parts)
+            return [{"role": "system", "content": sys_full}] + history_msgs + [{"role": "user", "content": user_prompt}]
+
+        # Mode B: Hybrid Deep Retrieval (ultra-long calls or cross-meeting 'All Meetings' queries)
+        # Slice top-ranked citations FIRST (relevance order), then sort chronologically within a single meeting.
         chosen_cits = list(citations[: max(1, int(max_citations))])
         distinct_mids = {c.get("meeting_id") for c in chosen_cits if c.get("meeting_id") is not None}
         if len(distinct_mids) == 1 and len(chosen_cits) > 1:
             chosen_cits.sort(key=lambda c: float(c.get("timestamp_sec") or c.get("start_time") or 0.0))
 
         excerpts: List[str] = []
-        per_cit_cap = 1350 if max_citations <= 6 else 1800
+        per_cit_cap = 1500 if max_citations <= 8 else 1900
         for i, c in enumerate(chosen_cits, 1):
             m_title = str(c.get("meeting_title") or "Untitled Meeting").strip()
             if re.fullmatch(r"Meeting\s*#\d+", m_title, re.IGNORECASE):
@@ -1075,120 +1219,25 @@ class LocalLLMEngine:
                 txt = txt[:per_cit_cap].rstrip() + "..."
             excerpts.append(f"[{i}] ({m_title}{date_tag} @ {ts} | Speakers: {spk_display}):\n{txt}")
 
-        k_block = ""
-        if knowledge_items:
-            k_lines = [
-                f"- [{k.get('item_type', 'fact')}] {k.get('title', '')}: {k.get('content', '')}"
-                for k in knowledge_items[:6]
-            ]
-            k_block = "\n\nVERIFIED KNOWLEDGE MEMORY:\n" + "\n".join(k_lines)
-
+        struct_cap = 8500 if eff_ctx >= 15000 else (6000 if eff_ctx >= 11500 else 3600)
         struct_block = ""
         if structured_context and str(structured_context).strip():
-            struct_cap = 5500 if max_citations >= 8 else 2400
-            struct_block = f"\n\nAUTHORITATIVE STRUCTURED MEETING INTELLIGENCE:\n{str(structured_context).strip()[:struct_cap]}"
-
-        hist_block = ""
-        if conversation_history:
-            hist_lines: List[str] = []
-            for entry in list(conversation_history)[-5:]:
-                if isinstance(entry, dict):
-                    hq_s = str(entry.get("question") or entry.get("q") or "").strip()
-                    ha_s = str(entry.get("answer") or entry.get("a") or "").strip()[:380]
-                elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
-                    hq_s = str(entry[0] or "").strip()
-                    ha_s = str(entry[1] or "").strip()[:380]
-                else:
-                    continue
-                if hq_s and ha_s:
-                    hist_lines.append(f"User: {hq_s}\nAssistant: {ha_s}")
-            if hist_lines:
-                hist_block = "\n\nPRIOR CONVERSATION IN THIS SCOPE:\n" + "\n---\n".join(hist_lines)[-2400:]
+            struct_block = (
+                f"\n\nAUTHORITATIVE STRUCTURED MEETING INTELLIGENCE:\n"
+                f"{str(structured_context).strip()[:struct_cap]}"
+            )
 
         excerpts_text = "\n\n".join(excerpts)
-        excerpts_cap = 13000 if max_citations >= 8 else 7600
+        excerpts_cap = 22000 if eff_ctx >= 15000 else (15000 if eff_ctx >= 11500 else 9000)
         if len(excerpts_text) > excerpts_cap:
             excerpts_text = excerpts_text[:excerpts_cap] + "\n...[additional excerpts truncated to fit context]"
-        scope_info = f" (scoped ONLY to '{context_meeting_title}')" if context_meeting_title else " (across the scoped meetings)"
-        first_name = str(local_user_name or "").strip().split()[0] if str(local_user_name or "").strip() else ""
-        if local_user_name and first_name and first_name.lower() != local_user_name.strip().lower():
-            user_ref = (
-                f" The user's first name is {first_name} (full name '{local_user_name}' for matching 'You (Mic)' "
-                f"speaker/owner attribution — address them casually as {first_name} when greeting, never formally by full name)."
-            )
-        elif local_user_name:
-            user_ref = f" The local user ('You (Mic)') is {local_user_name}."
-        else:
-            user_ref = ""
 
-        intent_norm = str(answer_intent or "general").strip().lower()
-        format_guides = {
-            "customer_notes": (
-                "6. OUTPUT FORMAT (Customer-Ready Structured Meeting Notes):\n"
-                "   - Start with `### Meeting Notes — <Title>` plus **Date** and **Focus**.\n"
-                "   - Add `### Key Discussion Points` grouped by crisp topic subheadings (`#### Topic`) with concise bullets.\n"
-                "   - Add `### Actions & Target Dates` as a clean Markdown table `| Action | Owner | Target Date |` using 'Owner needed' whenever no single owner was stated.\n"
-                "   - Add `### Open Confirmations & Risks` (strictly grounded; zero filler or raw citation tags)."
-            ),
-            "follow_up_email": (
-                "6. OUTPUT FORMAT (Professional Follow-Up Email):\n"
-                "   - Output **Subject:** line, clean greeting, brief context recap, agreed action items with ONLY verified owners and dates (`Owner needed` / `Date TBD` if omitted), and **Open Confirmations**.\n"
-                "   - Never invent recipients, promises, commercial terms, or unstated deadlines."
-            ),
-            "speaker_qa": (
-                "6. OUTPUT FORMAT (Speaker-Attributed Answer):\n"
-                "   - Use clear natural Markdown with exact speaker attribution.\n"
-                "   - Note clearly if a speaker is labeled generically (e.g. `Speaker 1`) rather than confirmed by name."
-            ),
-            "multi_meeting_recap": (
-                "6. OUTPUT FORMAT (Multi-Meeting Notes & Personal Action Plan):\n"
-                "   - Group concise notes by meeting (`### Meeting Title — Date`).\n"
-                "   - End with a clean Markdown action table `| Meeting | Action | Owner | Target Date |` highlighting tasks for the requested owner/self."
-            ),
-            "action_items": (
-                "6. OUTPUT FORMAT (Action Plan):\n"
-                "   - Check BOTH the structured Action Items list AND the Meeting Excerpts for spoken commitments, reconfigurations, follow-ups, and next steps.\n"
-                "   - If the user asks about a specific client, person, or topic (e.g. 'action items for Skims'), include ONLY the action items, commitments, and follow-up steps relevant to that specific client/person/topic — do NOT pad with unrelated clients.\n"
-                "   - Present a clean Markdown table `| Action | Owner | Target Date / Status |` (plus a short 1-sentence context lead-in if helpful). Use 'Owner needed' or 'TBD' when unstated."
-            ),
-            "decisions": (
-                "6. OUTPUT FORMAT (Decisions Breakdown):\n"
-                "   - Check BOTH structured Decisions and Meeting Excerpts. If the user asks about a specific topic/client, focus strictly on that topic.\n"
-                "   - Clearly separate **Confirmed Decisions**, **Proposed / Pending Confirmation**, and **Rejected / Unresolved**."
-            ),
-            "risks_open_items": (
-                "6. OUTPUT FORMAT (Risks, Blockers & Unresolved Items):\n"
-                "   - List each risk/blocker separately (**Description**, **Impact**, **Mitigation**) and then **Unresolved Questions & Pending Confirmations**."
-            ),
-        }
-        format_rule = format_guides.get(
-            intent_norm,
-            (
-                "6. Keep the answer crisp and concise (3-5 bullet points max) with natural conversational Markdown."
-                if str(answer_depth or "detailed").lower() == "concise"
-                else "6. Choose clean structured Markdown (short heading or direct answer, concise bullets/tables when helpful, and clearly state when requested details were not discussed)."
-            ),
-        )
-
-        sys_msg = (
-            "You are VOX, a warm, helpful, sharp local meeting assistant (conversational like Gemini/ChatGPT, strictly factual).\n"
-            f"Rules:{user_ref}\n"
-            "1. TONE & CLARITY: Speak naturally, concisely, and warmly — like a great executive teammate. Never lecture the user about how they phrased a message or sound robotic/legalistic.\n"
-            "2. NEVER EXPOSE DATABASE IDs: NEVER write internal IDs like 'Meeting #300', '#299', or 'ID 297'. ALWAYS refer to meetings by their human title and readable date (e.g., 'Lali Cut Ticket (Dec 3)').\n"
-            "3. STRICT FACTUAL GROUNDING: Answer factual questions ONLY from the provided Authoritative Structured Intelligence, Meeting Excerpts, and Verified Knowledge Memory. Present clean prose without bracketed timestamps (`[MM:SS]`), reference numbers (`[1]`), or a 'Sources:' footer.\n"
-            "4. CRITICAL SPEAKER ATTRIBUTION: Each transcript line is tagged `[MM:SS|ExactSpeaker]`. Attribute every statement strictly to the ExactSpeaker tag on that line. NEVER merge two different speaker names into one person or present a generic speaker as named without noting uncertainty.\n"
-            "5. HONESTY WHEN ABSENT: If a requested detail (number, budget, date, decision, owner, topic) was NOT discussed in the provided excerpts, say so briefly and warmly without guessing, and offer related highlights if helpful.\n"
-            "6. If excerpts span multiple meetings, clearly name each meeting by its title and date.\n"
-            f"{format_rule}"
-        )
+        hint_suffix = f"\n\n[Guidance: {style_hint}]" if style_hint else ""
         usr_msg = (
-            f"MEETING EXCERPTS:\n{excerpts_text}{struct_block}{k_block}{hist_block}\n\n"
-            f"QUESTION{scope_info}: {question}"
+            f"MEETING EXCERPTS:\n{excerpts_text}{struct_block}{k_block}\n\n"
+            f"QUESTION{scope_info}: {question}{hint_suffix}"
         )
-        return [
-            {"role": "system", "content": sys_msg},
-            {"role": "user", "content": usr_msg},
-        ]
+        return [{"role": "system", "content": sys_core}] + history_msgs + [{"role": "user", "content": usr_msg}]
 
     def answer_query(
         self,
@@ -1201,13 +1250,14 @@ class LocalLLMEngine:
         structured_context: str = "",
         answer_intent: str = "general",
         local_user_name: str = "",
+        full_meeting_transcript: str = "",
     ) -> Optional[str]:
-        if not citations and not knowledge_items and not structured_context:
+        if not citations and not knowledge_items and not structured_context and not full_meeting_transcript:
             return None
         if not self._ensure_best_model_started():
             return None
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
-        max_cit = 4 if ctx_now <= 8192 else (5 if self._server.active_device == "cpu" else 10)
+        max_cit = 7 if ctx_now <= 8192 else (10 if ctx_now <= 12288 else 14)
         msgs = self._build_ask_messages(
             question=question,
             citations=citations,
@@ -1219,8 +1269,10 @@ class LocalLLMEngine:
             structured_context=structured_context,
             answer_intent=answer_intent,
             local_user_name=local_user_name,
+            full_meeting_transcript=full_meeting_transcript,
+            ctx_size=ctx_now,
         )
-        return self._server.chat(msgs, max_tokens=1100, temperature=0.1)
+        return self._server.chat(msgs, max_tokens=1800, temperature=0.22)
 
     def answer_query_stream(
         self,
@@ -1234,13 +1286,14 @@ class LocalLLMEngine:
         structured_context: str = "",
         answer_intent: str = "general",
         local_user_name: str = "",
+        full_meeting_transcript: str = "",
     ) -> Iterator[str]:
-        if not citations and not knowledge_items and not structured_context:
+        if not citations and not knowledge_items and not structured_context and not full_meeting_transcript:
             return
         if not self._ensure_best_model_started():
             return
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
-        max_cit = 4 if ctx_now <= 8192 else (5 if self._server.active_device == "cpu" else 10)
+        max_cit = 7 if ctx_now <= 8192 else (10 if ctx_now <= 12288 else 14)
         msgs = self._build_ask_messages(
             question=question,
             citations=citations,
@@ -1252,9 +1305,11 @@ class LocalLLMEngine:
             structured_context=structured_context,
             answer_intent=answer_intent,
             local_user_name=local_user_name,
+            full_meeting_transcript=full_meeting_transcript,
+            ctx_size=ctx_now,
         )
         for chunk in self._server.chat_stream(
-            msgs, max_tokens=1100, temperature=0.1, cancel_check=cancel_check
+            msgs, max_tokens=1800, temperature=0.22, cancel_check=cancel_check
         ):
             yield chunk
 
