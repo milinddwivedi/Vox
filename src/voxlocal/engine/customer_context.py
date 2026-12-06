@@ -42,6 +42,44 @@ _INTERNAL_SYNC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Dotted-initial or short-initial person names (e.g. "Rumjhum.R", "R. Kumar", "J. Smith", "Priya S.")
+_DOTTED_PERSON_NAME_RE = re.compile(
+    r"^(?:[A-Z][a-z]{2,}\s*\.\s*[A-Z]\.?|[A-Z]\.\s*(?:[A-Z]\.\s*)?[A-Z][a-z]{2,}|[A-Z][a-z]{2,}\s+[A-Z]\.)$"
+)
+
+# 1:1 / personal check-in tail cues when split via "-" or ":" (e.g. "Astha Dhiman - 1:1")
+_PERSON_1ON1_TAIL_RE = re.compile(
+    r"\b(?:1[:\-]1|1\s*on\s*1|one[- ]on[- ]one|catch[- ]?up|check[- ]?in|quick\s+(?:chat|sync|call)|connect)\b",
+    re.IGNORECASE,
+)
+
+# Org/company tokens that indicate an organization rather than a person's name
+_ORG_WORD_TOKENS: Set[str] = {
+    "group", "inc", "corp", "co", "llc", "ltd", "labs", "brand", "brands", "studio",
+    "ligne", "eyewear", "bikini", "apparel", "fashion", "tech", "systems", "retail",
+    "solutions", "partners", "holdings", "ventures", "global", "industries", "media",
+    "design", "designs", "collective", "supply", "goods", "wear", "clothing", "denim",
+}
+
+
+def _looks_like_person_title(text: str) -> bool:
+    """Return True when a cleaned title strongly resembles a person name (e.g. 'Astha Dhiman', 'Rumjhum.R')."""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if _DOTTED_PERSON_NAME_RE.match(s):
+        return True
+    words = s.split()
+    if len(words) == 2:
+        if any(w.lower().strip(".,") in _ORG_WORD_TOKENS for w in words):
+            return False
+        if any(w.isupper() and len(w) >= 2 for w in words):
+            return False
+        if all(len(w) >= 2 and w[0].isupper() and w[1:].islower() and w.isalpha() for w in words):
+            return True
+    return False
+
+
 # Generic meeting words stripped when extracting a Customer/Account name from a meeting title
 _TITLE_NOISE_TAIL_RE = re.compile(
     r"\b(?:weekly|daily|bi-?weekly|monthly|quarterly|kickoff|kick-off|sync|meeting|call|session|"
@@ -323,27 +361,35 @@ def infer_customer_from_meeting(
             head_clean = _TITLE_NOISE_TAIL_RE.sub("", head).strip(" -:|")
             if head_clean and len(head_clean) >= 2 and head_clean.lower() not in own_toks:
                 if not _INTERNAL_SYNC_RE.search(head_clean):
+                    if _looks_like_person_title(head_clean) and (
+                        _DOTTED_PERSON_NAME_RE.match(head_clean) or _PERSON_1ON1_TAIL_RE.search(tail)
+                    ):
+                        return _normalize_key(head_clean), head_clean, "person_1on1"
                     return _normalize_key(head_clean), head_clean, "customer"
             # If head was own org ("WFX - Strata Sync"), check tail
             if head.lower() in own_toks and tail:
                 tail_clean = _TITLE_NOISE_TAIL_RE.sub("", tail).strip(" -:|")
                 if tail_clean and len(tail_clean) >= 2 and tail_clean.lower() not in own_toks:
+                    if _looks_like_person_title(tail_clean) and _DOTTED_PERSON_NAME_RE.match(tail_clean):
+                        return _normalize_key(tail_clean), tail_clean, "person_1on1"
                     return _normalize_key(tail_clean), tail_clean, "customer"
 
         # Pattern C: Strip trailing meeting noise ("Strata Weekly Sync" -> "Strata")
         stripped = _TITLE_NOISE_TAIL_RE.sub("", title).strip(" -–—:|")
         if stripped and len(stripped) >= 2 and stripped.lower() not in own_toks:
-            # Distinguish 1:1 person call ("Amar Vohra", "Riya Kohli") vs organization ("JS Group", "Strata")
+            # Dotted/initial person names like "Rumjhum.R", "J. Smith", "Priya S." -> 1:1 person call
+            if _DOTTED_PERSON_NAME_RE.match(stripped):
+                return _normalize_key(stripped), stripped, "person_1on1"
+            # Distinguish 1:1 person call ("Amar Vohra", "Astha Dhiman") vs organization ("JS Group", "Strata")
             words = stripped.split()
             looks_org = (
-                len(words) == 1
-                or any(w.lower() in ("group", "inc", "corp", "co", "llc", "ltd", "labs", "brand", "brands", "studio", "ligne", "eyewear", "bikini", "apparel", "fashion", "tech", "systems", "retail") for w in words)
+                (len(words) == 1 and "." not in stripped)
+                or any(w.lower().strip(".,") in _ORG_WORD_TOKENS for w in words)
                 or any(w.isupper() and len(w) >= 2 for w in words)
             )
             if looks_org:
                 return _normalize_key(stripped), stripped, "customer"
-            if len(words) == 2 and all(w[0].isupper() and w[1:].islower() for w in words if len(w) >= 2):
-                # Could still be a 2-word customer name like "La Ligne" or "Loeffler Randall" or a person 1:1
+            if _looks_like_person_title(stripped):
                 return _normalize_key(stripped), stripped, "person_1on1"
             return _normalize_key(stripped), stripped, "customer"
 

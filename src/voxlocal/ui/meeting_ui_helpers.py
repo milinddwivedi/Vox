@@ -849,6 +849,20 @@ class VoxFlatComboBox(QComboBox):
         w = max(sh.width(), cur_w, self.minimumWidth(), 86)
         return QSize(min(w, 420), self.height())
 
+    def add_section_header(self, title: str) -> None:
+        """Insert a non-selectable Material 3 category header row inside the dropdown popup."""
+        from PyQt6.QtGui import QStandardItem
+
+        model = self.model()
+        if hasattr(model, "appendRow"):
+            item = QStandardItem(str(title or "").strip().upper())
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            item.setData("__section_header__", Qt.ItemDataRole.UserRole)
+            item.setFont(get_ui_font(9, 700))
+            model.appendRow(item)
+        else:
+            self.addItem(str(title or "").strip().upper(), "__section_header__")
+
     def showPopup(self) -> None:
         # Ensure dropdown popup expands to fit the widest item label cleanly (zero '...& Design' elision!)
         view = self.view()
@@ -858,7 +872,7 @@ class VoxFlatComboBox(QComboBox):
             for idx in range(self.count()):
                 txt = self.itemText(idx) or ""
                 max_w = max(max_w, fm.horizontalAdvance(txt))
-            target_w = min(440, max(self.width(), max_w + 42))
+            target_w = min(440, max(self.width(), max_w + 48))
             view.setMinimumWidth(target_w)
             view.setTextElideMode(Qt.TextElideMode.ElideRight)
         super().showPopup()
@@ -870,7 +884,9 @@ class VoxFlatComboBox(QComboBox):
             f"QComboBox QAbstractItemView {{ background-color: {t['surface']}; color: {t['text_primary']}; "
             f"border: 1px solid {t['border']}; border-radius: 10px; padding: 4px; outline: none; "
             f"selection-background-color: {t['accent_dawn']}; selection-color: {t['accent_dawn_text']}; }} "
-            f"QComboBox QAbstractItemView::item {{ min-height: 28px; padding: 4px 10px; border-radius: 6px; }}"
+            f"QComboBox QAbstractItemView::item {{ min-height: 28px; padding: 4px 10px; border-radius: 6px; }} "
+            f"QComboBox QAbstractItemView::item:disabled {{ min-height: 22px; padding: 7px 10px 2px 10px; "
+            f"color: {t['text_muted']}; background: transparent; font-size: 10px; font-weight: 700; }}"
         )
         self.update()
 

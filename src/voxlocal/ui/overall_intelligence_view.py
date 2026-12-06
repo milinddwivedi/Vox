@@ -201,8 +201,9 @@ class VoxOverallIntelligenceView(QWidget):
         title_row.addWidget(self.lbl_title)
 
         _overall_info_desc = (
-            "Cross-meeting discovery, customer workspaces, verified commitments, decisions, "
-            "knowledge memory, and continuity briefings across your local meetings."
+            "Cross-meeting discovery across your local meetings. Contexts are grouped automatically "
+            "from meeting titles and calendar attendee domains into Customer Accounts, 1:1 & People, "
+            "and Internal Syncs so customer discussions never mix."
         )
         self.btn_info = VoxInfoTooltipButton(
             _overall_info_desc,
@@ -230,12 +231,15 @@ class VoxOverallIntelligenceView(QWidget):
         filter_row.setSpacing(7)
 
         self.combo_customer = VoxFlatComboBox(
-            self.header_card, leading_icon_name="users", theme=self.theme, height=32, radius=16.0, min_width=132
+            self.header_card, leading_icon_name="users", theme=self.theme, height=32, radius=16.0, min_width=136
         )
         self.combo_customer.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_customer.setMinimumContentsLength(10)
-        self.combo_customer.addItem("All Accounts", None)
-        self.combo_customer.setToolTip("Isolate meetings, insights, and Ask VOX strictly to one customer or account")
+        self.combo_customer.setMaxVisibleItems(16)
+        self.combo_customer.addItem("All Contexts", None)
+        self.combo_customer.setToolTip(
+            "Filter meetings, insights, and Ask VOX by Customer Account, 1:1 Contact, or Internal Sync"
+        )
         self.combo_customer.currentIndexChanged.connect(self.refresh_data)
         filter_row.addWidget(self.combo_customer)
 
@@ -508,10 +512,11 @@ class VoxOverallIntelligenceView(QWidget):
         row_brief.setSpacing(8)
         self.lbl_brief_hdr = QLabel("Continuity Briefing:")
         row_brief.addWidget(self.lbl_brief_hdr)
-        self.combo_brief_customer = VoxFlatComboBox(cmp_bar, theme=self.theme, height=32, radius=10.0, min_width=148)
+        self.combo_brief_customer = VoxFlatComboBox(cmp_bar, theme=self.theme, height=32, radius=10.0, min_width=162)
         self.combo_brief_customer.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_brief_customer.setMinimumContentsLength(12)
-        self.combo_brief_customer.addItem("Pick customer...", "")
+        self.combo_brief_customer.setMaxVisibleItems(16)
+        self.combo_brief_customer.addItem("Pick account or 1:1...", "")
         self.combo_brief_customer.currentIndexChanged.connect(self._on_brief_customer_picked)
         row_brief.addWidget(self.combo_brief_customer)
         self.txt_briefing_topic = VoxSearchField("Or enter customer, project, or topic (e.g. Strata, Avara)...")
@@ -579,7 +584,7 @@ class VoxOverallIntelligenceView(QWidget):
 
     def _on_brief_customer_picked(self, _idx: int) -> None:
         val = str(self.combo_brief_customer.currentData() or "").strip()
-        if val:
+        if val and val != "__section_header__":
             self.txt_briefing_topic.setText(val)
             self._run_briefing()
 
@@ -675,31 +680,63 @@ class VoxOverallIntelligenceView(QWidget):
             else:
                 self._needs_refresh = True
 
+    def _partition_workspaces(
+        self, workspaces: Dict[str, CustomerWorkspace]
+    ) -> Tuple[List[CustomerWorkspace], List[CustomerWorkspace], List[CustomerWorkspace]]:
+        """Partition workspaces cleanly into (Customer Accounts, 1:1 & People, Internal & General)."""
+        customers = sorted(
+            [w for w in workspaces.values() if w.kind == "customer"],
+            key=lambda w: (-len(w.meeting_ids), w.display_name.lower()),
+        )
+        people_1on1 = sorted(
+            [w for w in workspaces.values() if w.kind == "person_1on1"],
+            key=lambda w: (-len(w.meeting_ids), w.display_name.lower()),
+        )
+        internals = sorted(
+            [w for w in workspaces.values() if w.kind not in ("customer", "person_1on1")],
+            key=lambda w: (0 if w.key == "internal_syncs" else 1, -len(w.meeting_ids), w.display_name.lower()),
+        )
+        return customers, people_1on1, internals
+
     def _refresh_customer_combos(self, workspaces: Dict[str, CustomerWorkspace]) -> None:
-        ordered = sorted(
-            workspaces.values(),
-            key=lambda w: (0 if w.kind == "customer" else (1 if w.kind == "person_1on1" else 2), -len(w.meeting_ids), w.display_name.lower()),
+        customers, people_1on1, internals = self._partition_workspaces(workspaces)
+        groups = (
+            ("Customer Accounts", customers),
+            ("1:1 & People", people_1on1),
+            ("Internal & General", internals),
         )
         if hasattr(self, "combo_customer"):
             cur_key = self.combo_customer.currentData()
+            if cur_key == "__section_header__":
+                cur_key = None
             self.combo_customer.blockSignals(True)
             self.combo_customer.clear()
-            self.combo_customer.addItem("All Accounts", None)
-            for ws in ordered:
-                cnt = len(ws.meeting_ids)
-                self.combo_customer.addItem(f"{ws.display_name} ({cnt})", ws.key)
-            idx = self.combo_customer.findData(cur_key)
+            self.combo_customer.addItem("All Contexts", None)
+            for grp_label, grp_items in groups:
+                if not grp_items:
+                    continue
+                self.combo_customer.add_section_header(grp_label)
+                for ws in grp_items:
+                    cnt = len(ws.meeting_ids)
+                    self.combo_customer.addItem(f"{ws.display_name} ({cnt})", ws.key)
+            idx = self.combo_customer.findData(cur_key) if cur_key else 0
             self.combo_customer.setCurrentIndex(idx if idx >= 0 else 0)
             self.combo_customer.blockSignals(False)
 
         if hasattr(self, "combo_brief_customer"):
             cur_b = self.combo_brief_customer.currentData()
+            if cur_b == "__section_header__":
+                cur_b = ""
             self.combo_brief_customer.blockSignals(True)
             self.combo_brief_customer.clear()
-            self.combo_brief_customer.addItem("Pick customer...", "")
-            for ws in ordered:
-                self.combo_brief_customer.addItem(ws.display_name, ws.display_name)
-            idx_b = self.combo_brief_customer.findData(cur_b)
+            self.combo_brief_customer.addItem("Pick account or 1:1...", "")
+            for grp_label, grp_items in groups:
+                if not grp_items:
+                    continue
+                self.combo_brief_customer.add_section_header(grp_label)
+                for ws in grp_items:
+                    self.combo_brief_customer.addItem(ws.display_name, ws.display_name)
+            idx_b = self.combo_brief_customer.findData(cur_b) if cur_b else 0
             self.combo_brief_customer.setCurrentIndex(idx_b if idx_b >= 0 else 0)
             self.combo_brief_customer.blockSignals(False)
 
@@ -745,6 +782,8 @@ class VoxOverallIntelligenceView(QWidget):
         self._refresh_customer_combos(all_ws)
 
         cust_key = self.combo_customer.currentData() if hasattr(self, "combo_customer") else None
+        if cust_key == "__section_header__":
+            cust_key = None
         self._active_customer_key = str(cust_key) if cust_key else None
         active_ws = all_ws.get(self._active_customer_key) if self._active_customer_key else None
         self._active_customer_name = active_ws.display_name if active_ws is not None else ""
@@ -928,128 +967,178 @@ class VoxOverallIntelligenceView(QWidget):
             self.overview_cards_layout.insertWidget(insert_idx, scard)
             insert_idx += 1
 
-        # 2. Customer & Account Workspaces (Native Google Material 3 Rounded Cards!)
-        ordered_ws = sorted(
-            self._customer_workspaces.values(),
-            key=lambda w: (
-                0 if w.kind == "customer" else (1 if w.kind == "person_1on1" else 2),
-                -(len(w.meeting_ids)),
-                w.display_name.lower(),
-            ),
-        )
-        if ordered_ws:
-            clear_btn = None
+        # 2. Workspaces & Contexts (Grouped cleanly into Customer Accounts, 1:1 & People, Internal & General)
+        customers_ws, people_ws, internal_ws = self._partition_workspaces(self._customer_workspaces)
+        all_grouped_sections = [
+            ("CUSTOMER ACCOUNTS", customers_ws),
+            ("1:1 & PEOPLE", people_ws),
+            ("INTERNAL & GENERAL", internal_ws),
+        ]
+        total_ws = len(customers_ws) + len(people_ws) + len(internal_ws)
+        if total_ws > 0:
+            right_w: Optional[QWidget] = None
             if self._active_customer_name:
-                clear_btn = self._make_action_pill_btn("Show all accounts")
+                clear_btn = self._make_action_pill_btn("Show all contexts")
                 clear_btn.clicked.connect(lambda: self.focus_customer(None))
-            hdr_title = (
-                f"Focused Account — {self._active_customer_name}"
-                if self._active_customer_name
-                else f"Customers & Accounts ({len(ordered_ws)})"
-            )
-            c_card, c_lay = self._make_section_card(hdr_title, right_widget=clear_btn)
-
-            for ws in ordered_ws[:10]:
-                av_bg, av_fg = _account_colors(ws.display_name, self.theme)
-                initials = _account_initials(ws.display_name)
-                m_cnt = len(ws.meeting_ids)
-                last_dt = format_short_human_date(ws.last_meeting_date, include_year=False) or ""
-                kind_lbl = (
-                    "Customer Account"
-                    if ws.kind == "customer"
-                    else ("1:1 Contact" if ws.kind == "person_1on1" else "Internal Multi-Account")
-                )
-                dur_h = format_seconds_hms(ws.total_duration_sec)
-                meta_txt = f"{kind_lbl} · {m_cnt} call{'s' if m_cnt != 1 else ''}" + (f" · Last {last_dt}" if last_dt else "") + f" · {dur_h}"
-
-                row_card = QFrame()
-                row_card.setObjectName("overallCustomerRow")
-                row_card.setStyleSheet(
-                    f"QFrame#overallCustomerRow {{ background: {t['surface_container_low']}; "
-                    f"border: 1px solid {t['outline_variant']}; border-radius: 12px; }}"
-                )
-                rl = QHBoxLayout(row_card)
-                rl.setContentsMargins(12, 11, 12, 11)
-                rl.setSpacing(12)
-
-                # Crisp 36x36 rounded avatar badge (never stretches vertically!)
-                av_lbl = QLabel(initials)
-                av_lbl.setFixedSize(36, 36)
-                av_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                av_lbl.setStyleSheet(
-                    f"background: {av_bg}; color: {av_fg}; border: none; border-radius: 10px; "
-                    f"font-size: 13px; font-weight: 700;"
-                )
-                rl.addWidget(av_lbl, 0, Qt.AlignmentFlag.AlignTop)
-
-                info_col = QVBoxLayout()
-                info_col.setSpacing(4)
-
-                # Title + Metric Pills Row
-                top_line = QHBoxLayout()
-                top_line.setSpacing(6)
-                lbl_name = QLabel(ws.display_name)
-                lbl_name.setStyleSheet(f"font-size: 13.5px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
-                top_line.addWidget(lbl_name)
-                if ws.open_actions_count > 0:
-                    top_line.addWidget(
-                        self._make_pill_label(f"{ws.open_actions_count} open", t["status_warning_bg"], t["status_warning_text"])
-                    )
+                right_w = clear_btn
+                active_ws_obj = next(iter(self._customer_workspaces.values()), None)
+                if active_ws_obj is not None and active_ws_obj.kind == "person_1on1":
+                    hdr_title = f"Focused 1:1 — {self._active_customer_name}"
+                elif active_ws_obj is not None and active_ws_obj.kind != "customer":
+                    hdr_title = f"Focused Internal — {self._active_customer_name}"
                 else:
-                    top_line.addWidget(
-                        self._make_pill_label("All clear", t["status_success_bg"], t["status_success_text"])
+                    hdr_title = f"Focused Customer — {self._active_customer_name}"
+            else:
+                hdr_title = "Workspaces & Contexts"
+                sum_parts: List[str] = []
+                if customers_ws:
+                    sum_parts.append(f"{len(customers_ws)} Customer{'s' if len(customers_ws) != 1 else ''}")
+                if people_ws:
+                    sum_parts.append(f"{len(people_ws)} 1:1{'s' if len(people_ws) != 1 else ''}")
+                if internal_ws:
+                    sum_parts.append(f"{len(internal_ws)} Internal")
+                if sum_parts:
+                    right_w = self._make_pill_label(" · ".join(sum_parts), t["surface_container"], t["text_secondary"])
+
+            c_card, c_lay = self._make_section_card(hdr_title, right_widget=right_w)
+            is_dark = self.theme == "dark"
+            badge_styles = {
+                "customer": ("#1E3A5F", "#8AB4F8") if is_dark else ("#E8F0FE", "#1967D2"),
+                "person_1on1": ("#321F47", "#D7AEFB") if is_dark else ("#F3E8FD", "#7627BB"),
+                "internal": (t["surface_container"], t["text_secondary"]),
+            }
+
+            rendered_cnt = 0
+            multi_groups = sum(1 for _, grp in all_grouped_sections if grp) > 1
+            for grp_idx, (grp_heading, grp_items) in enumerate(all_grouped_sections):
+                if not grp_items:
+                    continue
+                if multi_groups and not self._active_customer_name:
+                    lbl_grp = QLabel(grp_heading)
+                    top_m = "6px" if rendered_cnt > 0 else "0px"
+                    lbl_grp.setStyleSheet(
+                        f"font-size: 10.5px; font-weight: 700; color: {t['text_muted']}; "
+                        f"letter-spacing: 0.5px; margin-top: {top_m}; background: transparent;"
                     )
-                if ws.decisions_count > 0:
-                    top_line.addWidget(
-                        self._make_pill_label(
-                            f"{ws.decisions_count} decision{'s' if ws.decisions_count != 1 else ''}",
-                            t["surface_container"],
-                            t["text_secondary"],
+                    c_lay.addWidget(lbl_grp)
+
+                for ws in grp_items:
+                    if rendered_cnt >= 16:
+                        break
+                    rendered_cnt += 1
+                    av_bg, av_fg = _account_colors(ws.display_name, self.theme)
+                    initials = _account_initials(ws.display_name)
+                    m_cnt = len(ws.meeting_ids)
+                    last_dt = format_short_human_date(ws.last_meeting_date, include_year=False) or ""
+                    if ws.kind == "customer":
+                        badge_txt = "Customer"
+                        b_bg, b_fg = badge_styles["customer"]
+                    elif ws.kind == "person_1on1":
+                        badge_txt = "1:1 Call"
+                        b_bg, b_fg = badge_styles["person_1on1"]
+                    elif ws.key == "general":
+                        badge_txt = "General"
+                        b_bg, b_fg = badge_styles["internal"]
+                    else:
+                        badge_txt = "Internal Sync"
+                        b_bg, b_fg = badge_styles["internal"]
+
+                    dur_h = format_seconds_hms(ws.total_duration_sec)
+                    meta_txt = (
+                        f"{m_cnt} call{'s' if m_cnt != 1 else ''}"
+                        + (f" · Last {last_dt}" if last_dt else "")
+                        + f" · {dur_h}"
+                    )
+
+                    row_card = QFrame()
+                    row_card.setObjectName("overallCustomerRow")
+                    row_card.setStyleSheet(
+                        f"QFrame#overallCustomerRow {{ background: {t['surface_container_low']}; "
+                        f"border: 1px solid {t['outline_variant']}; border-radius: 12px; }}"
+                    )
+                    rl = QHBoxLayout(row_card)
+                    rl.setContentsMargins(12, 11, 12, 11)
+                    rl.setSpacing(12)
+
+                    # Crisp 36x36 rounded avatar badge (never stretches vertically!)
+                    av_lbl = QLabel(initials)
+                    av_lbl.setFixedSize(36, 36)
+                    av_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    av_lbl.setStyleSheet(
+                        f"background: {av_bg}; color: {av_fg}; border: none; border-radius: 10px; "
+                        f"font-size: 13px; font-weight: 700;"
+                    )
+                    rl.addWidget(av_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
+                    info_col = QVBoxLayout()
+                    info_col.setSpacing(4)
+
+                    # Title + Kind Badge + Metric Pills Row
+                    top_line = QHBoxLayout()
+                    top_line.setSpacing(6)
+                    lbl_name = QLabel(ws.display_name)
+                    lbl_name.setStyleSheet(f"font-size: 13.5px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
+                    top_line.addWidget(lbl_name)
+                    top_line.addWidget(self._make_pill_label(badge_txt, b_bg, b_fg))
+                    if ws.open_actions_count > 0:
+                        top_line.addWidget(
+                            self._make_pill_label(f"{ws.open_actions_count} open", t["status_warning_bg"], t["status_warning_text"])
+                        )
+                    else:
+                        top_line.addWidget(
+                            self._make_pill_label("All clear", t["status_success_bg"], t["status_success_text"])
+                        )
+                    if ws.decisions_count > 0:
+                        top_line.addWidget(
+                            self._make_pill_label(
+                                f"{ws.decisions_count} decision{'s' if ws.decisions_count != 1 else ''}",
+                                t["surface_container"],
+                                t["text_secondary"],
+                            )
+                        )
+                    top_line.addStretch(1)
+                    info_col.addLayout(top_line)
+
+                    lbl_meta = QLabel(meta_txt)
+                    lbl_meta.setStyleSheet(f"font-size: 11.5px; color: {t['text_muted']}; background: transparent;")
+                    info_col.addWidget(lbl_meta)
+
+                    real_people = [p for p in ws.participants if is_real_person_name(p)][:5]
+                    if real_people:
+                        lbl_ppl = QLabel("People: " + ", ".join(real_people))
+                        lbl_ppl.setWordWrap(True)
+                        lbl_ppl.setStyleSheet(f"font-size: 11.5px; color: {t['text_secondary']}; background: transparent;")
+                        info_col.addWidget(lbl_ppl)
+
+                    # Tactile Google Material 3 Action Buttons Row
+                    act_row = QHBoxLayout()
+                    act_row.setSpacing(6)
+                    act_row.setContentsMargins(0, 3, 0, 0)
+                    if self._active_customer_key != ws.key:
+                        btn_focus = self._make_action_pill_btn("Filter scope")
+                        btn_focus.clicked.connect(lambda _=False, ck=ws.key: self.focus_customer(ck))
+                        act_row.addWidget(btn_focus)
+
+                    btn_brief = self._make_action_pill_btn("Prep briefing")
+                    btn_brief.clicked.connect(lambda _=False, cn=ws.display_name: self.open_customer_briefing(cn))
+                    act_row.addWidget(btn_brief)
+
+                    btn_ask = self._make_action_pill_btn("Ask VOX →", primary=True)
+                    btn_ask.setToolTip(f"Ask VOX about {ws.display_name}'s history, promises, and next-call prep")
+                    btn_ask.clicked.connect(
+                        lambda _=False, ck=ws.key, cn=ws.display_name: (
+                            self.focus_customer(ck),
+                            self.ask_overall_requested.emit(
+                                f"Prepare me for the next {cn} meeting: what did we last discuss, what is still pending, and what decisions or risks remain?"
+                            ),
                         )
                     )
-                top_line.addStretch(1)
-                info_col.addLayout(top_line)
+                    act_row.addWidget(btn_ask)
+                    act_row.addStretch(1)
+                    info_col.addLayout(act_row)
 
-                lbl_meta = QLabel(meta_txt)
-                lbl_meta.setStyleSheet(f"font-size: 11.5px; color: {t['text_muted']}; background: transparent;")
-                info_col.addWidget(lbl_meta)
-
-                real_people = [p for p in ws.participants if is_real_person_name(p)][:5]
-                if real_people:
-                    lbl_ppl = QLabel("People: " + ", ".join(real_people))
-                    lbl_ppl.setWordWrap(True)
-                    lbl_ppl.setStyleSheet(f"font-size: 11.5px; color: {t['text_secondary']}; background: transparent;")
-                    info_col.addWidget(lbl_ppl)
-
-                # Tactile Google Material 3 Action Buttons Row
-                act_row = QHBoxLayout()
-                act_row.setSpacing(6)
-                act_row.setContentsMargins(0, 3, 0, 0)
-                if self._active_customer_key != ws.key:
-                    btn_focus = self._make_action_pill_btn("Filter scope")
-                    btn_focus.clicked.connect(lambda _=False, ck=ws.key: self.focus_customer(ck))
-                    act_row.addWidget(btn_focus)
-
-                btn_brief = self._make_action_pill_btn("Prep briefing")
-                btn_brief.clicked.connect(lambda _=False, cn=ws.display_name: self.open_customer_briefing(cn))
-                act_row.addWidget(btn_brief)
-
-                btn_ask = self._make_action_pill_btn(f"Ask VOX →", primary=True)
-                btn_ask.setToolTip(f"Ask VOX about {ws.display_name}'s history, promises, and next-call prep")
-                btn_ask.clicked.connect(
-                    lambda _=False, ck=ws.key, cn=ws.display_name: (
-                        self.focus_customer(ck),
-                        self.ask_overall_requested.emit(
-                            f"Prepare me for the next {cn} meeting: what did we last discuss, what is still pending, and what decisions or risks remain?"
-                        ),
-                    )
-                )
-                act_row.addWidget(btn_ask)
-                act_row.addStretch(1)
-                info_col.addLayout(act_row)
-
-                rl.addLayout(info_col, 1)
-                c_lay.addWidget(row_card)
+                    rl.addLayout(info_col, 1)
+                    c_lay.addWidget(row_card)
 
             self.overview_cards_layout.insertWidget(insert_idx, c_card)
             insert_idx += 1

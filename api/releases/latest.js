@@ -12,8 +12,8 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.14.0",
-    "build_number": 2140,
+    "version": "2.14.1",
+    "build_number": 2141,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
@@ -21,8 +21,8 @@ module.exports = async function handler(req, res) {
     "product_name": "VOX \u2014 Local AI Voice Assistant",
     "release_date": "2026-12-06",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 229648160,
-    "sha256": "85f9d8694a08e2f4e74ea51dfb99511164de27fc96cc640c9f9346978e52667a",
+    "installer_size_bytes": 229641308,
+    "sha256": "c2168957eceb020a19b6a55686651638467a10f1af748e1aedfe68c1304bd3ce",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,6 +35,7 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
+      "Refined Customer vs. 1:1 vs. Internal Context Grouping & Material 3 Grouped Menus (v2.14.1): Upgraded Overall Meeting Intelligence context classification so dotted-initial names (Rumjhum.R, J. Smith, Priya S.), 2-word colleague calls (Astha Dhiman, Amar Vohra), and 1:1 hyphenated calls classify accurately as 1:1 & People rather than Customer Accounts; replaced the flat All Accounts dropdown with a structured Material 3 All Contexts menu featuring non-selectable category headers (CUSTOMER ACCOUNTS, 1:1 & PEOPLE, INTERNAL & GENERAL), distinct color-coded Customer / 1:1 Call / Internal Sync / General badges on Overview cards, a summary breakdown pill, and a clearer (i) tooltip explaining automatic local grouping.",
       "Customer-Aware Cross-Meeting Intelligence, Participant Disambiguation & Google Material 3 Overall Hub (v2.14.0): Automatically groups recurring calls per customer/account (e.g., Strata, JS Group, La Ligne, Avara) while separating internal multi-account syncs (Acct Mgmt) so commitments, decisions, and pricing never mix across customers; never guesses on duplicate names (e.g., Suzie Lee - Avara vs Suzie Mills - ABC vs Suzie Kelt - Everlane) or ambiguous prompts ('What did we promise them?', 'Prepare me for the next meeting'), asking concise clarifications with 1-click chips and seamless follow-up resolution; rejects gibberish, unrelated world trivia, and unsupported live external actions honestly without fabricating answers; fixes speaker-attributed transcript retrieval ('What did Suzie Mills say?'); adds 8-section evidence-based customer continuity briefings reconciling carry-over commitments, chronological decision changes, and Confirmed Facts vs Suggested Agendas; eliminates false red REVERSED decision badges from single-meeting LLM hallucinations and tightened 1-word compare_meetings conflicts; fixes elided folder dropdowns across VoxFlatComboBox popups; auto-hides the confusing single-meeting left sidebar when switching to Overall Intelligence (opening a clean 2-pane Material 3 Overall Hub side-by-side with the full-height Ask VOX conversational brain); and replaces Speaker 1 / Speaker 2 clutter with real identified participants.",
       "Responsive Auto-Growing Ask VOX Composer & Material 3 Input UX Optimization (v2.13.1): Fixed Ask VOX input bar clipping and hidden first lines during continuous typing without Shift+Enter by eliminating global theme QPlainTextEdit padding/focus-border bleed (fixing the ghost empty-state scrollbar too), wiring documentLayout().documentSizeChanged, post-layout sync, resizeEvent, and exact QTextLayout/blockBoundingRect visual-line metrics so the bar smoothly expands line-by-line up to 7 visible lines while locking vertical scroll to top so line 1 stays 100% visible; added WrapAtWordBoundaryOrAnywhere for long unbroken URLs/SKUs, responsive rail/window resize re-wrapping, zero-dead-zone click-to-focus padding, crisp Material 3 hover/focus border elevation, subtle 4px transparent-track overflow scrolling beyond 7 lines, instant 1-line collapse on submit/clear, and upgraded the collapsed Summary-tab Ask VOX bar to the same auto-growing multiline editor.",
       "2027 Google-Philosophy VOX Brand Logo & Modern Material 3 Sidebar Header (v2.13.0): Replaced the legacy dark-box neon logo everywhere across desktop, titlebar, system tray (idle/listening/processing/recording), Setup Wizard, Windows executable/shortcut icons, and website with a sculpted Google Material Blue -> Gemini Indigo squircle featuring a layered folded acoustic ribbon V and a radiant 4-point Gemini-inspired Voice-AI spark; redesigned the outdated top-left sidebar header with a clean 30x30 brand lockup, bold VOX wordmark, whisper-quiet circular 30x30 Material 3 Moon/Sun theme toggle (replacing the bulky Light pill), a structured Material 3 tonal Search VOX capsule with an elevated right-aligned Ctrl K keycap badge, and smooth full-pill rounded active navigation items.",

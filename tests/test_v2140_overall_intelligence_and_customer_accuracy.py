@@ -491,3 +491,82 @@ def test_overall_intelligence_hides_left_sidebar_dropdown_width_and_zero_false_r
             page.close()
             app.processEvents()
             db.close()
+
+
+def test_refined_customer_vs_1on1_vs_internal_grouping_and_dropdown_headers() -> None:
+    """Verify dotted person names (Rumjhum.R), 1:1 calls (Astha Dhiman), Customer Accounts, and grouped dropdown headers."""
+    from PyQt6.QtCore import Qt
+    from voxlocal.engine.customer_context import infer_customer_from_meeting
+    from voxlocal.ui.overall_intelligence_view import VoxOverallIntelligenceView
+
+    # 1. Classification precision across real-world meeting titles
+    assert infer_customer_from_meeting({"title": "Rumjhum.R"})[2] == "person_1on1"
+    assert infer_customer_from_meeting({"title": "Astha Dhiman"})[2] == "person_1on1"
+    assert infer_customer_from_meeting({"title": "Amar Vohra"})[2] == "person_1on1"
+    assert infer_customer_from_meeting({"title": "J. Smith"})[2] == "person_1on1"
+    assert infer_customer_from_meeting({"title": "Astha Dhiman - 1:1"})[2] == "person_1on1"
+
+    assert infer_customer_from_meeting({"title": "Strata - WFX Meeting"}) == ("strata", "Strata", "customer")
+    assert infer_customer_from_meeting({"title": "Strata"}) == ("strata", "Strata", "customer")
+    assert infer_customer_from_meeting({"title": "JS Group x WFX - Weekly Meeting"}) == ("js group", "JS Group", "customer")
+    assert infer_customer_from_meeting({"title": "JS Group"}) == ("js group", "JS Group", "customer")
+    assert infer_customer_from_meeting({"title": "La Ligne - Cut Ticket and Article Coding Logic"}) == ("la ligne", "La Ligne", "customer")
+
+    assert infer_customer_from_meeting({"title": "Daily Scrum - PLM North America"})[0] == "internal_syncs"
+    assert infer_customer_from_meeting({"title": "Acct Mgmt - Planning, Training, NS Connector"})[0] == "internal_syncs"
+    assert infer_customer_from_meeting({"title": "Meeting 2026-11-17 15:35"})[0] == "general"
+
+    # 2. UI grouped dropdown & non-selectable section headers
+    app = _ensure_qapp()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        db = LocalDatabase(Path(td) / "grouped.db")
+        try:
+            for title in (
+                "Strata - WFX Meeting",
+                "JS Group x WFX - Weekly Meeting",
+                "Rumjhum.R",
+                "Astha Dhiman",
+                "Daily Scrum - PLM North America",
+                "Meeting 2026-11-17 15:35",
+            ):
+                mid = db.create_meeting(title=title, source_platform="Microsoft Teams")
+                db.update_meeting(mid, status="completed", duration_sec=900.0)
+
+            ov = VoxOverallIntelligenceView(db=db, theme="light")
+            ov.resize(1100, 760)
+            ov.show()
+            ov.refresh_data()
+            app.processEvents()
+
+            cb = ov.combo_customer
+            assert cb.itemText(0) == "All Contexts"
+            texts = [cb.itemText(i) for i in range(cb.count())]
+            assert "CUSTOMER ACCOUNTS" in texts
+            assert "1:1 & PEOPLE" in texts
+            assert "INTERNAL & GENERAL" in texts
+            # Order: Customer Accounts before 1:1 & People before Internal & General
+            assert texts.index("CUSTOMER ACCOUNTS") < texts.index("1:1 & PEOPLE") < texts.index("INTERNAL & GENERAL")
+            # Section headers MUST be disabled / non-selectable!
+            model = cb.model()
+            for i, txt in enumerate(texts):
+                if txt in ("CUSTOMER ACCOUNTS", "1:1 & PEOPLE", "INTERNAL & GENERAL"):
+                    assert cb.itemData(i) == "__section_header__"
+                    flags = model.item(i).flags()
+                    assert not (flags & Qt.ItemFlag.ItemIsSelectable)
+                    assert not (flags & Qt.ItemFlag.ItemIsEnabled)
+
+            # Focusing Rumjhum.R strictly scopes to Rumjhum.R's meeting
+            ov.focus_customer("rumjhum r")
+            app.processEvents()
+            assert ov.get_active_customer_name() == "Rumjhum.R"
+            assert len(ov._filtered_meetings) == 1
+            assert ov._filtered_meetings[0]["title"] == "Rumjhum.R"
+
+            # Resetting back to None restores all 6 meetings
+            ov.focus_customer(None)
+            app.processEvents()
+            assert len(ov._filtered_meetings) == 6
+            ov.close()
+            app.processEvents()
+        finally:
+            db.close()
