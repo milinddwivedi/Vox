@@ -122,6 +122,7 @@ from voxlocal.storage.exporter import (
     format_meeting_local_datetime,
     format_seconds_hms,
 )
+from voxlocal.ui.ask_vox_panel import VoxChatTextEdit
 from voxlocal.ui.animations import AnimatedPushButton
 from voxlocal.ui.components import (
     VoxActionItemMatrixWidget,
@@ -2645,25 +2646,26 @@ class VoxSummaryDeliverablesTab(QWidget):
         # Bottom Scoped Quick Ask Bar (shown when side rail is collapsed / narrow mode)
         ask_box = QFrame()
         ask_box.setObjectName("askVoxBar")
+        ask_box.setMinimumHeight(44)
         self.ask_box = ask_box
         ab_layout = QHBoxLayout(ask_box)
-        ab_layout.setContentsMargins(10, 6, 8, 6)
+        ab_layout.setContentsMargins(14, 6, 7, 6)
         ab_layout.setSpacing(8)
 
-        self.txt_ask_input = QLineEdit()
+        self.txt_ask_input = VoxChatTextEdit(ask_box, max_lines=5)
         self.txt_ask_input.setPlaceholderText("Ask VOX anything...")
-        self.txt_ask_input.returnPressed.connect(self._on_ask_submitted)
-        ab_layout.addWidget(self.txt_ask_input, 1)
+        self.txt_ask_input.send_triggered.connect(self._on_ask_submitted)
+        ab_layout.addWidget(self.txt_ask_input, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_inline_ask = QPushButton("")
         self.btn_inline_ask.setObjectName("inlineAskSendBtn")
-        self.btn_inline_ask.setFixedSize(30, 30)
+        self.btn_inline_ask.setFixedSize(32, 32)
         self.btn_inline_ask.setIconSize(QSize(14, 14))
         self.btn_inline_ask.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_inline_ask.setToolTip("Ask VOX")
         self.btn_inline_ask.setAccessibleName("Ask VOX")
         self.btn_inline_ask.clicked.connect(self._on_ask_submitted)
-        ab_layout.addWidget(self.btn_inline_ask)
+        ab_layout.addWidget(self.btn_inline_ask, 0, Qt.AlignmentFlag.AlignBottom)
         layout.addWidget(ask_box)
 
         self.lbl_ask_answer = QLabel("")
@@ -2953,16 +2955,27 @@ class VoxSummaryDeliverablesTab(QWidget):
                 + get_scrollbar_qss(self.theme)
             )
             self._update_copy_overall_labels()
+        sb_handle = "rgba(148, 163, 184, 0.36)" if self.theme == "dark" else "rgba(100, 116, 139, 0.28)"
         self.ask_box.setStyleSheet(
             f"QFrame#askVoxBar {{ background-color: {t['surface']}; "
-            f"border: 1px solid {t['outline_variant']}; border-radius: 14px; }} "
-            f"QFrame#askVoxBar QLineEdit {{ background: transparent; color: {t['text_primary']}; "
-            f"border: none; padding: 4px 6px; font-size: 13px; }}"
+            f"border: 1px solid {t['outline_variant']}; border-radius: 21px; }} "
+            f"QFrame#askVoxBar QPlainTextEdit#askChatTextEdit, "
+            f"QFrame#askVoxBar QPlainTextEdit#askChatTextEdit:hover, "
+            f"QFrame#askVoxBar QPlainTextEdit#askChatTextEdit:focus {{ "
+            f"background: transparent; color: {t['text_primary']}; "
+            f"border: none; border-radius: 0px; padding: 0px; margin: 0px; "
+            f"selection-background-color: {t['accent_dawn']}; selection-color: {t['text_primary']}; }} "
+            f"QFrame#askVoxBar QPlainTextEdit#askChatTextEdit QScrollBar:vertical {{ background: transparent; width: 5px; margin: 2px 0px; }} "
+            f"QFrame#askVoxBar QPlainTextEdit#askChatTextEdit QScrollBar::handle:vertical {{ background: {sb_handle}; border-radius: 2px; min-height: 20px; }} "
+            f"QFrame#askVoxBar QPlainTextEdit#askChatTextEdit QScrollBar::add-line:vertical, "
+            f"QFrame#askVoxBar QPlainTextEdit#askChatTextEdit QScrollBar::sub-line:vertical {{ height: 0px; background: none; }}"
         )
+        if hasattr(self, "txt_ask_input") and hasattr(self.txt_ask_input, "_adjust_height"):
+            self.txt_ask_input._adjust_height()
         if hasattr(self, "btn_inline_ask"):
             self.btn_inline_ask.setIcon(get_icon("send", t["primary_btn_text"], size=14))
             self.btn_inline_ask.setStyleSheet(
-                f"QPushButton#inlineAskSendBtn {{ background-color: {t['primary_btn_bg']}; border: none; border-radius: 15px; padding: 0px; }} "
+                f"QPushButton#inlineAskSendBtn {{ background-color: {t['primary_btn_bg']}; border: none; border-radius: 16px; padding: 0px; }} "
                 f"QPushButton#inlineAskSendBtn:hover {{ background-color: {t['primary_btn_hover']}; }}"
             )
         if hasattr(self.decisions_widget, "set_theme"):

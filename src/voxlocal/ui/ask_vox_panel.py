@@ -36,9 +36,14 @@ from PyQt6.QtGui import (
     QDesktopServices,
     QFontMetrics,
     QKeyEvent,
+    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
+    QResizeEvent,
+    QShowEvent,
+    QTextLayout,
+    QTextOption,
 )
 from PyQt6.QtCore import QUrl
 from PyQt6.QtWidgets import (
@@ -801,20 +806,50 @@ class VoxChatTextEdit(QPlainTextEdit):
 
     send_triggered = pyqtSignal()
     stop_triggered = pyqtSignal()
+    height_changed = pyqtSignal(int)
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        max_lines: int = 7,
+    ) -> None:
         super().__init__(parent)
-        self._min_height = 34
-        self._max_height = 112
+        self._max_lines = max(2, int(max_lines))
+        self._min_height = 28
+        self._max_height = 168
         self._is_busy = False
+        self._adjusting_height = False
+        self._last_layout_width = -1
+
         self.setObjectName("askChatTextEdit")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setPlaceholderText("Ask VOX anything...")
         self.setTabChangesFocus(True)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFont(get_ui_font(13, 400))
-        self.textChanged.connect(self._adjust_height)
+
+        doc = self.document()
+        if doc is not None:
+            doc.setDocumentMargin(3.0)
+            opt = QTextOption(doc.defaultTextOption())
+            opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+            doc.setDefaultTextOption(opt)
+            dl = doc.documentLayout()
+            if dl is not None:
+                dl.documentSizeChanged.connect(self._on_document_size_changed)
+
+        self._height_sync_timer = QTimer(self)
+        self._height_sync_timer.setSingleShot(True)
+        self._height_sync_timer.setInterval(0)
+        self._height_sync_timer.timeout.connect(self._adjust_height)
+
+        self.textChanged.connect(self._on_text_changed)
+        self._recompute_height_bounds()
         self._adjust_height()
 
     # Compatibility helpers so callers/tests treating input like QLineEdit work cleanly
@@ -826,6 +861,47 @@ class VoxChatTextEdit(QPlainTextEdit):
 
     def set_busy(self, busy: bool) -> None:
         self._is_busy = bool(busy)
+
+    def clear(self) -> None:
+        super().clear()
+        self._adjust_height()
+
+    def _recompute_height_bounds(self) -> Tuple[int, int, int]:
+        fm = QFontMetrics(self.font())
+        line_h = max(16, fm.lineSpacing())
+        doc = self.document()
+        doc_margin_px = int(math.ceil(doc.documentMargin() * 2.0)) if doc is not None else 6
+        cm = self.contentsMargins()
+        chrome_h = cm.top() + cm.bottom() + self.frameWidth() * 2
+        self._min_height = max(25, line_h + doc_margin_px + chrome_h + 2)
+        self._max_height = max(self._min_height + line_h, line_h * self._max_lines + doc_margin_px + chrome_h + 6)
+        return line_h, doc_margin_px, chrome_h
+
+    def _on_text_changed(self) -> None:
+        self._adjust_height()
+        # Post-layout pass guarantees soft-wrapped lines measured after Qt finishes updating block layouts
+        if not self._height_sync_timer.isActive():
+            self._height_sync_timer.start()
+
+    def _on_document_size_changed(self, _size: Any = None) -> None:
+        if not self._adjusting_height:
+            self._adjust_height()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        new_w = event.size().width()
+        if new_w != self._last_layout_width:
+            self._last_layout_width = new_w
+            if not self._adjusting_height:
+                self._adjust_height()
+                if not self._height_sync_timer.isActive():
+                    self._height_sync_timer.start()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._adjust_height()
+        if not self._height_sync_timer.isActive():
+            self._height_sync_timer.start()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
@@ -844,29 +920,135 @@ class VoxChatTextEdit(QPlainTextEdit):
             return
         super().keyPressEvent(event)
 
+    def _count_wrapped_lines_with_layout(self, text: str, avail_w: float, cap: int) -> int:
+        if not text:
+            return 1
+        tl = QTextLayout(text, self.font())
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        tl.setTextOption(opt)
+        tl.beginLayout()
+        count = 0
+        try:
+            while count < cap:
+                line = tl.createLine()
+                if not line.isValid():
+                    break
+                line.setLineWidth(avail_w)
+                count += 1
+        finally:
+            tl.endLayout()
+        return max(1, count)
+
+    def _compute_visual_metrics(self, line_h: int) -> Tuple[int, float]:
+        """Return (visual_line_count, rendered_pixel_height) reliably across soft-wrap, resize, and offscreen."""
+        doc = self.document()
+        if doc is None or not self.toPlainText():
+            return 1, float(line_h)
+
+        doc_layout = doc.documentLayout()
+        vp = self.viewport()
+        vp_w = vp.width() if vp is not None else 0
+        if vp_w <= 24:
+            cm = self.contentsMargins()
+            vp_w = max(120, self.width() - cm.left() - cm.right() - self.frameWidth() * 2)
+        avail_w = max(48.0, float(vp_w) - doc.documentMargin() * 2.0 - 2.0)
+
+        line_cap = self._max_lines + 2
+        total_lines = 0
+        total_rect_h = 0.0
+        blk = doc.begin()
+        while blk.isValid():
+            blk_lines = 0
+            blk_rect_h = 0.0
+            try:
+                if doc_layout is not None:
+                    # Forces Qt QPlainTextDocumentLayout::ensureBlockLayout at current viewport width
+                    rect = doc_layout.blockBoundingRect(blk)
+                    if rect.isValid() and rect.height() > 0:
+                        blk_rect_h = float(rect.height())
+                blk_layout = blk.layout()
+                if blk_layout is not None and blk_layout.lineCount() > 0:
+                    blk_lines = blk_layout.lineCount()
+                    # Guard against pre-show / stale single-line layout that hasn't wrapped to avail_w yet
+                    if blk_lines == 1 and blk.text():
+                        line0 = blk_layout.lineAt(0)
+                        if line0.isValid() and line0.naturalTextWidth() > avail_w + 1.0:
+                            blk_lines = self._count_wrapped_lines_with_layout(
+                                blk.text(), avail_w, max(1, line_cap - total_lines)
+                            )
+                            blk_rect_h = float(blk_lines * line_h)
+            except Exception:
+                blk_lines = 0
+
+            if blk_lines <= 0:
+                blk_lines = self._count_wrapped_lines_with_layout(
+                    blk.text(), avail_w, max(1, line_cap - total_lines)
+                )
+                blk_rect_h = float(blk_lines * line_h)
+
+            total_lines += max(1, blk_lines)
+            total_rect_h += max(float(blk_lines * line_h), blk_rect_h)
+            if total_lines >= line_cap:
+                break
+            blk = blk.next()
+
+        return max(1, total_lines), total_rect_h
+
     def _adjust_height(self) -> None:
+        if self._adjusting_height:
+            return
         doc = self.document()
         if doc is None:
             return
-        fm = QFontMetrics(self.font())
-        # QPlainTextDocumentLayout.documentSize().height() is measured in visual (wrapped) lines, not pixels
-        visual_lines = max(1, int(round(doc.size().height())))
-        if visual_lines <= 1 and self.toPlainText():
-            try:
-                layout_lines = sum(
-                    max(1, blk.layout().lineCount() if blk.layout() is not None else 1)
-                    for blk in (doc.findBlockByNumber(i) for i in range(doc.blockCount()))
-                )
-                visual_lines = max(visual_lines, layout_lines)
-            except Exception:
-                pass
-        doc_h = fm.lineSpacing() * visual_lines + 12
-        target = max(self._min_height, min(self._max_height, doc_h))
-        self.setFixedHeight(target)
+        self._adjusting_height = True
+        try:
+            line_h, doc_margin_px, chrome_h = self._recompute_height_bounds()
+            visual_lines, rect_h = self._compute_visual_metrics(line_h)
+
+            by_lines_h = line_h * visual_lines + doc_margin_px + 2
+            by_rect_h = int(math.ceil(rect_h)) + 2
+            needed_h = max(by_lines_h, by_rect_h) + chrome_h
+            overflowing = visual_lines > self._max_lines or needed_h > self._max_height
+            target = self._max_height if overflowing else max(self._min_height, needed_h)
+
+            sb = self.verticalScrollBar()
+            if overflowing:
+                if self.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAsNeeded:
+                    self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            else:
+                if self.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
+                    self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                if sb is not None and sb.value() != 0:
+                    sb.setValue(0)
+
+            changed = (
+                self.height() != target
+                or self.minimumHeight() != target
+                or self.maximumHeight() != target
+            )
+            if changed:
+                self.setFixedHeight(target)
+                self.updateGeometry()
+                parent = self.parentWidget()
+                if parent is not None:
+                    parent.updateGeometry()
+                    lay = parent.layout()
+                    if lay is not None:
+                        lay.invalidate()
+                        lay.activate()
+                self.height_changed.emit(target)
+
+            if overflowing:
+                self.ensureCursorVisible()
+            elif sb is not None and sb.value() != 0:
+                sb.setValue(0)
+        finally:
+            self._adjusting_height = False
 
 
 class VoxChatInputComposer(QFrame):
-    """Material 3 multiline chat composer with focus highlight and icon-only Send/Stop button."""
+    """Material 3 multiline chat composer with smooth soft-wrap auto-grow, focus elevation, and Send/Stop button."""
 
     query_submitted = pyqtSignal(str)
     stop_requested = pyqtSignal()
@@ -879,17 +1061,23 @@ class VoxChatInputComposer(QFrame):
         super().__init__(parent)
         self._theme = (theme or "light").lower()
         self._busy = False
+        self._hovered = False
         self._submit_validator: Optional[Any] = None
 
         self.setObjectName("askChatComposer")
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 6, 7, 6)
-        lay.setSpacing(6)
+        self.setMinimumHeight(46)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.IBeamCursor)
 
-        self.input_edit = VoxChatTextEdit(self)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 7, 7, 7)
+        lay.setSpacing(8)
+
+        self.input_edit = VoxChatTextEdit(self, max_lines=7)
         self.input_edit.send_triggered.connect(self._on_submit_triggered)
         self.input_edit.stop_triggered.connect(self.stop_requested.emit)
         self.input_edit.textChanged.connect(self._sync_action_button)
+        self.input_edit.height_changed.connect(self._on_input_height_changed)
         self.input_edit.installEventFilter(self)
         lay.addWidget(self.input_edit, 1, Qt.AlignmentFlag.AlignVCenter)
 
@@ -905,6 +1093,33 @@ class VoxChatInputComposer(QFrame):
 
         self.set_theme(self._theme)
         self._sync_action_button()
+
+    def _on_input_height_changed(self, _new_h: int) -> None:
+        self.updateGeometry()
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.updateGeometry()
+            p_lay = parent.layout()
+            if p_lay is not None:
+                p_lay.activate()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        # Clicking padding/margins around the text area focuses input seamlessly (zero dead zones)
+        if not self.btn_action.geometry().contains(event.pos()):
+            self.input_edit.setFocus(Qt.FocusReason.MouseFocusReason)
+        super().mousePressEvent(event)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        if not self.input_edit.hasFocus():
+            self.set_theme(self._theme)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        if not self.input_edit.hasFocus():
+            self.set_theme(self._theme)
+        super().leaveEvent(event)
 
     def set_submit_validator(self, validator: Any) -> None:
         """Register callable returning True only when parent accepted submission (so draft is safely cleared)."""
@@ -985,18 +1200,49 @@ class VoxChatInputComposer(QFrame):
         self._theme = (theme_name or "light").lower()
         t = get_theme_tokens(self._theme)
         focused = self.input_edit.hasFocus()
-        bdr = t.get("input_focus_border", "#1A73E8") if focused else t.get("outline_variant", "#E2E8F0")
-        bw = "1.5px" if focused else "1px"
-        bg = t.get("surface", "#FFFFFF") if focused else t.get("surface_container_low", "#F8FAFC")
+        if focused:
+            bdr = t.get("input_focus_border", "#1A73E8")
+            bw = "1.5px"
+        elif self._hovered:
+            bdr = t.get("border", "#CBD5E1")
+            bw = "1px"
+        else:
+            bdr = t.get("outline_variant", "#E2E8F0")
+            bw = "1px"
+
         if self._theme == "dark":
-            bg = t.get("surface_container", "#161E2E") if focused else t.get("surface_container_low", "#0F1624")
+            bg = t.get("surface_container", "#182234") if focused else t.get("surface_container_low", "#111928")
+            sb_handle = "rgba(148, 163, 184, 0.36)"
+            sb_handle_hover = "rgba(148, 163, 184, 0.58)"
+        else:
+            bg = t.get("surface", "#FFFFFF") if focused else t.get("surface_container_low", "#F8FAFC")
+            sb_handle = "rgba(100, 116, 139, 0.28)"
+            sb_handle_hover = "rgba(100, 116, 139, 0.48)"
+
+        # Explicitly reset padding, border, and hover/focus borders on #askChatTextEdit so
+        # global theme QPlainTextEdit rules never steal vertical height or paint a double border!
         self.setStyleSheet(
-            f"QFrame#askChatComposer {{ background-color: {bg}; border: {bw} solid {bdr}; border-radius: 20px; }} "
-            f"QPlainTextEdit#askChatTextEdit {{ background: transparent; border: none; color: {t['text_primary']}; "
-            f"selection-background-color: {t['accent_dawn']}; selection-color: {t['text_primary']}; }}"
+            f"QFrame#askChatComposer {{ background-color: {bg}; border: {bw} solid {bdr}; border-radius: 22px; }} "
+            f"QPlainTextEdit#askChatTextEdit, QPlainTextEdit#askChatTextEdit:hover, QPlainTextEdit#askChatTextEdit:focus {{ "
+            f"background: transparent; border: none; border-radius: 0px; padding: 0px; margin: 0px; "
+            f"color: {t['text_primary']}; "
+            f"selection-background-color: {t['accent_dawn']}; selection-color: {t['text_primary']}; }} "
+            f"QFrame#askChatComposer QPlainTextEdit#askChatTextEdit QScrollBar:vertical {{ "
+            f"background: transparent; border: none; width: 4px; margin: 4px 0px 4px 0px; }} "
+            f"QFrame#askChatComposer QPlainTextEdit#askChatTextEdit QScrollBar::handle:vertical {{ "
+            f"background: {sb_handle}; border: none; border-radius: 2px; min-height: 22px; }} "
+            f"QFrame#askChatComposer QPlainTextEdit#askChatTextEdit QScrollBar::handle:vertical:hover {{ "
+            f"background: {sb_handle_hover}; }} "
+            f"QFrame#askChatComposer QPlainTextEdit#askChatTextEdit QScrollBar::add-line:vertical, "
+            f"QFrame#askChatComposer QPlainTextEdit#askChatTextEdit QScrollBar::sub-line:vertical {{ "
+            f"height: 0px; border: none; background: transparent; }} "
+            f"QFrame#askChatComposer QPlainTextEdit#askChatTextEdit QScrollBar::add-page:vertical, "
+            f"QFrame#askChatComposer QPlainTextEdit#askChatTextEdit QScrollBar::sub-page:vertical {{ "
+            f"border: none; background: transparent; }}"
         )
         self.input_edit.setToolTip("Enter to send · Shift+Enter for new line · Esc to stop")
         self._sync_action_button()
+        self.input_edit._adjust_height()
 
 
 class VoxAskConversationView(QScrollArea):

@@ -12,8 +12,8 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.13.0",
-    "build_number": 2130,
+    "version": "2.13.1",
+    "build_number": 2131,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
@@ -21,8 +21,8 @@ module.exports = async function handler(req, res) {
     "product_name": "VOX \u2014 Local AI Voice Assistant",
     "release_date": "2026-12-06",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 229579169,
-    "sha256": "65eeb5f2839ae37de43b5fee158f2efd11d55192edb81e3a6417bf7109e0cf81",
+    "installer_size_bytes": 229584753,
+    "sha256": "49f6333cd606c8ae7e70e40a86c733b0da66d0ba595b2a06b7338960c3001bc3",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,6 +35,7 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
+      "Responsive Auto-Growing Ask VOX Composer & Material 3 Input UX Optimization (v2.13.1): Fixed Ask VOX input bar clipping and hidden first lines during continuous typing without Shift+Enter by eliminating global theme QPlainTextEdit padding/focus-border bleed (fixing the ghost empty-state scrollbar too), wiring documentLayout().documentSizeChanged, post-layout sync, resizeEvent, and exact QTextLayout/blockBoundingRect visual-line metrics so the bar smoothly expands line-by-line up to 7 visible lines while locking vertical scroll to top so line 1 stays 100% visible; added WrapAtWordBoundaryOrAnywhere for long unbroken URLs/SKUs, responsive rail/window resize re-wrapping, zero-dead-zone click-to-focus padding, crisp Material 3 hover/focus border elevation, subtle 4px transparent-track overflow scrolling beyond 7 lines, instant 1-line collapse on submit/clear, and upgraded the collapsed Summary-tab Ask VOX bar to the same auto-growing multiline editor.",
       "2027 Google-Philosophy VOX Brand Logo & Modern Material 3 Sidebar Header (v2.13.0): Replaced the legacy dark-box neon logo everywhere across desktop, titlebar, system tray (idle/listening/processing/recording), Setup Wizard, Windows executable/shortcut icons, and website with a sculpted Google Material Blue -> Gemini Indigo squircle featuring a layered folded acoustic ribbon V and a radiant 4-point Gemini-inspired Voice-AI spark; redesigned the outdated top-left sidebar header with a clean 30x30 brand lockup, bold VOX wordmark, whisper-quiet circular 30x30 Material 3 Moon/Sun theme toggle (replacing the bulky Light pill), a structured Material 3 tonal Search VOX capsule with an elevated right-aligned Ctrl K keycap badge, and smooth full-pill rounded active navigation items.",
       "Floating Bar Upcoming Meeting Dominant Dismiss & Smart Snooze (v2.12.1): Eliminated the 15-minute upcoming meeting re-pop loop where closing/dismissing the floating notification kept popping back up every 60 seconds on calendar sync or at the 5-minute alert; closing/dismissing (X, Dismiss, Join without Notetaker, or 5s auto-dismiss) is now dominant per meeting occurrence—cancelling any active snooze and permanently preventing automatic re-pops for that occurrence (resilient even when ICS sync changes event IDs, without silencing tomorrow's recurring occurrence or the manual Upcoming Meetings popover); added a direct circular Material 3 clock Snooze button right beside Join and X on the floating card (plus synced options in the caret menu: Snooze 5 minutes, Snooze 10 minutes, Remind 2 min before start, Remind at start time, and Dismiss permanently) with exact-time wakeup that stays completely quiet during the snooze window, survives unrelated calls ending, defers politely during active voice dictation, skips cancelled/ended meetings, and consumes the calendar reminder cleanly when clicking Join.",
       "ChatGPT-Grade Local Ask VOX Brain & Plain-English Meeting AI Models UI (v2.12.0): Upgraded Ask VOX from keyword-wired snippet search into a true conversational local meeting brain—feeding the complete compact speaker-merged transcript (up to ~48k chars / full 1-hour calls 100% losslessly at 16,384 ctx) into a byte-identical static system prefix with cache_prompt KV reuse (4.4x faster multi-turn follow-ups!) and up to 6 real native user/assistant chat turns (1,400 chars per turn); eliminated false keyword refusal traps on conceptual, analytical, customer-by-customer breakdown, coaching, and Slack/email drafting questions while keeping instant 0.05s honest refusals on absent entities (e.g. Nike, $500k); fixed cross-meeting comparison queries (Compare Meeting A vs Meeting B) from hijacking into single-meeting scope; added official BGE-Small-EN v1.5 asymmetric query prefixing, Scoped Meeting Library Overview, dynamic non-repetitive follow-up chips, 1,800-token structured answers, and safe 16,384 CPU ctx for Pro 9B on 24 GB+ PCs; and redesigned Settings -> Notetaker -> Meeting AI Models (100% Local) with clear plain-English Purpose descriptions for every model, renamed Rebuild Knowledge Index to Cross-Meeting Search Memory (Refresh Search Memory), hid the confusing disabled Verify button on uninstalled models, promoted Download (5.3 GB) to a clear primary Material 3 pill with live GB/% progress bar, fixed 4B/9B shared-folder size double-counting, and enabled true force re-downloads.",
