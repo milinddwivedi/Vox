@@ -231,14 +231,23 @@ class ThemeToggleCapsule(QPushButton):
     """
     theme_toggled = pyqtSignal(str)
 
-    def __init__(self, current_theme: str = "dark", parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        current_theme: str = "dark",
+        parent: Optional[QWidget] = None,
+        compact: bool = False,
+    ) -> None:
         super().__init__(parent)
         self._theme = current_theme
+        self._compact = bool(compact)
         self._rotation_angle: float = 0.0
         self._hover_progress: float = 0.0
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(30)
-        self.setMinimumWidth(100)
+        if self._compact:
+            self.setFixedSize(30, 30)
+        else:
+            self.setFixedHeight(30)
+            self.setMinimumWidth(92)
 
         self._anim_rot = QPropertyAnimation(self, b"rotation_angle")
         self._anim_rot.setEasingCurve(VoxMotion.KINETIC_SPRING)
@@ -248,6 +257,11 @@ class ThemeToggleCapsule(QPushButton):
 
         self.clicked.connect(self._on_clicked)
         self._update_appearance()
+
+    def text(self) -> str:
+        if self._compact:
+            return "Dark" if self._theme == "dark" else "Light"
+        return super().text()
 
     @pyqtProperty(float)
     def rotation_angle(self) -> float:
@@ -273,16 +287,26 @@ class ThemeToggleCapsule(QPushButton):
 
     def _update_appearance(self) -> None:
         is_dark = self._theme == "dark"
-        self.setText("Dark" if is_dark else "Light")
+        if self._compact:
+            super().setText("")
+        else:
+            super().setText("Dark" if is_dark else "Light")
         tip = "Switch to Light Mode" if is_dark else "Switch to Dark Mode"
         self.setToolTip(f"{tip} (Ctrl+T)")
         try:
             from voxlocal.ui.icons import get_icon
-            t = get_theme_tokens(self._theme)
-            icon_color = t["accent_gold"] if not is_dark else t["accent"]
-            self.setIcon(get_icon("moon" if is_dark else "sun", icon_color, 13))
             from PyQt6.QtCore import QSize
-            self.setIconSize(QSize(13, 13))
+            t = get_theme_tokens(self._theme)
+            if self._compact:
+                # Action-oriented calm Google Material 3 icon: Moon in Light mode, Sun in Dark mode
+                icon_name = "sun" if is_dark else "moon"
+                icon_color = t["text_secondary"]
+                self.setIcon(get_icon(icon_name, icon_color, 15))
+                self.setIconSize(QSize(15, 15))
+            else:
+                icon_color = t["text_secondary"] if not is_dark else t["accent"]
+                self.setIcon(get_icon("moon" if is_dark else "sun", icon_color, 13))
+                self.setIconSize(QSize(13, 13))
         except Exception:
             pass
         self._sync_stylesheet()
@@ -290,6 +314,28 @@ class ThemeToggleCapsule(QPushButton):
     def _sync_stylesheet(self) -> None:
         t = get_theme_tokens(self._theme)
         is_dark = self._theme == "dark"
+        if self._compact:
+            self.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: transparent;
+                    color: {t['text_secondary']};
+                    border: 1px solid transparent;
+                    border-radius: 15px;
+                    padding: 0px;
+                    text-align: center;
+                }}
+                QPushButton:hover {{
+                    background-color: {t['surface_container_high']};
+                    border-color: {t['outline_variant']};
+                }}
+                QPushButton:pressed {{
+                    background-color: {t['sidebar_active']};
+                }}
+                """
+            )
+            return
+
         bg = t["surface_container"]
         border = t["outline_variant"]
         hover_border = t["accent"] if is_dark else t["border"]

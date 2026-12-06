@@ -1,30 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
   <defs>
-    <linearGradient id="voxBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0B0F19"/>
-      <stop offset="50%" stop-color="#090D16"/>
-      <stop offset="100%" stop-color="#040711"/>
+    <linearGradient id="vox2027Bg" x1="3%" y1="3%" x2="97%" y2="97%">
+      <stop offset="0%" stop-color="#4F8BFF"/>
+      <stop offset="50%" stop-color="#1A73E8"/>
+      <stop offset="100%" stop-color="#5B5CE6"/>
     </linearGradient>
-    <linearGradient id="voxRim" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.55"/>
-      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.45"/>
+    <radialGradient id="vox2027Sheen" cx="29%" cy="21%" r="64%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.23"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="vox2027Rim" x1="3%" y1="3%" x2="97%" y2="97%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.19"/>
     </linearGradient>
-    <linearGradient id="voxVGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#6366F1"/>
-      <stop offset="45%" stop-color="#3B82F6"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
+    <linearGradient id="vox2027RightWing" x1="256" y1="368" x2="380" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#AFCEFF" stop-opacity="0.75"/>
+      <stop offset="32%" stop-color="#DBEAFE" stop-opacity="0.86"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.95"/>
     </linearGradient>
+    <radialGradient id="vox2027SparkGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.43"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="vox2027Clip">
+      <rect x="16" y="16" width="480" height="480" rx="126"/>
+    </clipPath>
   </defs>
 
-  <!-- Squircle Base -->
-  <rect x="22" y="22" width="468" height="468" rx="118" fill="url(#voxBg)" stroke="url(#voxRim)" stroke-width="3.5"/>
+  <!-- Sculpted 2027 Google Material Squircle -->
+  <rect x="16" y="16" width="480" height="480" rx="126" fill="url(#vox2027Bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="126" fill="url(#vox2027Sheen)" clip-path="url(#vox2027Clip)"/>
+  <rect x="18.5" y="18.5" width="475" height="475" rx="123.5" fill="none" stroke="url(#vox2027Rim)" stroke-width="3"/>
 
-  <!-- Minimal Acoustic V -->
-  <path d="M 138 148 L 256 362 L 374 148" fill="none" stroke="url(#voxVGrad)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Folded Acoustic Ribbon V -->
+  <line x1="256" y1="368" x2="380" y2="152" stroke="url(#vox2027RightWing)" stroke-width="64" stroke-linecap="round"/>
+  <line x1="132" y1="152" x2="256" y2="368" stroke="#FFFFFF" stroke-width="64" stroke-linecap="round"/>
 
-  <!-- Voice Frequency Soundbars -->
-  <rect x="208" y="192" width="14" height="60" rx="7" fill="#FFFFFF" fill-opacity="0.80"/>
-  <rect x="247" y="162" width="18" height="105" rx="9" fill="#FFFFFF" fill-opacity="0.96"/>
-  <rect x="290" y="192" width="14" height="60" rx="7" fill="#FFFFFF" fill-opacity="0.80"/>
+  <!-- Gemini-Inspired 4-Point Voice-AI Spark -->
+  <circle cx="256" cy="174" r="82" fill="url(#vox2027SparkGlow)"/>
+  <path d="M 256 124 C 264 166 264 166 306 174 C 264 182 264 182 256 224 C 248 182 248 182 206 174 C 248 166 248 166 256 124 Z" fill="#FFFFFF"/>
 </svg>

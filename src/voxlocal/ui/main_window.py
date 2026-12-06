@@ -241,44 +241,61 @@ class MainWindow(QMainWindow):
         self.sidebar.setObjectName("leftSidebar")
         self.sidebar.setFixedWidth(228)
         sb_lay = QVBoxLayout(self.sidebar)
-        sb_lay.setContentsMargins(14, 12, 14, 12)
+        sb_lay.setContentsMargins(14, 14, 14, 12)
         sb_lay.setSpacing(3)
 
-        # Brand Row
+        # Modern 2027 Google Material 3 Brand Header
         brand_row = QHBoxLayout()
-        brand_row.setSpacing(8)
+        brand_row.setContentsMargins(2, 0, 0, 0)
+        brand_row.setSpacing(9)
         self.lbl_logo_mark = QLabel()
-        self.lbl_logo_mark.setFixedSize(28, 28)
+        self.lbl_logo_mark.setFixedSize(30, 30)
         self.lbl_logo_mark.setAccessibleName("VOX application logo")
         self.lbl_logo_mark.setAccessibleDescription("Branded logo mark for VOX desktop assistant")
         self.lbl_brand = QLabel("VOX")
-        self.lbl_brand.setFont(get_ui_font(19, 600))
+        self.lbl_brand.setObjectName("sbBrandWordmark")
+        self.lbl_brand.setFont(get_ui_font(17.5, 700))
         self.lbl_brand.setAccessibleName("VOX Desktop Hub")
         self.lbl_brand.setAccessibleDescription("Primary application title")
-        brand_row.addWidget(self.lbl_logo_mark)
-        brand_row.addWidget(self.lbl_brand)
+        brand_row.addWidget(self.lbl_logo_mark, 0, Qt.AlignmentFlag.AlignVCenter)
+        brand_row.addWidget(self.lbl_brand, 0, Qt.AlignmentFlag.AlignVCenter)
         brand_row.addStretch(1)
 
-        self.theme_toggle = ThemeToggleCapsule(current_theme=self._theme, parent=self.sidebar)
-        self.theme_toggle.setMinimumWidth(84)
+        self.theme_toggle = ThemeToggleCapsule(current_theme=self._theme, parent=self.sidebar, compact=True)
         self.theme_toggle.setAccessibleName("Theme toggle")
         self.theme_toggle.setAccessibleDescription("Switch application theme between Sand Light and Vast Dark")
         self.theme_toggle.theme_toggled.connect(self.controller.set_theme)
-        brand_row.addWidget(self.theme_toggle)
+        brand_row.addWidget(self.theme_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
         sb_lay.addLayout(brand_row)
-        sb_lay.addSpacing(8)
+        sb_lay.addSpacing(12)
 
-        # Quick Search Pill
-        self.btn_global_search = QPushButton("  Search VOX...    Ctrl+K")
+        # Structured Material 3 Tonal Quick Search Pill (Icon + Label + Tactile Keycap)
+        self.btn_global_search = QPushButton("")
         self.btn_global_search.setObjectName("sbSearchBtn")
-        self.btn_global_search.setFixedHeight(32)
-        self.btn_global_search.setIconSize(QSize(14, 14))
+        self.btn_global_search.setFixedHeight(36)
         self.btn_global_search.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_global_search.setToolTip("Search meetings, dictations & commands (Ctrl+K)")
         self.btn_global_search.setAccessibleName("Search VOX and Command Palette")
         self.btn_global_search.setAccessibleDescription("Open global command palette and search dialog, keyboard shortcut Control+K")
+        search_inner = QHBoxLayout(self.btn_global_search)
+        search_inner.setContentsMargins(12, 0, 8, 0)
+        search_inner.setSpacing(8)
+        self.lbl_search_icon = QLabel()
+        self.lbl_search_icon.setFixedSize(14, 14)
+        self.lbl_search_icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.lbl_search_text = QLabel("Search VOX...")
+        self.lbl_search_text.setObjectName("sbSearchText")
+        self.lbl_search_text.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.lbl_search_kbd = QLabel("Ctrl K")
+        self.lbl_search_kbd.setObjectName("sbSearchKbd")
+        self.lbl_search_kbd.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        search_inner.addWidget(self.lbl_search_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        search_inner.addWidget(self.lbl_search_text, 0, Qt.AlignmentFlag.AlignVCenter)
+        search_inner.addStretch(1)
+        search_inner.addWidget(self.lbl_search_kbd, 0, Qt.AlignmentFlag.AlignVCenter)
         self.btn_global_search.clicked.connect(self._open_global_search)
         sb_lay.addWidget(self.btn_global_search)
-        sb_lay.addSpacing(8)
+        sb_lay.addSpacing(10)
 
         # Grouped Primary Nav (0..6 + Calendar at idx 8)
         self.sidebar_section_headers.clear()
@@ -871,7 +888,7 @@ class MainWindow(QMainWindow):
         self._theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self._theme)
         self.setWindowIcon(create_app_icon(size=64, theme=self._theme))
-        self.lbl_logo_mark.setPixmap(create_app_pixmap(size=28, theme=self._theme))
+        self.lbl_logo_mark.setPixmap(create_app_pixmap(size=30, theme=self._theme))
 
         if hasattr(self, "theme_toggle"):
             self.theme_toggle.set_theme(self._theme)
@@ -898,8 +915,8 @@ class MainWindow(QMainWindow):
             QFrame#sbDivider, QFrame#profileDivider {{ background-color: {t['line']}; border: none; max-height: 1px; }}
             QPushButton {{
                 text-align: left;
-                padding: 7px 12px;
-                border-radius: 18px;
+                padding: 5px 12px;
+                border-radius: 15px;
                 border: none;
                 background: transparent;
                 color: {t['text_secondary']};
@@ -912,19 +929,37 @@ class MainWindow(QMainWindow):
                 color: {t['accent_dawn_text']};
                 font-weight: 600;
             }}
-            QPushButton#sbSearchBtn {{
-                background-color: {t['surface']};
-                border: 1px solid {t['outline_variant']};
-                border-radius: 16px;
+            QLabel#sbBrandWordmark {{
+                color: {t['text_primary']};
+                font-size: 17.5px;
+                font-weight: 700;
+                letter-spacing: -0.02em;
+            }}
+            QLabel#sbSearchText {{
                 color: {t['text_muted']};
-                font-size: 12px;
+                font-size: 12.5px;
                 font-weight: 500;
-                padding: 5px 12px;
+                background: transparent;
+                border: none;
+            }}
+            QLabel#sbSearchKbd {{
+                background-color: {t['surface']};
+                color: {t['text_dim']};
+                border: 1px solid {t['outline_variant']};
+                border-radius: 6px;
+                padding: 2px 6px;
+                font-size: 10px;
+                font-weight: 600;
+            }}
+            QPushButton#sbSearchBtn {{
+                background-color: {t['surface_container']};
+                border: 1px solid transparent;
+                border-radius: 18px;
+                padding: 0px;
             }}
             QPushButton#sbSearchBtn:hover {{
-                background-color: {t['surface_hover']};
-                border-color: {t['border']};
-                color: {t['text_primary']};
+                background-color: {t['surface_container_high']};
+                border-color: {t['outline_variant']};
             }}
             QPushButton#sbUtilBtn {{
                 font-size: 12px;
@@ -1064,7 +1099,10 @@ class MainWindow(QMainWindow):
         t = get_theme_tokens(self._theme)
         idle_col = t.get("text_secondary", "#475569")
         act_col = t.get("accent_dawn_text", t.get("accent", "#1967D2"))
-        if hasattr(self, "btn_global_search"):
+        if hasattr(self, "lbl_search_icon"):
+            from voxlocal.ui.icons import get_pixmap
+            self.lbl_search_icon.setPixmap(get_pixmap("search", t.get("text_muted", "#64748B"), 14))
+        elif hasattr(self, "btn_global_search"):
             self.btn_global_search.setIcon(get_icon("search", t.get("text_muted", "#64748B"), 14))
         if hasattr(self, "btn_open_scratchpad"):
             self.btn_open_scratchpad.setIcon(get_icon("scratchpad", idle_col, 13))

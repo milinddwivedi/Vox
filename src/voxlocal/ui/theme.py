@@ -1617,119 +1617,150 @@ def create_info_badge(tooltip: str, theme: str = "light") -> QLabel:
 
 def create_app_pixmap(state: str = "idle", size: int = 64, theme: str = "light") -> QPixmap:
     """
-    Render a high-DPI modern VOX Acoustic V squircle emblem adapting to state:
-    - 'idle': Midnight obsidian squircle with Electric Indigo/Sonic Cyan V and soundbars
-    - 'listening': Electric Cyan / Sky luminous acoustic V
-    - 'processing': Radiant Indigo / Violet pulse acoustic V
-    - 'recording': Midnight obsidian squircle with Coral (#EF4444) live badge dot
-    - 'both': Active listening + Coral badge dot
+    Render the 2026-2027 Google Material-inspired VOX brand emblem at crisp supersampled DPI:
+    - Luminous sculpted squircle container (Google Blue -> Gemini Indigo) with ceramic light sheen
+    - Layered folded acoustic ribbon 'V' (pure white front wing + pearl-blue back wing)
+    - Concave 4-point Gemini-inspired Voice-AI spark nestled cleanly in the upper cradle
+    - Adapts cleanly across states: 'idle', 'listening', 'processing', 'recording', 'both'
     """
-    pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.GlobalColor.transparent)
+    from PyQt6.QtGui import QRadialGradient
 
-    painter = QPainter(pixmap)
+    # Supersample at 2x (min 64px canvas for tiny 16-32px icons) for razor-sharp edges
+    render_sz = max(size * 2, 64) if size < 128 else size
+    canvas = QPixmap(render_sz, render_sz)
+    canvas.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(canvas)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-    scale = size / 512.0
-    margin = 22.0 * scale
-    rect = QRectF(margin, margin, size - 2 * margin, size - 2 * margin)
-    corner = 118.0 * scale
+    scale = render_sz / 512.0
+    margin = 16.0 * scale
+    rect = QRectF(margin, margin, render_sz - 2.0 * margin, render_sz - 2.0 * margin)
+    corner = 126.0 * scale
 
-    bg_grad = QLinearGradient(0, 0, size, size)
+    # 1. Atmospheric Material 3 gradient squircle base
+    bg_grad = QLinearGradient(margin, margin, render_sz - margin, render_sz - margin)
     if state == "listening":
-        bg_grad.setColorAt(0.0, QColor("#0A1926"))
-        bg_grad.setColorAt(1.0, QColor("#030D14"))
-    elif state == "recording":
-        bg_grad.setColorAt(0.0, QColor("#220D12"))
-        bg_grad.setColorAt(1.0, QColor("#120508"))
+        bg_grad.setColorAt(0.0, QColor("#22D3EE"))
+        bg_grad.setColorAt(0.48, QColor("#0284C7"))
+        bg_grad.setColorAt(1.0, QColor("#1A73E8"))
     elif state == "processing":
-        bg_grad.setColorAt(0.0, QColor("#140E26"))
-        bg_grad.setColorAt(1.0, QColor("#080512"))
+        bg_grad.setColorAt(0.0, QColor("#818CF8"))
+        bg_grad.setColorAt(0.5, QColor("#6366F1"))
+        bg_grad.setColorAt(1.0, QColor("#4F46E5"))
     else:
-        bg_grad.setColorAt(0.0, QColor("#0B0F19"))
-        bg_grad.setColorAt(0.5, QColor("#090D16"))
-        bg_grad.setColorAt(1.0, QColor("#040711"))
+        # Signature VOX 2027 Luminous Google Blue -> Gemini Indigo
+        bg_grad.setColorAt(0.0, QColor("#4F8BFF"))
+        bg_grad.setColorAt(0.50, QColor("#1A73E8"))
+        bg_grad.setColorAt(1.0, QColor("#5B5CE6"))
 
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QBrush(bg_grad))
     painter.drawRoundedRect(rect, corner, corner)
 
-    # Hairline rim
-    rim_grad = QLinearGradient(0, 0, size, size)
-    if state == "listening":
-        rim_grad.setColorAt(0.0, QColor(6, 182, 212, 160))
-        rim_grad.setColorAt(1.0, QColor(14, 165, 233, 100))
-    elif state == "recording":
-        rim_grad.setColorAt(0.0, QColor(239, 68, 68, 160))
-        rim_grad.setColorAt(1.0, QColor(244, 63, 94, 100))
-    elif state == "processing":
-        rim_grad.setColorAt(0.0, QColor(168, 85, 247, 160))
-        rim_grad.setColorAt(1.0, QColor(99, 102, 241, 100))
-    else:
-        rim_grad.setColorAt(0.0, QColor(99, 102, 241, 140))
-        rim_grad.setColorAt(0.5, QColor(56, 189, 248, 90))
-        rim_grad.setColorAt(1.0, QColor(6, 182, 212, 115))
+    # 2. Subtle top-left ceramic specular sheen (clipped inside squircle)
+    clip_path = QPainterPath()
+    clip_path.addRoundedRect(rect, corner, corner)
+    painter.save()
+    painter.setClipPath(clip_path)
+    sheen = QRadialGradient(QPointF(148.0 * scale, 108.0 * scale), 330.0 * scale)
+    sheen.setColorAt(0.0, QColor(255, 255, 255, 58))
+    sheen.setColorAt(0.55, QColor(255, 255, 255, 14))
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.setBrush(QBrush(sheen))
+    painter.drawRect(rect)
+    painter.restore()
 
-    painter.setPen(QPen(QBrush(rim_grad), max(1.2, 3.5 * scale)))
+    # 3. Delicate inner specular rim for crisp edge separation on Light & Dark surfaces
+    rim_inset = max(1.0, 2.5 * scale)
+    rim_rect = rect.adjusted(rim_inset, rim_inset, -rim_inset, -rim_inset)
+    rim_grad = QLinearGradient(margin, margin, render_sz - margin, render_sz - margin)
+    rim_grad.setColorAt(0.0, QColor(255, 255, 255, 76))
+    rim_grad.setColorAt(0.5, QColor(255, 255, 255, 24))
+    rim_grad.setColorAt(1.0, QColor(255, 255, 255, 48))
+    painter.setPen(QPen(QBrush(rim_grad), max(1.0, 3.0 * scale)))
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.drawRoundedRect(rect, corner, corner)
+    painter.drawRoundedRect(rim_rect, max(1.0, corner - rim_inset), max(1.0, corner - rim_inset))
 
-    # Dynamic gradient for the V
-    v_grad = QLinearGradient(120 * scale, 120 * scale, 390 * scale, 390 * scale)
-    if state == "listening":
-        v_grad.setColorAt(0.0, QColor("#38BDF8"))
-        v_grad.setColorAt(1.0, QColor("#06B6D4"))
-    elif state == "recording":
-        v_grad.setColorAt(0.0, QColor("#F43F5E"))
-        v_grad.setColorAt(1.0, QColor("#EF4444"))
-    elif state == "processing":
-        v_grad.setColorAt(0.0, QColor("#A855F7"))
-        v_grad.setColorAt(1.0, QColor("#6366F1"))
-    else:
-        v_grad.setColorAt(0.0, QColor("#6366F1"))  # Electric Indigo
-        v_grad.setColorAt(0.45, QColor("#3B82F6")) # Cobalt
-        v_grad.setColorAt(1.0, QColor("#06B6D4"))  # Sonic Cyan
+    # 4. Folded Acoustic Ribbon 'V' (bold, crisp even at 16px)
+    stroke_w = max(5.0, (70.0 if size <= 24 else 64.0) * scale)
+    apex = QPointF(256.0 * scale, 368.0 * scale)
+    left_top = QPointF(132.0 * scale, 152.0 * scale)
+    right_top = QPointF(380.0 * scale, 152.0 * scale)
 
-    stroke_w = max(2.5, 46.0 * scale)
-    pen = QPen(QBrush(v_grad), stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
+    # Back right ascending wing (sculpted depth: soft cool shadow right at apex -> luminous pearl white at tip)
+    right_grad = QLinearGradient(apex, right_top)
+    right_grad.setColorAt(0.0, QColor(175, 206, 255, 192))
+    right_grad.setColorAt(0.32, QColor(219, 234, 254, 218))
+    right_grad.setColorAt(1.0, QColor(255, 255, 255, 242))
+    painter.setPen(
+        QPen(
+            QBrush(right_grad),
+            stroke_w,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+    )
+    painter.drawLine(apex, right_top)
 
-    path = QPainterPath()
-    path.moveTo(138 * scale, 148 * scale)
-    path.lineTo(256 * scale, 362 * scale)
-    path.lineTo(374 * scale, 148 * scale)
-    painter.drawPath(path)
+    # Front left descending wing (pure crisp luminous white — razor-clean overlap over right wing)
+    painter.setPen(
+        QPen(
+            QColor("#FFFFFF"),
+            stroke_w,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+    )
+    painter.drawLine(left_top, apex)
 
-    # Soundbars inside V
+    # 5. Gemini-inspired 4-point Voice-AI Intelligence Spark nestled cleanly above the apex
+    cx, cy = 256.0 * scale, 174.0 * scale
+    r_out = (56.0 if state in ("listening", "processing") else 50.0) * scale
+    r_ctrl = r_out * 0.16
+
+    # Soft radiant halo behind spark
+    if size >= 28:
+        spark_glow = QRadialGradient(QPointF(cx, cy), r_out * 1.65)
+        spark_glow.setColorAt(0.0, QColor(255, 255, 255, 110))
+        spark_glow.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(spark_glow))
+        painter.drawEllipse(QPointF(cx, cy), r_out * 1.65, r_out * 1.65)
+
+    spark_path = QPainterPath()
+    spark_path.moveTo(cx, cy - r_out)
+    spark_path.cubicTo(cx + r_ctrl, cy - r_ctrl, cx + r_ctrl, cy - r_ctrl, cx + r_out, cy)
+    spark_path.cubicTo(cx + r_ctrl, cy + r_ctrl, cx + r_ctrl, cy + r_ctrl, cx, cy + r_out)
+    spark_path.cubicTo(cx - r_ctrl, cy + r_ctrl, cx - r_ctrl, cy + r_ctrl, cx - r_out, cy)
+    spark_path.cubicTo(cx - r_ctrl, cy - r_ctrl, cx - r_ctrl, cy - r_ctrl, cx, cy - r_out)
+    spark_path.closeSubpath()
+
     painter.setPen(Qt.PenStyle.NoPen)
-    c_bar_color = QColor(255, 255, 255, 245)
-    s_bar_color = QColor(255, 255, 255, 204)
+    painter.setBrush(QColor("#FFFFFF"))
+    painter.drawPath(spark_path)
 
-    # Center bar
-    painter.setBrush(QBrush(c_bar_color))
-    cb_w = max(1.5, 18 * scale)
-    cb_h = max(4.0, 105 * scale)
-    painter.drawRoundedRect(QRectF((256.0 - 9.0) * scale, 162 * scale, cb_w, cb_h), cb_w / 2.0, cb_w / 2.0)
-
-    # Left & Right bars (draw only if size >= 32 for crispness)
-    if size >= 32:
-        painter.setBrush(QBrush(s_bar_color))
-        sb_w = max(1.2, 14 * scale)
-        sb_h = max(3.0, 60 * scale)
-        painter.drawRoundedRect(QRectF(208 * scale, 192 * scale, sb_w, sb_h), sb_w / 2.0, sb_w / 2.0)
-        painter.drawRoundedRect(QRectF(290 * scale, 192 * scale, sb_w, sb_h), sb_w / 2.0, sb_w / 2.0)
-
-    # Live recording badge dot if recording
+    # 6. High-contrast Coral Red live recording dot badge if recording
     if state in ("recording", "both"):
-        dot_center = QPointF(size - 78.0 * scale, 78.0 * scale)
-        painter.setPen(QPen(QColor("#FFFFFF"), max(1.5, 6.0 * scale)))
-        painter.setBrush(QColor("#EF4444"))
-        painter.drawEllipse(dot_center, 30.0 * scale, 30.0 * scale)
+        dot_center = QPointF(render_sz - 92.0 * scale, 92.0 * scale)
+        dot_r = 50.0 * scale
+        painter.setPen(QPen(QColor("#FFFFFF"), max(2.5, 14.0 * scale)))
+        painter.setBrush(QColor("#EA4335"))
+        painter.drawEllipse(dot_center, dot_r, dot_r)
 
     painter.end()
-    return pixmap
+
+    if render_sz != size:
+        return canvas.scaled(
+            size,
+            size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    return canvas
 
 
 def create_app_icon(state: str = "idle", size: int = 64, theme: str = "light") -> QIcon:
