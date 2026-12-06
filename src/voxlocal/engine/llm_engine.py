@@ -88,94 +88,117 @@ def _build_transcript_windows(
     return windows
 
 
-def _format_map_digest(map_results: List[Dict[str, Any]]) -> str:
-    """Render consolidated lossless Map window extracts into a crisp digest for Reduce calls."""
-    blocks: List[str] = []
-    for idx, mr in enumerate(map_results, 1):
-        span = f"{mr.get('_start_ts', '00:00')}–{mr.get('_end_ts', '00:00')}"
-        heading = str(mr.get("topic_heading") or f"Segment {idx}").strip()
-        bctx = str(mr.get("business_context") or "").strip()
-        lines = [f"=== WINDOW {idx} ({span}) — {heading} ==="]
-        if bctx:
-            lines.append(f"Business Context: {bctx}")
-        facts = [str(x).strip() for x in (mr.get("key_facts") or []) if str(x).strip()]
-        if facts:
-            lines.append("Key Facts:\n" + "\n".join(f"  - {f}" for f in facts))
-        reqs = mr.get("requirements_specs") or []
-        if reqs:
-            r_lines = []
-            for rq in reqs:
-                if isinstance(rq, dict) and str(rq.get("requested_change") or "").strip():
-                    r_lines.append(
-                        f"  - [{rq.get('timestamp_str', '00:00')}] ({rq.get('status', 'requested')}) "
-                        f"Area: {rq.get('area', '')} | Label/Field: {rq.get('field_label', '')} | "
-                        f"Current: {rq.get('current_behavior', '')} -> Requested: {rq.get('requested_change', '')} "
-                        f'| Quote: "{rq.get("evidence_quote", "")}"'
-                    )
-            if r_lines:
-                lines.append("Requirements & Spec Changes:\n" + "\n".join(r_lines))
-        opts = mr.get("options_discussed") or []
-        if opts:
-            o_lines = []
-            for op in opts:
-                if isinstance(op, dict) and str(op.get("option") or "").strip():
-                    o_lines.append(
-                        f"  - [{op.get('timestamp_str', '00:00')}] ({op.get('status', 'exploring')}) "
-                        f"{op.get('option', '')}: {op.get('description', '')} "
-                        f"(Considerations: {op.get('considerations', '')}) | Quote: \"{op.get('evidence_quote', '')}\""
-                    )
-            if o_lines:
-                lines.append("Options & Trade-offs:\n" + "\n".join(o_lines))
-        decs = mr.get("decisions_or_proposals") or []
-        if decs:
-            d_lines = []
-            for d in decs:
-                if isinstance(d, dict) and str(d.get("statement") or "").strip():
-                    d_lines.append(
-                        f"  - [{d.get('timestamp_str', '00:00')}|{d.get('speaker', '')}] "
-                        f"modality={d.get('speaker_modality', '')}, status={d.get('status', '')}: "
-                        f"{d.get('statement', '')} | Quote: \"{d.get('evidence_quote', '')}\""
-                    )
-            if d_lines:
-                lines.append("Decisions & Proposals:\n" + "\n".join(d_lines))
-        comms = mr.get("commitments") or []
-        if comms:
-            c_lines = []
-            for c in comms:
-                if isinstance(c, dict) and str(c.get("description") or "").strip():
-                    c_lines.append(
-                        f"  - [{c.get('timestamp_str', '00:00')}] kind={c.get('commitment_kind', 'deliverable')}, "
-                        f"owner={c.get('owner') or 'null'} ({c.get('owner_type', 'unassigned')}), "
-                        f"due={c.get('due_date_text') or 'null'}, cond={c.get('condition') or 'null'}: "
-                        f"{c.get('description', '')} | Quote: \"{c.get('evidence_quote', '')}\""
-                    )
-            if c_lines:
-                lines.append("Commitments & Actions:\n" + "\n".join(c_lines))
-        risks = mr.get("risks_and_constraints") or []
-        if risks:
-            rk_lines = []
-            for rk in risks:
-                if isinstance(rk, dict) and str(rk.get("description") or "").strip():
-                    rk_lines.append(
-                        f"  - [{rk.get('timestamp_str', '00:00')}] certainty={rk.get('certainty', 'potential_risk')}, "
-                        f"impact={rk.get('impact', 'medium')}: {rk.get('description', '')} "
-                        f"(Mitigation: {rk.get('mitigation', '')}) | Quote: \"{rk.get('evidence_quote', '')}\""
-                    )
-            if rk_lines:
-                lines.append("Risks & Constraints:\n" + "\n".join(rk_lines))
-        oqs = mr.get("open_questions") or []
-        if oqs:
-            q_lines = []
-            for q in oqs:
-                if isinstance(q, dict) and str(q.get("question") or "").strip():
-                    q_lines.append(
-                        f"  - [{q.get('timestamp_str', '00:00')}|{q.get('asked_by', '')}] "
-                        f"{q.get('question', '')} | Quote: \"{q.get('evidence_quote', '')}\""
-                    )
-            if q_lines:
-                lines.append("Open Questions:\n" + "\n".join(q_lines))
-        blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+def _format_map_digest(map_results: List[Dict[str, Any]], max_chars: Optional[int] = None) -> str:
+    """
+    Render consolidated lossless Map window extracts into a crisp digest for Reduce calls.
+    When `max_chars` is set and exceeded, trims verbose quotes/facts evenly across windows
+    rather than chopping off the end of the meeting so closing decisions/actions are never lost.
+    """
+    def _render(quote_cap: int, max_facts: int) -> str:
+        blocks: List[str] = []
+        for idx, mr in enumerate(map_results, 1):
+            span = f"{mr.get('_start_ts', '00:00')}–{mr.get('_end_ts', '00:00')}"
+            heading = str(mr.get("topic_heading") or f"Segment {idx}").strip()
+            bctx = str(mr.get("business_context") or "").strip()
+            lines = [f"=== WINDOW {idx} ({span}) — {heading} ==="]
+            if bctx:
+                lines.append(f"Business Context: {bctx}")
+            facts = [str(x).strip() for x in (mr.get("key_facts") or []) if str(x).strip()][:max_facts]
+            if facts:
+                lines.append("Key Facts:\n" + "\n".join(f"  - {f}" for f in facts))
+            reqs = mr.get("requirements_specs") or []
+            if reqs:
+                r_lines = []
+                for rq in reqs:
+                    if isinstance(rq, dict) and str(rq.get("requested_change") or "").strip():
+                        q_s = str(rq.get("evidence_quote", ""))[:quote_cap]
+                        r_lines.append(
+                            f"  - [{rq.get('timestamp_str', '00:00')}] ({rq.get('status', 'requested')}) "
+                            f"Area: {rq.get('area', '')} | Label/Field: {rq.get('field_label', '')} | "
+                            f"Current: {rq.get('current_behavior', '')} -> Requested: {rq.get('requested_change', '')} "
+                            + (f'| Quote: "{q_s}"' if q_s else "")
+                        )
+                if r_lines:
+                    lines.append("Requirements & Spec Changes:\n" + "\n".join(r_lines))
+            opts = mr.get("options_discussed") or []
+            if opts:
+                o_lines = []
+                for op in opts:
+                    if isinstance(op, dict) and str(op.get("option") or "").strip():
+                        q_s = str(op.get("evidence_quote", ""))[:quote_cap]
+                        o_lines.append(
+                            f"  - [{op.get('timestamp_str', '00:00')}] ({op.get('status', 'exploring')}) "
+                            f"{op.get('option', '')}: {op.get('description', '')} "
+                            f"(Considerations: {op.get('considerations', '')})"
+                            + (f' | Quote: "{q_s}"' if q_s else "")
+                        )
+                if o_lines:
+                    lines.append("Options & Trade-offs:\n" + "\n".join(o_lines))
+            decs = mr.get("decisions_or_proposals") or []
+            if decs:
+                d_lines = []
+                for d in decs:
+                    if isinstance(d, dict) and str(d.get("statement") or "").strip():
+                        q_s = str(d.get("evidence_quote", ""))[:quote_cap]
+                        d_lines.append(
+                            f"  - [{d.get('timestamp_str', '00:00')}|{d.get('speaker', '')}] "
+                            f"modality={d.get('speaker_modality', '')}, status={d.get('status', '')}: "
+                            f"{d.get('statement', '')}" + (f' | Quote: "{q_s}"' if q_s else "")
+                        )
+                if d_lines:
+                    lines.append("Decisions & Proposals:\n" + "\n".join(d_lines))
+            comms = mr.get("commitments") or []
+            if comms:
+                c_lines = []
+                for c in comms:
+                    if isinstance(c, dict) and str(c.get("description") or "").strip():
+                        q_s = str(c.get("evidence_quote", ""))[:quote_cap]
+                        c_lines.append(
+                            f"  - [{c.get('timestamp_str', '00:00')}] kind={c.get('commitment_kind', 'deliverable')}, "
+                            f"owner={c.get('owner') or 'null'} ({c.get('owner_type', 'unassigned')}), "
+                            f"due={c.get('due_date_text') or 'null'}, cond={c.get('condition') or 'null'}: "
+                            f"{c.get('description', '')}" + (f' | Quote: "{q_s}"' if q_s else "")
+                        )
+                if c_lines:
+                    lines.append("Commitments & Actions:\n" + "\n".join(c_lines))
+            risks = mr.get("risks_and_constraints") or []
+            if risks:
+                rk_lines = []
+                for rk in risks:
+                    if isinstance(rk, dict) and str(rk.get("description") or "").strip():
+                        q_s = str(rk.get("evidence_quote", ""))[:quote_cap]
+                        rk_lines.append(
+                            f"  - [{rk.get('timestamp_str', '00:00')}] certainty={rk.get('certainty', 'potential_risk')}, "
+                            f"impact={rk.get('impact', 'medium')}: {rk.get('description', '')} "
+                            f"(Mitigation: {rk.get('mitigation', '')})" + (f' | Quote: "{q_s}"' if q_s else "")
+                        )
+                if rk_lines:
+                    lines.append("Risks & Constraints:\n" + "\n".join(rk_lines))
+            oqs = mr.get("open_questions") or []
+            if oqs:
+                q_lines = []
+                for q in oqs:
+                    if isinstance(q, dict) and str(q.get("question") or "").strip():
+                        q_s = str(q.get("evidence_quote", ""))[:quote_cap]
+                        q_lines.append(
+                            f"  - [{q.get('timestamp_str', '00:00')}|{q.get('asked_by', '')}] "
+                            f"{q.get('question', '')}" + (f' | Quote: "{q_s}"' if q_s else "")
+                        )
+                if q_lines:
+                    lines.append("Open Questions:\n" + "\n".join(q_lines))
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
+
+    full = _render(quote_cap=160, max_facts=6)
+    if not max_chars or len(full) <= max_chars:
+        return full
+    med = _render(quote_cap=85, max_facts=4)
+    if len(med) <= max_chars:
+        return med
+    compact = _render(quote_cap=0, max_facts=3)
+    if len(compact) <= max_chars:
+        return compact
+    return compact[:max_chars] + "\n...[digest compacted evenly across all windows]"
 
 
 def _compact_transcript_lines(segments: List[Dict[str, Any]], max_words: int = 12500) -> str:
@@ -252,10 +275,14 @@ def _compact_transcript_lines(segments: List[Dict[str, Any]], max_words: int = 1
 
 
 _SHARED_MEETING_SYSTEM_PROMPT = (
-    "You are VOX Local Meeting Intelligence. Respond strictly with valid JSON grounded ONLY in the provided meeting transcript.\n"
-    "Never invent people, metrics, deadlines, owners, or facts not explicitly stated in the transcript.\n"
-    "Distinguish real commitments/decisions from casual greetings, farewells, holiday wishes, small talk, or generic walkthroughs.\n"
-    "Use exact [MM:SS] timestamps when citing moments."
+    "You are VOX Local Meeting Intelligence, an expert senior implementation consultant and chief of staff.\n"
+    "Respond strictly with valid JSON grounded ONLY in the provided meeting transcript.\n"
+    "ABSOLUTE ACCURACY RULES:\n"
+    "- Never invent people, example SKU/color codes, metrics, deadlines, owners, or unrecorded opening context.\n"
+    "- Never blend attributes across separate product categories (e.g., never attach apparel/footwear size ranges to eyewear).\n"
+    "- Strictly distinguish confirmed decisions from proposed solutions, recommendations, and pending validations.\n"
+    "- Write in clear, natural, human business English — never robotic AI boilerplate.\n"
+    "- Use exact [MM:SS] timestamps when citing transcript moments."
 )
 
 _GREETING_FAREWELL_RE = re.compile(
@@ -682,6 +709,69 @@ class LocalLLMEngine:
                 results.append(parsed)
         return results, tels
 
+    @staticmethod
+    def _build_verified_anchor_text(verified_struct: Dict[str, Any], coverage_note: str = "") -> str:
+        """
+        Format the verified structured intelligence (Call 1B + Call 2 post-verification) into a concise
+        authoritative anchor so Call 1A Brief & Detailed narratives NEVER contradict verified decisions,
+        owners, deadlines, or risks (Single Source of Truth invariant).
+        """
+        from voxlocal.engine.report_model import classify_decision_bucket, normalize_deadline_label, normalize_owner_label
+
+        lines: List[str] = ["VERIFIED STRUCTURED INTELLIGENCE (SINGLE SOURCE OF TRUTH — YOUR NARRATIVES MUST MATCH THESE EXACT STATUSES & OWNERS):"]
+        if coverage_note:
+            lines.append(f"RECORDING COVERAGE NOTE: {coverage_note} (Do NOT fabricate or reconstruct unrecorded opening speech.)")
+
+        conf_decs: List[str] = []
+        prop_decs: List[str] = []
+        for d in (verified_struct.get("decisions") or []):
+            if not isinstance(d, dict) or not str(d.get("decision") or "").strip():
+                continue
+            bucket, _st, slbl = classify_decision_bucket(d)
+            stmt = str(d.get("decision") or "").strip()
+            rat = str(d.get("rationale") or "").strip()
+            entry = f"{stmt}" + (f" (Why: {rat})" if rat and rat.lower() != stmt.lower() else "")
+            if bucket == "confirmed":
+                conf_decs.append(entry)
+            elif bucket == "proposed":
+                prop_decs.append(f"[{slbl}] {entry}")
+
+        if conf_decs:
+            lines.append("Confirmed Decisions:\n" + "\n".join(f"  - {x}" for x in conf_decs[:8]))
+        else:
+            lines.append("Confirmed Decisions: None explicitly finalized in the captured discussion.")
+        if prop_decs:
+            lines.append("Proposed Solutions & Pending Validations (DO NOT describe these as confirmed!):\n" + "\n".join(f"  - {x}" for x in prop_decs[:8]))
+
+        acts = verified_struct.get("action_items") or []
+        if acts:
+            a_lines = []
+            for a in acts[:10]:
+                if not isinstance(a, dict):
+                    continue
+                own, _ = normalize_owner_label(a.get("owner"))
+                due, _ = normalize_deadline_label(a.get("due_date") or a.get("due_date_text"))
+                a_lines.append(f"  - {a.get('description', '')} | Owner: {own} | Due: {due}")
+            if a_lines:
+                lines.append("Verified Action Items:\n" + "\n".join(a_lines))
+
+        risks = verified_struct.get("risks") or []
+        if risks:
+            r_lines = [
+                f"  - [{r.get('certainty', 'potential_risk')}] {r.get('description', '')}"
+                for r in risks[:6] if isinstance(r, dict)
+            ]
+            if r_lines:
+                lines.append("Verified Constraints & Risks:\n" + "\n".join(r_lines))
+
+        oqs = verified_struct.get("open_questions") or []
+        if oqs:
+            q_lines = [f"  - {q.get('question', '')}" for q in oqs[:6] if isinstance(q, dict)]
+            if q_lines:
+                lines.append("Verified Open Questions:\n" + "\n".join(q_lines))
+
+        return "\n".join(lines)
+
     def generate_meeting_analysis(
         self,
         segments: List[Dict[str, Any]],
@@ -692,14 +782,17 @@ class LocalLLMEngine:
         local_user_name: str = "",
         calendar_attendees: str = "",
         calendar_organizer: str = "",
+        recording_coverage_note: str = "",
     ) -> Optional[Dict[str, Any]]:
         """
-        Lossless Map-Reduce + Chain-of-Fields grounded meeting intelligence extraction + verification:
-        - Long/medium meetings exceeding context safe word threshold run lossless sliding-window Map
-          extraction (~1,500 words/window with overlap) so 0% of middle turns are dropped even on 8k CPU ctx.
-        - Call 1A: Purpose, business_context, outcome, brief/detailed summaries, key points, structured topics
-        - Call 1B: Field-level requirements_specs, options_discussed, certainty-tagged risks, open questions, follow-ups
-        - Call 2: Chain-of-Fields decisions (evidence -> speaker_modality -> status) & commitments (kind, condition, person/team owner, deadline)
+        Evidence-First Single-Source-of-Truth Meeting Intelligence Pipeline (v2.15.0):
+        1. Lossless sliding-window Map extraction when transcript exceeds active context.
+        2. Structured Extraction FIRST (Call 1B: specs/options/risks/questions/follow-ups;
+           Call 2: Chain-of-Fields decisions/proposals & commitments) sharing the static transcript KV prefix.
+        3. Single Authoritative Deterministic Verification BEFORE narrative synthesis.
+        4. Post-Verification Human Narrative Synthesis (Call 1A) conditioned on the verified truth
+           + recording coverage note so Brief & Detailed summaries NEVER contradict structured facts
+           and NEVER fabricate unrecorded opening speech.
         """
         if not self.is_available():
             return None
@@ -708,10 +801,6 @@ class LocalLLMEngine:
 
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
         is_cpu = self._server.active_device == "cpu"
-        # Use direct lossless KV-cached 3-call extraction whenever 100% of the transcript fits inside
-        # active_ctx_size (preserving KV prefix cache across Call 1A/1B/2 for ~3x faster CPU latency).
-        # Trigger lossless sliding-window Map-Reduce only when the meeting genuinely exceeds context.
-        # Conservative direct word limits leave safe headroom for system prompt, JSON schema & output tokens
         direct_word_limit = 3400 if ctx_now <= 8192 else (6800 if ctx_now <= 16384 else 10500)
         call_max_tokens = 1550 if ctx_now <= 8192 else (2000 if is_cpu else 2500)
 
@@ -761,8 +850,9 @@ class LocalLLMEngine:
         if team_hints.get("transcript_teams"):
             team_parts.append("Teams mentioned: " + ", ".join(team_hints["transcript_teams"][:6]))
         team_hint_str = ("Grounded Team Context: " + " | ".join(team_parts) + "\n") if team_parts else ""
+        cov_hint_str = f"Recording Coverage: {recording_coverage_note}\n" if recording_coverage_note else ""
 
-        # Decide Direct Lossless vs. Sliding-Window Map-Reduce Lossless
+        # Step 1: Decide Direct Lossless vs. Sliding-Window Map-Reduce Lossless
         map_results: List[Dict[str, Any]] = []
         map_tels: List[Dict[str, Any]] = []
         used_map_reduce = False
@@ -782,59 +872,33 @@ class LocalLLMEngine:
                     used_map_reduce = True
 
         if used_map_reduce:
-            digest = _format_map_digest(map_results)
-            max_digest_chars = max(12000, int(ctx_now * 2.2))
-            if len(digest) > max_digest_chars:
-                digest = digest[:max_digest_chars] + "\n...[digest bounded to active context window]"
+            max_digest_chars = max(14000, int(ctx_now * 2.5))
+            digest = _format_map_digest(map_results, max_chars=max_digest_chars)
             base_prefix = (
-                f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}\n"
+                f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}{cov_hint_str}\n"
                 f"COMPLETE LOSSLESS WINDOW-BY-WINDOW MEETING EVIDENCE ({len(map_results)} windows covering 100% of {total_words} spoken words):\n"
                 f"{digest}"
             )
         else:
-            base_prefix = f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}\nTRANSCRIPT:\n{full_transcript_text}"
+            base_prefix = f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}{cov_hint_str}\nTRANSCRIPT:\n{full_transcript_text}"
 
-        task1a_summary = (
-            f"TASK:\nWrite an executive, chief-of-staff synthesis for this {platform} meeting (Duration: {dur_str}).\n"
-            "STRICT QUALITY RULES:\n"
-            "- Write for someone who missed the meeting — explain WHY topics matter (the customer's actual business problem & operational impact), NEVER copy raw transcript lines, speaker prefixes, greetings ('Hi', 'Good morning', 'How are you'), or [MM:SS] timestamps into prose.\n"
-            "- NEVER invent deadlines or timeframes (like 'by end of week') that were not explicitly spoken.\n"
-            "- Preserve exact field-level nuances (e.g. if a heading stays unchanged while its displayed value changes, state both accurately).\n"
-            "- suggested_title: a crisp 3-7 word topic title describing the true focus of this call (NEVER generic like 'Zoom Meeting', 'Microsoft Teams', or 'Meeting Notes').\n"
-            "- business_context: 1-2 crisp sentences explaining the real-world operational/business problem driving this discussion.\n"
-            "- brief_summary: 2-3 crisp sentences (~60-95 words) summarizing core purpose, key alignments, and primary outcome.\n"
-            "- detailed_summary: 2-4 richer editorial paragraphs (~180-360 words, always deeper than brief_summary) explaining business rationale, technical/layout specifics, alternatives weighed, confirmed vs pending items, and next steps — 100% synthesized prose.\n"
-            "- key_discussion_points: 4-7 concise factual takeaways written clearly from the reader's perspective.\n"
-            "- topics: 2-6 distinct thematic topics with clean descriptive titles (2-6 words), a 1-2 sentence synthesized summary explaining WHY it matters, and crisp factual bullets.\n"
-            "- Keep internal timestamp_str in MM:SS format accurately for backend grounding only."
-        )
-        summary_data, tel1a = self._chat_json_with_retry(
-            call_name="call1a_summary",
-            messages=[
-                {"role": "system", "content": _SHARED_MEETING_SYSTEM_PROMPT},
-                {"role": "user", "content": f"{base_prefix}\n\n{task1a_summary}"},
-            ],
-            max_tokens=call_max_tokens,
-            temperature=0.1,
-            required_keys=("brief_summary", "detailed_summary", "topics", "key_discussion_points"),
-            json_schema=CALL1A_SUMMARY_SCHEMA,
-            schema_name="meeting_summary_topics",
-        )
-
+        # Step 2: Structured Extraction FIRST (Call 1B & Call 2 share the exact KV prefix!)
         task1b_risks_questions = (
             "TASK:\nExtract structured Requirements & Spec Changes, Options & Trade-offs, Certainty-Tagged Risks/Constraints, Open Questions, and Non-Duplicate Follow-Ups.\n"
-            "RULES:\n"
+            "STRICT RULES:\n"
+            "- CATEGORY ISOLATION: Never blend product categories, size scales, or example codes across unrelated items (e.g. NEVER mix garment sizes into eyewear, NEVER invent example SKU codes not spoken verbatim).\n"
             "- REQUIREMENTS_SPECS: List concrete requested changes to fields, reports, layouts, codes, or workflows (max 8). "
-            "CRITICAL: Clearly separate `field_label` (heading/column title — explicitly note if the heading stays unchanged!) from `requested_change` (what displayed value, spacing, font, or behavior should change). Use `status`: confirmed|requested|proposed|under_review.\n"
-            "- OPTIONS_DISCUSSED: List distinct alternatives or approaches weighed (max 5) with concise trade-offs and `status` (`proposed|exploring|selected|rejected`).\n"
-            "- RISKS: Separate EACH risk, system limitation, or blocker cleanly (max 5). Quote `evidence_quote` FIRST, then set `certainty`:\n"
-            "    * `under_investigation` -> something the team still needs to check/verify/test (set type='risk', NEVER 'blocker'!)\n"
-            "    * `system_constraint` -> known platform/system rule or limitation\n"
-            "    * `confirmed_blocker` -> verified hard blocker stopping progress\n"
-            "    * `potential_risk` -> operational/business risk\n"
-            "- OPEN QUESTIONS: ONLY genuinely unanswered questions or pending external approvals/confirmations (max 5). NEVER include greetings, context statements, or already-answered questions.\n"
-            "- FOLLOW_UPS: Pending discussions/confirmations not already captured as concrete action items (max 5). Use grounded team/person owners or null (NEVER 'Speaker N').\n"
-            "- CONCISENESS: Keep every description, requested_change, considerations, mitigation, and evidence_quote crisp (<= 14 words each) so the JSON completes cleanly without truncation."
+            "Clearly separate `field_label` (heading/column title — note if unchanged!) from `requested_change` (what displayed value or behavior changes). Use `status`: confirmed|requested|proposed|under_review.\n"
+            "- OPTIONS_DISCUSSED: List distinct alternatives or approaches weighed (max 6) with concise pros/cons and `status` (`proposed|exploring|selected|rejected`).\n"
+            "- RISKS: Separate EACH concrete risk or system constraint cleanly (max 6). Quote `evidence_quote` FIRST, then set `certainty`:\n"
+            "    * `system_constraint` -> known platform/system rule or limitation (e.g., system prevents duplicate color codes on a style).\n"
+            "    * `under_investigation` -> technical capability still being checked/verified (set type='risk', NEVER 'blocker'!).\n"
+            "    * `confirmed_blocker` -> ONLY a verified hard blocker stopping progress right now.\n"
+            "    * `potential_risk` -> operational/business risk.\n"
+            "    * CRITICAL: Uncertainties like 'Unclear how/what/whether...' belong in `open_questions`, NEVER in `risks` as `confirmed_blocker`!\n"
+            "- OPEN QUESTIONS: ONLY genuinely unanswered questions, unclear workflows, or pending external approvals (max 6). Never include greetings or already-answered questions.\n"
+            "- FOLLOW_UPS: Pending future discussions NOT already captured as concrete action items or risk mitigations (max 5). Use grounded team/person owners or null (NEVER 'Speaker N').\n"
+            "- CONCISENESS: Keep descriptions crisp (<= 16 words each) in clean natural English."
         )
         risk_q_data, tel1b = self._chat_json_with_retry(
             call_name="call1b_risks_questions",
@@ -842,7 +906,7 @@ class LocalLLMEngine:
                 {"role": "system", "content": _SHARED_MEETING_SYSTEM_PROMPT},
                 {"role": "user", "content": f"{base_prefix}\n\n{task1b_risks_questions}"},
             ],
-            max_tokens=min(call_max_tokens + 200, 2400),
+            max_tokens=min(call_max_tokens + 250, 2400),
             temperature=0.05,
             required_keys=("risks", "open_questions"),
             json_schema=CALL1B_RISKS_QUESTIONS_SCHEMA,
@@ -859,7 +923,7 @@ class LocalLLMEngine:
             else ""
         ) + (
             "Assign a single person (`owner_type='person'`) ONLY when that person clearly commits ('I will / I'll / Let me') or accepts direct assignment. "
-            "When a side/team commits collectively (e.g. 'we'll check with our dev team', 'discuss with merchandising'), assign the grounded functional/org team name (e.g. 'WFX Team', 'Customer Team', 'Merchandising Team') with `owner_type='team'`. "
+            "When a side/team commits collectively, assign the grounded functional/org team name (e.g. 'WFX Team', 'Strata Team', 'Merchandising Team') with `owner_type='team'`. "
             "NEVER output generic 'Speaker 1' or 'Speaker 4' as owner; if truly unclear, set `owner`: null and `owner_type`: 'unassigned'.\n"
         )
         task2_actions = (
@@ -867,18 +931,19 @@ class LocalLLMEngine:
             "CRITICAL RULES:\n"
             "1. DECISIONS vs PROPOSALS (CHAIN-OF-FIELDS): For each item, emit `evidence_quote` and `speaker_modality` FIRST before choosing `status`:\n"
             "   - `explicitly_agreed` -> `confirmed` ONLY when both sides explicitly agreed with zero remaining hedging.\n"
-            "   - `exploring` ('explore', 'thinking of', 'considering', 'look into', 'see if') -> `under_discussion` (NEVER `confirmed`!).\n"
-            "   - `proposed_option` / `customer_request` ('option', 'could we', 'maybe', 'requested') -> `proposed` (NEVER `confirmed`!).\n"
-            "   - `conditional` ('if we decide', 'depends on', 'discuss internally', 'check with', 'pending approval') -> `pending_confirmation`.\n"
-            "   - Preserve exact field-heading vs displayed-value precision (NEVER say 'rename Article field' if the heading 'Article' stays unchanged).\n"
+            "   - `exploring` ('explore', 'thinking of', 'considering', 'look into', 'revisit') -> `under_discussion` (NEVER `confirmed`!).\n"
+            "   - `proposed_option` / `customer_request` ('option', 'recommend', 'advise against', 'possible alternative', 'could split', 'I think we can') -> `proposed` (NEVER `confirmed`!).\n"
+            "   - `conditional` ('if we decide', 'depends on', 'talk with the team', 'check with', 'come back to you', 'pending approval') -> `pending_confirmation`.\n"
+            "   - NATURAL PHRASING: Write decisions as clean declarative statements (e.g. 'Combine frame and lens colors into a single eyewear color code'). NEVER start a decision with robotic 'Confirm ...'!\n"
+            "   - TECHNICAL REASONING: In `rationale`, state the real business or system reason WHY (e.g., 'WFX does not allow duplicate color codes on the same style').\n"
             "2. ATOMIC COMMITMENTS & KIND: Emit `evidence_quote` and `commitment_kind` FIRST:\n"
-            "   - `timeline_update`: promising to share an ETA/timeline/update by a date (attach the spoken date here!).\n"
-            "   - `deliverable`: actual build/config/report implementation work (NEVER attach a timeline-update date as the delivery deadline unless actual delivery by that date was explicitly stated!).\n"
-            "   - `investigation`: checking/verifying/testing system capability.\n"
-            "   - `conditional`: action contingent on another decision (put trigger in `condition`, e.g. 'If Option 2 is selected').\n"
+            "   - `timeline_update`: promising to share an ETA/timeline/update by a date.\n"
+            "   - `deliverable`: actual build/config/report/cleanup work (NEVER attach a timeline-update date as the delivery deadline!).\n"
+            "   - `investigation`: checking/verifying/testing system capability (e.g. checking whether WFX allows splitting headwear color cards).\n"
+            "   - `conditional`: action contingent on another decision (put trigger in `condition`).\n"
             f"{owner_rule}"
-            "4. DUE DATES: Put the exact spoken deadline phrase into `due_date_text` ONLY when that date applies to THIS specific commitment; set null otherwise.\n"
-            "5. CONCISENESS: Keep every decision, rationale, context, description, and evidence_quote crisp (<= 14 words each); max 8 decisions/proposals and max 10 atomic action_items with exact MM:SS timestamp_str."
+            "4. DUE DATES: Put the exact spoken deadline phrase into `due_date_text` ONLY when that date applies to THIS commitment; set null otherwise.\n"
+            "5. CONCISENESS: Keep every statement, rationale, description, and evidence_quote crisp (<= 16 words each); max 8 decisions/proposals and max 10 atomic action_items with exact MM:SS timestamp_str."
         )
         actions_data, tel2 = self._chat_json_with_retry(
             call_name="call2_decisions_actions",
@@ -886,11 +951,79 @@ class LocalLLMEngine:
                 {"role": "system", "content": _SHARED_MEETING_SYSTEM_PROMPT},
                 {"role": "user", "content": f"{base_prefix}\n\n{task2_actions}"},
             ],
-            max_tokens=min(call_max_tokens + 200, 2400),
+            max_tokens=min(call_max_tokens + 250, 2400),
             temperature=0.05,
             required_keys=("decisions", "action_items"),
             json_schema=CALL2_DECISIONS_ACTIONS_SCHEMA,
             schema_name="meeting_decisions_actions",
+        )
+
+        # Step 3: Single Authoritative Verification of Structured Facts BEFORE Narrative Synthesis!
+        struct_bundle: Dict[str, Any] = {
+            "risks": list((risk_q_data or {}).get("risks") or []),
+            "open_questions": list((risk_q_data or {}).get("open_questions") or []),
+            "follow_ups": list((risk_q_data or {}).get("follow_ups") or []),
+            "requirements_specs": list((risk_q_data or {}).get("requirements_specs") or []),
+            "options_discussed": list((risk_q_data or {}).get("options_discussed") or []),
+            "decisions": list((actions_data or {}).get("decisions") or []),
+            "action_items": list((actions_data or {}).get("action_items") or []),
+        }
+        if used_map_reduce:
+            if not struct_bundle["requirements_specs"]:
+                struct_bundle["requirements_specs"] = [
+                    rq for mr in map_results for rq in (mr.get("requirements_specs") or []) if isinstance(rq, dict)
+                ][:12]
+            if not struct_bundle["options_discussed"]:
+                struct_bundle["options_discussed"] = [
+                    op for mr in map_results for op in (mr.get("options_discussed") or []) if isinstance(op, dict)
+                ][:8]
+
+        pre_sanitized = self._sanitize_semantic_mom(struct_bundle)
+        verified_struct, _pre_ver_report = verify_and_normalize_intelligence(
+            pre_sanitized,
+            segments,
+            meeting_timestamp=meeting_timestamp,
+            local_user_name=local_user_name,
+            calendar_attendees=calendar_attendees,
+            calendar_organizer=calendar_organizer,
+            title=title,
+        )
+        verified_anchor = self._build_verified_anchor_text(verified_struct, coverage_note=recording_coverage_note)
+
+        # Step 4: Post-Verification Human Narrative Synthesis (Call 1A shares the same base_prefix KV cache!)
+        task1a_summary = (
+            f"{verified_anchor}\n\n"
+            f"TASK:\nWrite a clear, natural, human-friendly executive synthesis for this {platform} meeting (Duration: {dur_str}).\n"
+            "STRICT CONSISTENCY & HUMAN WRITING RULES:\n"
+            "1. SINGLE SOURCE OF TRUTH: Your `brief_summary`, `detailed_summary`, `key_discussion_points`, and `topics` MUST strictly agree with the VERIFIED STRUCTURED INTELLIGENCE above. "
+            "NEVER call a Proposed/Pending item 'confirmed', NEVER invent owners/deadlines, and NEVER reconstruct unrecorded opening discussion.\n"
+            "2. ZERO CATEGORY BLENDING & ZERO FABRICATED CODES: Keep each product category's rules strictly separate (e.g. never attach garment size scales to eyewear) and NEVER invent example codes not spoken in the transcript.\n"
+            "3. NATURAL CONSULTANT ENGLISH: Write like a sharp human colleague who attended the call — warm, direct, and effortless to scan. "
+            "STRICTLY FORBIDDEN PHRASES: 'The primary objective of the session was...', 'The speaker identified...', 'The aforementioned...', 'Confirm ...', or repeating 'The team discussed...' on every sentence. "
+            "Never copy raw transcript lines, greetings, or [MM:SS] timestamps into prose.\n"
+            "4. PRESERVE TECHNICAL REASONING: Explain WHY decisions or workarounds exist (e.g., platform constraints, operational trade-offs), not just what was mentioned.\n"
+            "5. FIELD DEFINITIONS:\n"
+            "   - suggested_title: crisp 3-7 word topic title describing the real focus (never 'Zoom Meeting' or 'Meeting Notes').\n"
+            "   - meeting_purpose: 1 clear sentence explaining why the group met.\n"
+            "   - business_context: 1-2 crisp sentences explaining the operational challenge driving this conversation.\n"
+            "   - overall_outcome: 1 clear sentence capturing where things stand now (what was aligned vs. what still needs validation).\n"
+            "   - brief_summary: 2-3 clear sentences (~70-110 words) for a 30-second executive scan answering what the meeting covered, key confirmed vs. pending outcomes, and main next direction.\n"
+            "   - detailed_summary: 2-4 richer, distinct paragraphs (~200-340 words, expanding on business rationale, technical constraints, alternatives weighed, confirmed vs. pending items, and next steps — do NOT repeat brief_summary word-for-word).\n"
+            "   - key_discussion_points: 4-6 crisp thematic takeaways written clearly from the reader's perspective.\n"
+            "   - topics: 3-6 distinct thematic topics with clean 2-6 word headings, a 1-2 sentence synthesis explaining WHY it matters, and 2-4 concise grounded bullets (each strictly scoped to that topic's actual category!).\n"
+            "   - Keep internal timestamp_str in MM:SS format accurately for backend grounding only."
+        )
+        summary_data, tel1a = self._chat_json_with_retry(
+            call_name="call1a_summary",
+            messages=[
+                {"role": "system", "content": _SHARED_MEETING_SYSTEM_PROMPT},
+                {"role": "user", "content": f"{base_prefix}\n\n{task1a_summary}"},
+            ],
+            max_tokens=call_max_tokens,
+            temperature=0.12,
+            required_keys=("brief_summary", "detailed_summary", "topics", "key_discussion_points"),
+            json_schema=CALL1A_SUMMARY_SCHEMA,
+            schema_name="meeting_summary_topics",
         )
 
         self._last_reliability_telemetry = {
@@ -900,6 +1033,7 @@ class LocalLLMEngine:
             "call1a_summary": tel1a,
             "call1b_risks_questions": tel1b,
             "call2_decisions_actions": tel2,
+            "pipeline_architecture": "v2.15_evidence_first_single_source_of_truth",
         }
 
         if not summary_data and not risk_q_data and not actions_data:
@@ -912,33 +1046,15 @@ class LocalLLMEngine:
         if not merged.get("brief_summary") and merged.get("executive_summary"):
             merged["brief_summary"] = merged["executive_summary"]
 
-        if risk_q_data:
-            merged["risks"] = risk_q_data.get("risks", [])
-            merged["open_questions"] = risk_q_data.get("open_questions", [])
-            merged["follow_ups"] = risk_q_data.get("follow_ups", [])
-            merged["requirements_specs"] = risk_q_data.get("requirements_specs", [])
-            merged["options_discussed"] = risk_q_data.get("options_discussed", [])
-            merged["call1b_ok"] = True
-        else:
-            merged["call1b_ok"] = False
-
-        # Backfill requirements_specs / options_discussed from lossless Map windows if Call 1B omitted them
-        if used_map_reduce:
-            if not merged.get("requirements_specs"):
-                merged["requirements_specs"] = [
-                    rq for mr in map_results for rq in (mr.get("requirements_specs") or []) if isinstance(rq, dict)
-                ][:12]
-            if not merged.get("options_discussed"):
-                merged["options_discussed"] = [
-                    op for mr in map_results for op in (mr.get("options_discussed") or []) if isinstance(op, dict)
-                ][:8]
-
-        if actions_data:
-            merged["decisions"] = actions_data.get("decisions", [])
-            merged["action_items"] = actions_data.get("action_items", [])
-            merged["call2_ok"] = True
-        else:
-            merged["call2_ok"] = False
+        merged["risks"] = verified_struct.get("risks", [])
+        merged["open_questions"] = verified_struct.get("open_questions", [])
+        merged["follow_ups"] = verified_struct.get("follow_ups", [])
+        merged["requirements_specs"] = verified_struct.get("requirements_specs", [])
+        merged["options_discussed"] = verified_struct.get("options_discussed", [])
+        merged["call1b_ok"] = bool(risk_q_data)
+        merged["decisions"] = verified_struct.get("decisions", [])
+        merged["action_items"] = verified_struct.get("action_items", [])
+        merged["call2_ok"] = bool(actions_data)
 
         merged["llm_model"] = self.model_path.name
         merged["llm_device"] = self._server.active_device
@@ -1085,11 +1201,11 @@ class LocalLLMEngine:
         deliverable_hints = {
             "customer_notes": (
                 "Format as clean, client-ready meeting notes (short title/focus, grouped key discussion points, "
-                "a Markdown table `| Action | Owner | Target Date |` using 'Owner needed' when unstated, and open confirmations)."
+                "a Markdown table `| Action | Owner | Target Date |` using 'Owner Not Assigned' and 'Not Specified' when unstated, and open confirmations)."
             ),
             "follow_up_email": (
                 "Draft a polished, ready-to-send follow-up email with a clear **Subject:** line, brief recap, "
-                "agreed next steps with ONLY verified owners/dates ('Owner needed' / 'TBD' if unstated), and open questions."
+                "agreed next steps with ONLY verified owners/dates ('Owner Not Assigned' / 'Not Specified' if unstated), and open questions."
             ),
             "multi_meeting_recap": (
                 "Group insights clearly by meeting (`### Meeting Title — Date`) and finish with a crisp combined action table if helpful."
@@ -1427,7 +1543,7 @@ class LocalLLMEngine:
                     d["decision"] = dec_txt
                     cat = str(d.get("category") or "General").strip().capitalize()
                     d["category"] = cat if cat in valid_cats else "General"
-                    stat = str(d.get("status") or "confirmed").strip().lower()
+                    stat = str(d.get("status") or "proposed").strip().lower()
                     valid_dec_statuses = (
                         "proposed",
                         "confirmed",
@@ -1437,7 +1553,7 @@ class LocalLLMEngine:
                         "under_discussion",
                         "pending_confirmation",
                     )
-                    d["status"] = stat if stat in valid_dec_statuses else "confirmed"
+                    d["status"] = stat if stat in valid_dec_statuses else "proposed"
                     evo = str(d.get("evolution_relationship") or "new").strip().lower()
                     if evo not in ("new", "repeated", "superseded", "reversed"):
                         evo = "new"

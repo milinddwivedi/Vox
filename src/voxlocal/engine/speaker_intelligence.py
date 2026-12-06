@@ -134,6 +134,8 @@ def clean_participant_display_name(raw_name: str) -> str:
     # Strip angle-bracket email suffix: "Amar Vohra <amar@company.com>" -> "Amar Vohra"
     if "<" in s:
         s = s.split("<", 1)[0].strip()
+    # Strip parenthesized email suffix BEFORE punctuation trimming: "Amar Vohra (amar@company.com)" -> "Amar Vohra"
+    s = re.sub(r"\s*\(\s*[^()\s]+@[^()\s]+\s*\)\s*$", "", s).strip()
     s = s.strip("\"'()[]")
     # Convert bare email address to readable name if no display name given
     if "@" in s and " " not in s:
@@ -302,8 +304,21 @@ def parse_calendar_participant_roster(
     if organizer:
         raw_items.append(str(organizer))
 
+    def _append_attendee_dict(it: Dict[str, Any]) -> None:
+        resp = str(it.get("response") or it.get("response_status") or "").strip().lower()
+        att_type = str(it.get("type") or "").strip().lower()
+        if it.get("is_resource") or att_type == "resource" or it.get("is_self") or resp == "declined":
+            return
+        val = str(it.get("name") or it.get("displayName") or it.get("display") or it.get("email") or "").strip()
+        if val:
+            raw_items.append(val)
+
     if isinstance(attendees, list):
-        raw_items.extend(str(a or "") for a in attendees)
+        for it in attendees:
+            if isinstance(it, dict):
+                _append_attendee_dict(it)
+            else:
+                raw_items.append(str(it or ""))
     elif isinstance(attendees, str) and attendees.strip():
         txt = attendees.strip()
         if txt.startswith("["):
@@ -312,7 +327,7 @@ def parse_calendar_participant_roster(
                 if isinstance(parsed, list):
                     for it in parsed:
                         if isinstance(it, dict):
-                            raw_items.append(str(it.get("name") or it.get("displayName") or it.get("email") or ""))
+                            _append_attendee_dict(it)
                         else:
                             raw_items.append(str(it or ""))
             except Exception:
@@ -1088,7 +1103,9 @@ def resolve_meeting_speakers(
         local_user_email=local_user_email,
     )
     for lbl, (best_p, share, aligned_sec, aligned_turns) in uia_scores.items():
-        if share >= 0.65 and aligned_sec >= 4.0 and (aligned_turns >= 2 or aligned_sec >= 8.0):
+        cluster_speech = float((raw_profiles.get(lbl) or {}).get("speech_sec") or 0.0)
+        cov_ratio = (aligned_sec / max(1.0, cluster_speech)) if cluster_speech > 25.0 else 1.0
+        if share >= 0.65 and aligned_sec >= 4.0 and (aligned_turns >= 2 or aligned_sec >= 8.0) and cov_ratio >= 0.10:
             conf = min(0.97, 0.84 + 0.12 * share)
             auto_edges.append((conf, lbl, best_p, "uia_active_speaker", False))
         elif share >= 0.50 and aligned_sec >= 2.0:
@@ -1258,12 +1275,13 @@ def resolve_meeting_speakers(
                 "embedding_blob": emb_bytes,
                 "embedding_dim": emb_dim,
             }
-            # Strict auto-enrollment gate: ONLY high-certainty clean voices (>= 8s speech)
+            # Strict auto-enrollment gate: ONLY high-certainty verified voices (>= 8s speech);
+            # never permanently auto-enroll from uncorroborated title_1on1 alone!
             if (
                 enable_voiceprints
                 and emb_bytes is not None
                 and speech_sec >= 8.0
-                and res_src in ("user_confirmed", "calendar_1on1", "title_1on1", "uia_1on1", "uia_active_speaker")
+                and res_src in ("user_confirmed", "uia_1on1", "uia_active_speaker")
                 and res_conf >= 0.88
                 and is_valid_human_speaker_name(res_name, local_user_name=local_user_name, local_user_email=local_user_email)
             ):
@@ -1304,15 +1322,51 @@ def resolve_meeting_speakers(
     }
 
 
+def _phonetic_skeleton(word: str) -> str:
+    """Lightweight pure-Python phonetic skeleton tailored for English + Indian-English participant names."""
+    w = re.sub(r"[^a-z]", "", str(word or "").lower())
+    if not w:
+        return ""
+    # Normalize common ASR Indian-English phonetic confusions (bh/v, ph/f, th/t, dh/d, sh/s, ck/k, double letters)
+    w = w.replace("bh", "b").replace("ph", "f").replace("th", "t").replace("dh", "d").replace("kh", "k").replace("gh", "g")
+    w = w.replace("sh", "s").replace("ch", "c").replace("ck", "k").replace("qu", "k").replace("v", "b").replace("w", "b")
+    w = w.replace("z", "s").replace("x", "ks")
+    head = w[0]
+    tail = re.sub(r"[aeiouyh]", "", w[1:])
+    tail = re.sub(r"(.)\1+", r"\1", tail)
+    return head + tail
+
+
+def _levenshtein_bounded(a: str, b: str, max_dist: int = 3) -> int:
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * lb
+        row_min = i
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if cur[j] < row_min:
+                row_min = cur[j]
+        if row_min > max_dist:
+            return max_dist + 1
+        prev = cur
+    return prev[lb]
+
+
 def apply_participant_name_spelling_correction(
     text: str,
     participant_names: Iterable[str],
 ) -> str:
     """
     Safely correct ASR-mangled participant first/full names inside a transcript utterance
-    (e.g. 'Ammar' -> 'Amar', 'Millen' -> 'Milind', 'Avalosh' -> 'Abhilash') when the exact
-    canonical participant is in the meeting roster or known colleague list.
-    Strictly protects common English words so ordinary prose is NEVER altered.
+    (e.g. 'Ammar' -> 'Amar', 'Millen'/'Melan' -> 'Milind', 'Avalosh'/'Abalash' -> 'Abhilash',
+    'Hamon'/'Hamont' -> 'Hemanth') when the exact canonical participant is in the meeting roster
+    or known colleague list. Strictly protects common English words so ordinary prose is NEVER altered.
     """
     src = str(text or "")
     if not src or not participant_names:
@@ -1333,7 +1387,20 @@ def apply_participant_name_spelling_correction(
     if not canonical_tokens:
         return src
 
-    canon_list = list(canonical_tokens.items())
+    canon_list = [(c_low, c_disp, re.sub(r"(.)\1+", r"\1", c_low), _phonetic_skeleton(c_low)) for c_low, c_disp in canonical_tokens.items()]
+
+    # Context-gated vocative multi-word fixes for known phonetic splits (only when target participant is in roster!)
+    if "hemanth" in canonical_tokens:
+        src = re.sub(
+            r"\b(Hey|Hi|Thanks?)(,?)\s+(?:Month|Mott|Martin|Mother)\s+(and|or)\s+(Milind|Millen|Melan)\b",
+            lambda m: f"{m.group(1)}{m.group(2)} Hemanth {m.group(3)} {m.group(4)}",
+            src,
+        )
+        src = re.sub(
+            r"\b(Milind|Millen|Melan)\s+(and|or)\s+(?:Hamon|Hamont|Hemon|Month|Mott)\b",
+            lambda m: f"{m.group(1)} {m.group(2)} Hemanth",
+            src,
+        )
 
     def _replace_word(match: re.Match) -> str:
         word = match.group(0)
@@ -1343,15 +1410,25 @@ def apply_participant_name_spelling_correction(
             return word
         if w_low in canonical_tokens or w_low in _COMMON_ENGLISH_PROTECTED or w_low in _NON_HUMAN_EXACT:
             return word
-        # Check unambiguous edit-distance-1 match with same starting letter (or double-letter collapse like Ammar->Amar)
         w_collapsed = re.sub(r"(.)\1+", r"\1", w_low)
+        w_skel = _phonetic_skeleton(w_low)
         best_canon = None
         hits = 0
-        for c_low, c_disp in canon_list:
+        for c_low, c_disp, c_collapsed, c_skel in canon_list:
             if c_low[0] != w_low[0]:
                 continue
-            c_collapsed = re.sub(r"(.)\1+", r"\1", c_low)
+            matched = False
             if w_collapsed == c_collapsed or _levenshtein_max2(w_low, c_low) <= 1:
+                matched = True
+            elif len(c_low) >= 6 and len(w_low) >= 5:
+                # Indian-English phonetic skeleton match (e.g. Avalosh/Abalash->Abhilash, Millen->Milind, Hamon/Hamont->Hemanth)
+                dist_c = _levenshtein_bounded(w_collapsed, c_collapsed, max_dist=4)
+                skel_dist = _levenshtein_bounded(w_skel, c_skel, max_dist=1)
+                if (w_skel == c_skel and (dist_c <= 3 or (len(c_skel) >= 4 and dist_c <= 4))) or (
+                    skel_dist <= 1 and dist_c <= 2
+                ):
+                    matched = True
+            if matched:
                 best_canon = c_disp
                 hits += 1
         return best_canon if (hits == 1 and best_canon) else word

@@ -81,10 +81,14 @@ class _Variant(ctypes.Structure):
 _CLSID_CUIAUTOMATION = _ComGuid.from_str("FF48DBA4-60EF-4201-AA87-54103EEF594E")
 _IID_IUIAUTOMATION = _ComGuid.from_str("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE")
 _UIA_CONTROLTYPE_PROPERTY_ID = 30003
+_UIA_BUTTON_CONTROL_TYPE_ID = 50000
 _UIA_LISTITEM_CONTROL_TYPE_ID = 50007
 _UIA_TEXT_CONTROL_TYPE_ID = 50020
 _UIA_TREEITEM_CONTROL_TYPE_ID = 50024
+_UIA_CUSTOM_CONTROL_TYPE_ID = 50025
 _UIA_GROUP_CONTROL_TYPE_ID = 50026
+_UIA_DATAITEM_CONTROL_TYPE_ID = 50029
+_UIA_PANE_CONTROL_TYPE_ID = 50033
 _VT_I4 = 3
 _TREESCOPE_DESCENDANTS = 4
 
@@ -347,18 +351,67 @@ def extract_participants_and_active_speaker(
     return participants, active_speaker
 
 
+def _enumerate_same_pid_visible_hwnds(primary_hwnd: int, pid: int = 0) -> List[int]:
+    """Return all visible, non-minimized top-level windows belonging to the meeting app PID (catches popped-out Participants & active-speaker widgets)."""
+    hwnds: List[int] = []
+    if user32 is None:
+        return [primary_hwnd] if primary_hwnd > 0 else []
+    target_pid = int(pid or 0)
+    if target_pid <= 0 and primary_hwnd > 0:
+        try:
+            proc_id = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(wintypes.HWND(primary_hwnd), byref(proc_id))
+            target_pid = int(proc_id.value or 0)
+        except Exception:
+            target_pid = 0
+    if primary_hwnd > 0:
+        try:
+            if user32.IsWindow(wintypes.HWND(primary_hwnd)) and not user32.IsIconic(wintypes.HWND(primary_hwnd)):
+                hwnds.append(int(primary_hwnd))
+        except Exception:
+            pass
+    if target_pid <= 0:
+        return hwnds
+
+    found: List[int] = list(hwnds)
+    seen = set(found)
+    try:
+        EnumWindowsProc = WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(h: int, _lp: int) -> bool:
+            hi = int(h or 0)
+            if hi <= 0 or hi in seen:
+                return True
+            try:
+                if not user32.IsWindowVisible(wintypes.HWND(hi)) or user32.IsIconic(wintypes.HWND(hi)):
+                    return True
+                p = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(wintypes.HWND(hi), byref(p))
+                if int(p.value or 0) == target_pid:
+                    seen.add(hi)
+                    found.append(hi)
+            except Exception:
+                pass
+            return len(found) < 6
+
+        user32.EnumWindows(EnumWindowsProc(_cb), 0)
+    except Exception:
+        pass
+    return found
+
+
 def _read_uia_participant_elements_for_hwnd(
     hwnd: int,
     *,
     max_items_per_type: int = 120,
 ) -> List[Tuple[int, str]]:
-    """Read accessible ListItem/TreeItem/Group/Text names from `hwnd` via pure-ctypes IUIAutomation."""
+    """Read accessible participant & active-speaker UIA names from `hwnd` via pure-ctypes IUIAutomation."""
     if not hwnd or hwnd <= 0 or user32 is None or ole32 is None or oleaut32 is None:
         return []
     try:
         if not user32.IsWindow(wintypes.HWND(hwnd)):
             return []
-        # Skip minimized windows (0ms overhead; tracker retains previously seen participants)
+        # Skip minimized windows (0ms overhead; tracker checks sibling PID windows & retains seen participants)
         if user32.IsIconic(wintypes.HWND(hwnd)):
             return []
     except Exception:
@@ -400,6 +453,9 @@ def _read_uia_participant_elements_for_hwnd(
                     _UIA_GROUP_CONTROL_TYPE_ID,
                     _UIA_TEXT_CONTROL_TYPE_ID,
                     _UIA_TREEITEM_CONTROL_TYPE_ID,
+                    _UIA_BUTTON_CONTROL_TYPE_ID,
+                    _UIA_DATAITEM_CONTROL_TYPE_ID,
+                    _UIA_CUSTOM_CONTROL_TYPE_ID,
                 ):
                     var = _Variant()
                     var.vt = _VT_I4
@@ -485,17 +541,31 @@ class LiveParticipantTracker:
         self,
         hwnd_provider: Callable[[], int],
         *,
+        pid_provider: Optional[Callable[[], int]] = None,
+        platform_provider: Optional[Callable[[], str]] = None,
+        elapsed_sec_provider: Optional[Callable[[], float]] = None,
+        is_paused_provider: Optional[Callable[[], bool]] = None,
         platform_hint: str = "",
         local_user_name: str = "",
         local_user_email: str = "",
-        poll_interval: float = 2.0,
+        local_user_emails: Optional[Sequence[str]] = None,
+        poll_interval: float = 1.0,
         uia_reader: Optional[Callable[[int], List[Tuple[int, str]]]] = None,
     ) -> None:
         self._hwnd_provider = hwnd_provider
+        self._pid_provider = pid_provider
+        self._platform_provider = platform_provider
+        self._elapsed_sec_provider = elapsed_sec_provider
+        self._is_paused_provider = is_paused_provider
         self._platform_hint = str(platform_hint or "")
         self._local_user_name = str(local_user_name or "")
-        self._local_user_email = str(local_user_email or "")
-        self._poll_interval = max(0.5, float(poll_interval or 2.0))
+        all_em = [str(e or "").strip().lower() for e in (local_user_emails or []) if str(e or "").strip()]
+        if local_user_email and str(local_user_email).strip().lower() not in all_em:
+            all_em.insert(0, str(local_user_email).strip().lower())
+        self._local_user_email = all_em[0] if all_em else ""
+        self._local_user_emails = all_em
+        self._poll_interval = max(0.5, float(poll_interval or 1.0))
+        self._custom_uia_reader = uia_reader is not None
         self._uia_reader = uia_reader or _read_uia_participant_elements_for_hwnd
 
         self._lock = threading.Lock()
@@ -504,6 +574,7 @@ class LiveParticipantTracker:
         self._start_mono: float = 0.0
         self._participants: List[str] = []
         self._timeline: List[Dict[str, Any]] = []
+        self._participant_events: Dict[str, Dict[str, Any]] = {}
         self._polls_completed: int = 0
 
     def start(self) -> None:
@@ -534,33 +605,87 @@ class LiveParticipantTracker:
         with self._lock:
             return list(self._participants), [dict(item) for item in self._timeline]
 
+    def get_participant_events(self) -> List[Dict[str, Any]]:
+        """Return structured join/leave/presence telemetry per observed participant."""
+        with self._lock:
+            return [
+                {
+                    "name": ev["name"],
+                    "first_seen_sec": ev["first_seen_sec"],
+                    "last_seen_sec": ev["last_seen_sec"],
+                    "polls_seen": ev["polls_seen"],
+                    "intervals": [list(iv) for iv in ev.get("intervals") or []],
+                    "source": "uia_live",
+                }
+                for ev in self._participant_events.values()
+            ]
+
     def poll_once(self, *, elapsed_sec: Optional[float] = None) -> Tuple[List[str], Optional[str]]:
         """Execute a single read-only poll cycle (exposed cleanly for deterministic unit tests)."""
+        if self._is_paused_provider is not None:
+            try:
+                if bool(self._is_paused_provider()):
+                    return [], None
+            except Exception:
+                pass
         hwnd = 0
         try:
             hwnd = int(self._hwnd_provider() or 0)
         except Exception:
             hwnd = 0
-        if hwnd <= 0:
+        pid = 0
+        if self._pid_provider is not None:
+            try:
+                pid = int(self._pid_provider() or 0)
+            except Exception:
+                pid = 0
+        if hwnd <= 0 and pid <= 0:
             return [], None
 
-        raw_elements = self._uia_reader(hwnd)
+        if self._custom_uia_reader:
+            raw_elements = self._uia_reader(hwnd) if hwnd > 0 else []
+        else:
+            target_hwnds = _enumerate_same_pid_visible_hwnds(hwnd, pid=pid)
+            raw_elements = []
+            for th in target_hwnds:
+                raw_elements.extend(self._uia_reader(th))
         if not raw_elements:
             return [], None
 
+        eff_plat = self._platform_hint
+        if self._platform_provider is not None:
+            try:
+                eff_plat = str(self._platform_provider() or eff_plat)
+            except Exception:
+                pass
+
         found_parts, active_spk = extract_participants_and_active_speaker(
             raw_elements,
-            platform_hint=self._platform_hint,
+            platform_hint=eff_plat,
             local_user_name=self._local_user_name,
             local_user_email=self._local_user_email,
         )
+        # Filter against any additional local user emails (multi-account safety)
+        if len(self._local_user_emails) > 1:
+            from voxlocal.engine.speaker_intelligence import is_local_user_name
+            found_parts = [
+                p for p in found_parts
+                if not any(is_local_user_name(p, self._local_user_name, em) for em in self._local_user_emails)
+            ]
+            if active_spk and any(is_local_user_name(active_spk, self._local_user_name, em) for em in self._local_user_emails):
+                active_spk = None
 
-        now_sec = (
-            float(elapsed_sec)
-            if elapsed_sec is not None
-            else max(0.0, time.monotonic() - (self._start_mono or time.monotonic()))
-        )
-        half_step = min(1.0, self._poll_interval * 0.5)
+        if elapsed_sec is not None:
+            now_sec = float(elapsed_sec)
+        elif self._elapsed_sec_provider is not None:
+            try:
+                now_sec = max(0.0, float(self._elapsed_sec_provider()))
+            except Exception:
+                now_sec = max(0.0, time.monotonic() - (self._start_mono or time.monotonic()))
+        else:
+            now_sec = max(0.0, time.monotonic() - (self._start_mono or time.monotonic()))
+
+        half_step = min(0.75, self._poll_interval * 0.5)
         iv_start = round(max(0.0, now_sec - half_step), 2)
         iv_end = round(now_sec + half_step, 2)
 
@@ -568,6 +693,27 @@ class LiveParticipantTracker:
             self._polls_completed += 1
             if found_parts:
                 self._participants = deduplicate_participant_names(self._participants + found_parts)
+                for p in found_parts:
+                    pk = normalize_person_key(p)
+                    ev = self._participant_events.get(pk)
+                    if ev is None:
+                        self._participant_events[pk] = {
+                            "name": p,
+                            "first_seen_sec": round(now_sec, 2),
+                            "last_seen_sec": round(now_sec, 2),
+                            "polls_seen": 1,
+                            "intervals": [[round(now_sec, 2), round(now_sec, 2)]],
+                        }
+                    else:
+                        if len(p) > len(ev["name"]):
+                            ev["name"] = p
+                        ev["last_seen_sec"] = round(now_sec, 2)
+                        ev["polls_seen"] = int(ev["polls_seen"]) + 1
+                        ivs = ev["intervals"]
+                        if ivs and (now_sec - float(ivs[-1][1])) <= max(12.0, self._poll_interval * 6.0):
+                            ivs[-1][1] = round(now_sec, 2)
+                        else:
+                            ivs.append([round(now_sec, 2), round(now_sec, 2)])
             if active_spk:
                 if (
                     self._timeline

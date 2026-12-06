@@ -49,23 +49,28 @@ def _title_similarity(title_a: str, title_b: str) -> float:
     return max(jaccard, containment * 0.85)
 
 
-def _parse_meeting_dt(raw: Any) -> Optional[datetime]:
+def _parse_meeting_dt(raw: Any, utc_offset_min: Optional[int] = None) -> Optional[datetime]:
     if isinstance(raw, datetime):
         return raw if raw.tzinfo is not None else raw.replace(tzinfo=datetime.now().astimezone().tzinfo or timezone.utc)
     s = str(raw or "").strip()
     if not s:
         return None
+    fallback_tz = (
+        timezone(timedelta(minutes=int(utc_offset_min)))
+        if utc_offset_min is not None
+        else (datetime.now().astimezone().tzinfo or timezone.utc)
+    )
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo or timezone.utc)
+            dt = dt.replace(tzinfo=fallback_tz)
         return dt
     except Exception:
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
             dt = datetime.strptime(s[:len(fmt) + 2].strip(), fmt)
-            return dt.replace(tzinfo=datetime.now().astimezone().tzinfo or timezone.utc)
+            return dt.replace(tzinfo=fallback_tz)
         except Exception:
             continue
     return None
@@ -101,12 +106,18 @@ def _build_recording_info(
     open_actions_count: int = 0,
 ) -> Dict[str, Any]:
     summary_raw = str(m_row.get("brief_summary") or m_row.get("summary") or "").strip()
-    transcript_raw = str(m_row.get("transcript") or m_row.get("raw_transcript") or "").strip()
+    transcript_raw = str(
+        m_row.get("cleaned_transcript")
+        or m_row.get("full_transcript")
+        or m_row.get("transcript")
+        or m_row.get("raw_transcript")
+        or ""
+    ).strip()
     return {
         "meeting_id": int(m_row["id"]),
         "title": str(m_row.get("title") or "Untitled Meeting").strip(),
         "status": str(m_row.get("status") or "completed").strip().lower(),
-        "created_at": str(m_row.get("created_at") or m_row.get("started_at") or ""),
+        "created_at": str(m_row.get("recording_started_at") or m_row.get("created_at") or m_row.get("started_at") or ""),
         "duration_sec": float(m_row.get("duration_sec") or 0.0),
         "platform": str(m_row.get("source_platform") or m_row.get("platform") or "").strip(),
         "has_summary": bool(summary_raw),
@@ -168,7 +179,10 @@ def match_calendar_events_to_recordings(
         cid = str(row.get("calendar_event_id") or "").strip()
         if cid and cid not in by_cal_id:
             by_cal_id[cid] = row
-        dt = _parse_meeting_dt(row.get("started_at") or row.get("created_at"))
+        dt = _parse_meeting_dt(
+            row.get("recording_started_at") or row.get("created_at") or row.get("started_at"),
+            utc_offset_min=row.get("utc_offset_min"),
+        )
         jnorm = normalize_meeting_join_id(str(row.get("calendar_join_url") or ""))
         parsed_records.append((row, dt, jnorm))
 
@@ -301,3 +315,88 @@ def find_series_history_for_event(
         )
         for row in top_rows
     ]
+
+
+def find_matching_calendar_event_for_meeting(
+    meeting: Dict[str, Any],
+    db: Any,
+    *,
+    user_id: str = "default",
+) -> Optional[Dict[str, Any]]:
+    """
+    Find the best matching `calendar_events` row for a recorded meeting (exact ID, normalized join URL,
+    or scheduled time-window + title overlap). Enables retroactive Scheduled Start vs Recording Start
+    distinction even for calls recorded before ICS/calendar sync!
+    """
+    if not isinstance(meeting, dict) or db is None or not hasattr(db, "list_calendar_events"):
+        return None
+    rec_dt = _parse_meeting_dt(
+        meeting.get("recording_started_at") or meeting.get("created_at") or meeting.get("started_at"),
+        utc_offset_min=meeting.get("utc_offset_min"),
+    )
+    if rec_dt is None:
+        return None
+    rec_utc = rec_dt.astimezone(timezone.utc)
+    # Use a wide +/-24h SQL text fetch window so events stored with any UTC offset (+05:30, -08:00, Z)
+    # are never excluded by SQLite lexicographic string comparison; exact UTC window is enforced below.
+    win_start = (rec_utc - timedelta(hours=24)).isoformat()
+    win_end = (rec_utc + timedelta(hours=24)).isoformat()
+    try:
+        events = db.list_calendar_events(
+            user_id=str(meeting.get("user_id") or user_id or "default"),
+            start_iso=win_start,
+            end_iso=win_end,
+            include_cancelled=False,
+        ) or []
+    except Exception:
+        return None
+    if not events:
+        return None
+
+    m_cal_id = str(meeting.get("calendar_event_id") or "").strip()
+    m_join = normalize_meeting_join_id(str(meeting.get("calendar_join_url") or ""))
+    m_title = str(meeting.get("title") or "").strip()
+    rec_ts = rec_utc.timestamp()
+
+    # Pass 1: Exact calendar_event_id
+    if m_cal_id:
+        for ev in events:
+            if str(ev.get("id") or "") == m_cal_id or m_cal_id in (ev.get("source_event_ids") or []):
+                return ev
+
+    # Pass 2: Normalized join URL within +/- 2h
+    if m_join:
+        best_ev, best_delta = None, 7201.0
+        for ev in events:
+            if ev.get("is_all_day"):
+                continue
+            if normalize_meeting_join_id(str(ev.get("join_url") or "")) != m_join:
+                continue
+            ev_st = _parse_meeting_dt(ev.get("start_time"))
+            if ev_st is None:
+                continue
+            delta = abs(rec_ts - ev_st.astimezone(timezone.utc).timestamp())
+            if delta < best_delta:
+                best_delta = delta
+                best_ev = ev
+        if best_ev is not None:
+            return best_ev
+
+    # Pass 3: Scheduled window [start - 30m, end + 30m] + title token overlap
+    best_ev, best_score = None, 0.0
+    for ev in events:
+        if ev.get("is_all_day"):
+            continue
+        ev_st = _parse_meeting_dt(ev.get("start_time"))
+        ev_et = _parse_meeting_dt(ev.get("end_time"))
+        if ev_st is None or ev_et is None:
+            continue
+        st_ts = ev_st.astimezone(timezone.utc).timestamp()
+        et_ts = ev_et.astimezone(timezone.utc).timestamp()
+        if rec_ts < (st_ts - 1800.0) or rec_ts > (et_ts + 1800.0):
+            continue
+        sim = _title_similarity(m_title, str(ev.get("title") or ""))
+        if sim >= 0.40 and sim > best_score:
+            best_score = sim
+            best_ev = ev
+    return best_ev

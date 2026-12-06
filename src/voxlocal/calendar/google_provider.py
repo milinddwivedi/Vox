@@ -748,17 +748,30 @@ class GoogleCalendarProvider(BaseCalendarProvider):
         )
 
         attendees: List[str] = []
+        attendees_detailed: List[Dict[str, Any]] = []
         resp_status = ""
         for att in item.get("attendees", []):
             a_name = str(att.get("displayName") or "").strip()
             a_email = str(att.get("email") or "").strip()
-            if att.get("self") is True:
-                rs = str(att.get("responseStatus") or "").strip().lower()
-                resp_status = "not_responded" if rs == "needsaction" else rs
-            if a_name:
-                attendees.append(f"{a_name} ({a_email})" if (a_email and a_name != a_email) else a_name)
-            elif a_email:
-                attendees.append(a_email)
+            rs_raw = str(att.get("responseStatus") or "").strip().lower()
+            rs_norm = "not_responded" if rs_raw == "needsaction" else rs_raw
+            is_res = bool(att.get("resource", False))
+            is_self = bool(att.get("self", False))
+            if is_self:
+                resp_status = rs_norm
+            disp = f"{a_name} ({a_email})" if (a_name and a_email and a_name != a_email) else (a_name or a_email)
+            if disp:
+                attendees_detailed.append({
+                    "name": a_name,
+                    "email": a_email,
+                    "display": disp,
+                    "response": rs_norm,
+                    "role": "optional" if att.get("optional") else "required",
+                    "is_resource": is_res,
+                    "is_self": is_self,
+                })
+                if not is_res and rs_norm != "declined":
+                    attendees.append(disp)
 
         join_url: Optional[str] = None
         platform = "generic"
@@ -814,6 +827,7 @@ class GoogleCalendarProvider(BaseCalendarProvider):
             conference_id=conf_id,
             response_status=resp_status,
             show_as=show_as,
+            attendees_detailed=attendees_detailed,
         )
         return meeting, False, m_id
 

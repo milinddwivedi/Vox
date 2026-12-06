@@ -3564,10 +3564,25 @@ class NotetakerPage(QWidget):
             )
 
             m_obj = self.controller.db.get_meeting(meeting_id) or {}
+            local_uname = (
+                self.controller._resolve_local_user_name()
+                if hasattr(self.controller, "_resolve_local_user_name")
+                else ""
+            )
+            local_uemails = (
+                self.controller._resolve_local_user_emails()
+                if hasattr(self.controller, "_resolve_local_user_emails")
+                else []
+            )
+            raw_atts_cal = m_obj.get("calendar_attendees_json") or m_obj.get("calendar_attendees") or ""
+            if isinstance(raw_atts_cal, str) and raw_atts_cal.strip() in ("", "[]"):
+                raw_atts_cal = m_obj.get("calendar_attendees") or ""
             cal_names, _ = parse_calendar_participant_roster(
                 organizer=str(m_obj.get("calendar_organizer") or ""),
-                attendees=m_obj.get("calendar_attendees") or "",
+                attendees=raw_atts_cal,
                 meeting_title=str(m_obj.get("title") or ""),
+                local_user_name=local_uname,
+                local_user_email=local_uemails[0] if local_uemails else "",
             )
             live_names: List[str] = []
             try:

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import re
 import wave
+from datetime import datetime, timedelta, timezone
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -313,6 +315,194 @@ def mark_uncertain_segments(
     return ordered
 
 
+_MIDSTREAM_OPENING_RE = re.compile(
+    r"\b(?:"
+    r"i\s+have\s+to\s+go|got\s+to\s+(?:go|hop|run)|gotta\s+(?:go|hop|run)|"
+    r"thanks?,?\s+[A-Z][a-z]+[\.,!]?\s*(?:take\s+care|bye)|"
+    r"bye[\s\-]+bye|please\s+reach\s+out\s+to\s+me|"
+    r"as\s+i\s+was\s+saying|picking\s+up\s+(?:where|from)|"
+    r"where\s+were\s+we|sorry\s+(?:i'?m|we'?re)\s+late|"
+    r"already\s+(?:started|in\s+progress)|last\s+second\s+thing"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_iso_to_utc(raw: Any, utc_offset_min: Optional[int] = None) -> Optional[datetime]:
+    """Parse an ISO-8601 or SQLite 'YYYY-MM-DD HH:MM:SS' timestamp cleanly to UTC."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s.replace(" ", "T", 1))
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc)
+        if utc_offset_min is not None:
+            tz = timezone(timedelta(minutes=int(utc_offset_min)))
+            return dt.replace(tzinfo=tz).astimezone(timezone.utc)
+        return dt.astimezone().astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _fmt_gap_human(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m {rem}s" if rem >= 10 else f"{mins} min"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins}m" if mins else f"{hrs}h"
+
+
+def _fmt_dur_hms(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def compute_recording_coverage(
+    *,
+    scheduled_start_at: str = "",
+    scheduled_end_at: str = "",
+    meeting_detected_at: str = "",
+    recording_started_at: str = "",
+    recording_ended_at: str = "",
+    created_at: str = "",
+    ended_at: str = "",
+    duration_sec: float = 0.0,
+    paused_sec: float = 0.0,
+    utc_offset_min: Optional[int] = None,
+    segments: Optional[List[Dict[str, Any]]] = None,
+    transcript_status: str = "completed",
+) -> Dict[str, Any]:
+    """
+    Deterministically distinguish Scheduled/Detected Meeting Start from Actual Recording Start
+    and compute honest Recording Coverage metadata (NEVER fabricating unrecorded speech).
+    """
+    sched_start = _parse_iso_to_utc(scheduled_start_at, utc_offset_min)
+    sched_end = _parse_iso_to_utc(scheduled_end_at, utc_offset_min)
+    det_start = _parse_iso_to_utc(meeting_detected_at, utc_offset_min)
+    rec_start = _parse_iso_to_utc(recording_started_at, utc_offset_min) or _parse_iso_to_utc(created_at, utc_offset_min)
+    rec_end = _parse_iso_to_utc(recording_ended_at, utc_offset_min) or _parse_iso_to_utc(ended_at, utc_offset_min)
+    if rec_end is None and rec_start is not None and duration_sec > 0:
+        rec_end = rec_start + timedelta(seconds=float(duration_sec) + max(0.0, float(paused_sec)))
+
+    rec_dur = max(0.0, float(duration_sec or 0.0))
+    p_sec = max(0.0, float(paused_sec or 0.0))
+
+    # Late-start delta: prefer scheduled calendar start when valid and within reasonable ±2h window,
+    # otherwise fall back to call-detector first-seen timestamp.
+    late_start_sec = 0.0
+    late_basis = ""
+    if sched_start is not None and rec_start is not None:
+        delta = (rec_start - sched_start).total_seconds()
+        if 45.0 <= delta <= 7200.0:
+            late_start_sec = round(delta, 1)
+            late_basis = "scheduled_meeting_start"
+    if late_start_sec <= 0.0 and det_start is not None and rec_start is not None:
+        delta = (rec_start - det_start).total_seconds()
+        if 45.0 <= delta <= 7200.0:
+            late_start_sec = round(delta, 1)
+            late_basis = "call_detected_start"
+
+    early_stop_sec = 0.0
+    if sched_end is not None and rec_end is not None:
+        delta_end = (sched_end - rec_end).total_seconds()
+        if 120.0 <= delta_end <= 7200.0:
+            early_stop_sec = round(delta_end, 1)
+
+    expected_sec = 0.0
+    coverage_pct: Optional[float] = None
+    if sched_start is not None and sched_end is not None and sched_end > sched_start:
+        expected_sec = round((sched_end - sched_start).total_seconds(), 1)
+        if expected_sec > 0 and rec_dur > 0:
+            coverage_pct = round(min(100.0, (rec_dur / expected_sec) * 100.0), 1)
+
+    # Midstream opening heuristic on the first 3 recorded segments (<= 45s)
+    midstream_opening = False
+    opening_cue = ""
+    if segments:
+        early_segs = [s for s in segments[:4] if float(s.get("start_time") or 0.0) <= 45.0]
+        early_txt = " ".join(str(s.get("text") or "").strip() for s in early_segs)
+        m_cue = _MIDSTREAM_OPENING_RE.search(early_txt)
+        if m_cue:
+            midstream_opening = True
+            opening_cue = m_cue.group(0).strip()
+
+    is_partial = False
+    status = "full"
+    notes: List[str] = []
+    dur_str = _fmt_dur_hms(rec_dur) if rec_dur > 0 else ""
+
+    if str(transcript_status or "").lower() in ("incomplete", "finalization_failed"):
+        status = "interrupted"
+        is_partial = True
+        notes.append("Recording or transcription ended before full completion.")
+
+    if late_start_sec >= 60.0:
+        is_partial = True
+        if status == "full":
+            status = "late_start"
+        ref_lbl = "scheduled meeting start" if late_basis == "scheduled_meeting_start" else "call detection"
+        notes.append(
+            f"Recording started {_fmt_gap_human(late_start_sec)} after the {ref_lbl}."
+        )
+    elif midstream_opening:
+        is_partial = True
+        if status == "full":
+            status = "midstream_detected"
+        notes.append(
+            "Opening dialogue suggests the meeting was already underway when recording began."
+        )
+
+    if p_sec >= 30.0:
+        is_partial = True
+        if status == "full":
+            status = "partial_paused"
+        notes.append(f"Recording was paused for {_fmt_gap_human(p_sec)}.")
+
+    if early_stop_sec >= 300.0 and coverage_pct is not None and coverage_pct < 85.0:
+        is_partial = True
+        if status == "full":
+            status = "partial_early_stop"
+        notes.append(f"Recording ended {_fmt_gap_human(early_stop_sec)} before the scheduled end time.")
+
+    if is_partial:
+        tail = (
+            f"This summary covers only the recorded {dur_str} portion; discussion outside the recorded window was not captured."
+            if dur_str
+            else "This summary covers only the recorded portion; discussion outside the recorded window was not captured."
+        )
+        coverage_note = " ".join(notes + [tail])
+    else:
+        coverage_note = ""
+
+    return {
+        "basis": late_basis or ("midstream_cue" if midstream_opening else ("scheduled_window" if expected_sec > 0 else "recording_only")),
+        "scheduled_start_at": scheduled_start_at or "",
+        "scheduled_end_at": scheduled_end_at or "",
+        "meeting_detected_at": meeting_detected_at or "",
+        "recording_started_at": recording_started_at or created_at or "",
+        "recording_ended_at": recording_ended_at or ended_at or "",
+        "recorded_duration_sec": round(rec_dur, 2),
+        "expected_meeting_sec": expected_sec,
+        "late_start_sec": late_start_sec,
+        "early_stop_sec": early_stop_sec,
+        "paused_sec": round(p_sec, 2),
+        "coverage_pct": coverage_pct,
+        "midstream_opening_detected": midstream_opening,
+        "midstream_opening_cue": opening_cue,
+        "is_partial_capture": is_partial,
+        "coverage_status": status,
+        "coverage_note": coverage_note,
+    }
+
+
 def build_completeness_report(
     *,
     meeting_id: Optional[int],
@@ -329,6 +519,15 @@ def build_completeness_report(
     backend_used: str = "",
     hardware_tier: str = "",
     finalization_duration_sec: float = 0.0,
+    scheduled_start_at: str = "",
+    scheduled_end_at: str = "",
+    meeting_detected_at: str = "",
+    recording_started_at: str = "",
+    recording_ended_at: str = "",
+    created_at: str = "",
+    ended_at: str = "",
+    paused_sec: float = 0.0,
+    utc_offset_min: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build complete Phase 3D transcript quality & audio coverage audit."""
     mic_info = inspect_wav_integrity(mic_wav_path)
@@ -467,10 +666,26 @@ def build_completeness_report(
         status = "completed"
         reason = f"100% track sample coverage verified ({total_proc}/{total_cap} samples processed)."
 
+    meeting_coverage = compute_recording_coverage(
+        scheduled_start_at=scheduled_start_at,
+        scheduled_end_at=scheduled_end_at,
+        meeting_detected_at=meeting_detected_at,
+        recording_started_at=recording_started_at,
+        recording_ended_at=recording_ended_at,
+        created_at=created_at,
+        ended_at=ended_at,
+        duration_sec=total_duration_sec,
+        paused_sec=paused_sec,
+        utc_offset_min=utc_offset_min,
+        segments=annotated_segments,
+        transcript_status=status,
+    )
+
     return {
         "meeting_id": meeting_id,
         "transcript_status": status,
         "status_reason": reason,
+        "meeting_coverage": meeting_coverage,
         "total_duration_sec": round(total_duration_sec, 3),
         "total_samples_captured": int(total_cap),
         "total_samples_processed": int(total_proc),

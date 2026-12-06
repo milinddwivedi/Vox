@@ -108,6 +108,7 @@ class CalendarMeeting:
     conference_id: str = ""
     response_status: str = ""  # accepted | tentative | declined | not_responded | organizer | ""
     show_as: str = ""          # busy | tentative | free | oof | working_elsewhere | ""
+    attendees_detailed: List[Dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.source_event_ids and self.id:
@@ -377,6 +378,7 @@ class CalendarMeeting:
             "location": self.location,
             "join_url": self.join_url,
             "attendees": list(self.attendees),
+            "attendees_detailed": list(self.attendees_detailed),
             "organizer": self.organizer,
             "is_online": self.is_online,
             "is_cancelled": self.is_cancelled,
@@ -439,6 +441,7 @@ class CalendarMeeting:
             conference_id=str(data.get("conference_id") or ""),
             response_status=str(data.get("response_status") or ""),
             show_as=str(data.get("show_as") or ""),
+            attendees_detailed=list(data.get("attendees_detailed") or []),
         )
 
 

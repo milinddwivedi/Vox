@@ -1114,13 +1114,16 @@ def is_hallucination(
     if len(words) >= 16 and len(set(words)) <= 3:
         return True
 
-    # Repetition loop: repeated phrases / sentences (e.g. hallucination loops)
+    # Repetition loop: repeated phrases / sentences (e.g. hallucination loops).
+    # Protect short natural conversational stutters (e.g. 2-word self-repair like "I mean I mean okay sure")
+    # by requiring either 3 consecutive repeats, >= 3-word phrase loops, or >= 60% coverage for 2-word repeats.
     for n in range(2, 25):
         for i in range(len(words) - 2 * n + 1):
             chunk1 = words[i : i + n]
             chunk2 = words[i + n : i + 2 * n]
             if chunk1 == chunk2:
-                if (2 * n) / len(words) >= 0.40:
+                cov = (2 * n) / len(words)
+                if (n >= 3 and cov >= 0.40) or (n == 2 and cov >= 0.60 and len(words) >= 6):
                     return True
                 if (i + 3 * n) <= len(words):
                     chunk3 = words[i + 2 * n : i + 3 * n]

@@ -760,15 +760,31 @@ def parse_ics_events(
                 if p_orig is not None:
                     ex_wall.add(_wall_key(p_orig, p_is_date))
         elif prop_name == "ORGANIZER":
-            org = params.get("CN") or raw_val.replace("mailto:", "").replace("MAILTO:", "")
-            cur["organizer"] = _unescape_ics_text(org)
+            raw_addr = raw_val.replace("mailto:", "").replace("MAILTO:", "").strip()
+            cn = _unescape_ics_text(params.get("CN") or "").strip()
+            if cn and raw_addr and "@" in raw_addr and cn.lower() != raw_addr.lower():
+                cur["organizer"] = f"{cn} ({raw_addr})"
+            else:
+                cur["organizer"] = cn or _unescape_ics_text(raw_addr)
         elif prop_name == "ATTENDEE":
             raw_addr = raw_val.replace("mailto:", "").replace("MAILTO:", "").strip()
-            att = params.get("CN") or raw_addr
-            att_clean = _unescape_ics_text(att)
-            if att_clean and att_clean not in attendees:
-                attendees.append(att_clean)
+            cn = _unescape_ics_text(params.get("CN") or "").strip()
             partstat = (params.get("PARTSTAT") or "").strip().upper()
+            cutype = (params.get("CUTYPE") or "").strip().upper()
+            is_res = cutype in ("ROOM", "RESOURCE")
+            disp = f"{cn} ({raw_addr})" if (cn and raw_addr and "@" in raw_addr and cn.lower() != raw_addr.lower()) else (cn or _unescape_ics_text(raw_addr))
+            if disp:
+                cur.setdefault("attendees_detailed", []).append({
+                    "name": cn,
+                    "email": raw_addr if "@" in raw_addr else "",
+                    "display": disp,
+                    "response": partstat.lower(),
+                    "role": (params.get("ROLE") or "").strip().lower(),
+                    "is_resource": is_res,
+                    "is_self": False,
+                })
+                if not is_res and partstat != "DECLINED" and disp not in attendees:
+                    attendees.append(disp)
             if partstat:
                 cur.setdefault("attendee_partstats", []).append((raw_addr.lower(), partstat))
 
@@ -888,6 +904,7 @@ def parse_ics_events(
                     timezone_name=str(ev.get("tzid") or "UTC"),
                     response_status=resp_status,
                     show_as=show_as,
+                    attendees_detailed=list(ev.get("attendees_detailed") or []),
                 )
             )
 

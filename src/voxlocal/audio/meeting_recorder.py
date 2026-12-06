@@ -20,6 +20,7 @@ import time
 import wave
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
@@ -63,6 +64,10 @@ class MeetingRecordingResult:
     loopback_device_name: str
     capture_mode: str
     audio_health: Dict[str, Any] = field(default_factory=dict)
+    started_at_utc: str = ""
+    ended_at_utc: str = ""
+    paused_sec: float = 0.0
+    pause_intervals: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class AudioInputMonitor:
@@ -449,6 +454,11 @@ class MeetingRecorder:
 
         self._elapsed = 0.0
         self._resume_ts = 0.0
+        self._started_at_utc: str = ""
+        self._ended_at_utc: str = ""
+        self._pause_started_ts: float = 0.0
+        self._paused_sec: float = 0.0
+        self._pause_intervals: List[Dict[str, Any]] = []
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._teardown_thread: Optional[threading.Thread] = None
@@ -608,6 +618,11 @@ class MeetingRecorder:
                     system_enabled=bool(self._loop_streams),
                 )
                 self._resume_ts = time.perf_counter()
+                self._started_at_utc = datetime.now(timezone.utc).isoformat()
+                self._ended_at_utc = ""
+                self._pause_started_ts = 0.0
+                self._paused_sec = 0.0
+                self._pause_intervals = []
                 self._state = "recording"
                 self._disk_error_reported = False
                 self._thread = threading.Thread(target=self._sync_loop, name="MeetingSync", daemon=True)
@@ -694,6 +709,13 @@ class MeetingRecorder:
             self._drain_locked()
             self._elapsed += time.perf_counter() - self._resume_ts
             self._pad_locked(self._elapsed)
+            self._pause_started_ts = time.perf_counter()
+            self._pause_intervals.append({
+                "at_elapsed_sec": round(float(self._elapsed), 2),
+                "paused_at_utc": datetime.now(timezone.utc).isoformat(),
+                "resumed_at_utc": "",
+                "duration_sec": 0.0,
+            })
             self._state = "paused"
             return True
 
@@ -705,7 +727,15 @@ class MeetingRecorder:
                 self._mic_q.clear()
                 for q in self._sys_q.values():
                     q.clear()
-            self._resume_ts = time.perf_counter()
+            now_pc = time.perf_counter()
+            if self._pause_started_ts > 0.0:
+                p_dur = max(0.0, now_pc - self._pause_started_ts)
+                self._paused_sec += p_dur
+                if self._pause_intervals and not self._pause_intervals[-1].get("resumed_at_utc"):
+                    self._pause_intervals[-1]["resumed_at_utc"] = datetime.now(timezone.utc).isoformat()
+                    self._pause_intervals[-1]["duration_sec"] = round(float(p_dur), 2)
+                self._pause_started_ts = 0.0
+            self._resume_ts = now_pc
             self._state = "recording"
             return True
 
@@ -713,8 +743,17 @@ class MeetingRecorder:
         with self._lock:
             if self._state == "idle":
                 return None
+            now_pc = time.perf_counter()
             if self._state == "recording":
-                self._elapsed += time.perf_counter() - self._resume_ts
+                self._elapsed += now_pc - self._resume_ts
+            elif self._state == "paused" and self._pause_started_ts > 0.0:
+                p_dur = max(0.0, now_pc - self._pause_started_ts)
+                self._paused_sec += p_dur
+                if self._pause_intervals and not self._pause_intervals[-1].get("resumed_at_utc"):
+                    self._pause_intervals[-1]["resumed_at_utc"] = datetime.now(timezone.utc).isoformat()
+                    self._pause_intervals[-1]["duration_sec"] = round(float(p_dur), 2)
+                self._pause_started_ts = 0.0
+            self._ended_at_utc = datetime.now(timezone.utc).isoformat()
             self._state = "idle"
             self._stop_evt.set()
         if self._thread:
@@ -767,6 +806,10 @@ class MeetingRecorder:
         health_snap["elapsed_sec"] = round(float(duration), 3)
         health_snap["capture_mode"] = self._mode
         health_snap["meeting_mic_muted_sec"] = round(float(self._meeting_mic_muted_sec), 2)
+        health_snap["started_at_utc"] = self._started_at_utc
+        health_snap["ended_at_utc"] = self._ended_at_utc
+        health_snap["paused_sec"] = round(float(self._paused_sec), 2)
+        health_snap["pause_intervals"] = list(self._pause_intervals)
         health_snap["wav_sizes_bytes"] = {
             "mic": mic_path.stat().st_size if (mic_path and mic_path.exists()) else 0,
             "system": sys_path.stat().st_size if (sys_path and sys_path.exists()) else 0,
@@ -794,6 +837,10 @@ class MeetingRecorder:
             loopback_device_name=", ".join(loop_names[:3]),
             capture_mode=self._mode,
             audio_health=health_snap,
+            started_at_utc=self._started_at_utc,
+            ended_at_utc=self._ended_at_utc,
+            paused_sec=round(float(self._paused_sec), 2),
+            pause_intervals=list(self._pause_intervals),
         )
         logger.info("Meeting saved: %s (%.1fs)", mixed_path, duration)
         return res

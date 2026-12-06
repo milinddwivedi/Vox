@@ -64,12 +64,16 @@ _PROVISIONAL_DECISION_RE = re.compile(
     r"subject\s+to|pending\s+validation|pending\s+confirmation|pending\s+approval|"
     r"until\s+.+\s+is\s+confirmed|before\s+changing\s+anything|draft|"
     r"thinking\s+(?:of|about)|considering|explore|exploring|option(?:s)?\s+(?:is|are|would|to)|"
-    r"could\s+we|maybe\s+we|might\s+(?:be|want|need|switch|use|try)|"
+    r"could\s+we|maybe\s+we|might\s+(?:be|want|need|switch|use|try|work)|"
     r"check\s+with|discuss\s+(?:this\s+)?with|get\s+back\s+(?:to\s+you|on\s+that)|"
     r"depends\s+on|if\s+we\s+decide|whether\s+to|look\s+into|looking\s+into|"
     r"evaluate|evaluating|see\s+if\s+(?:we\s+can|it\s+is|that\s+works)|"
     r"check\s+if\s+(?:we\s+can|it\s+is|that)|not\s+(?:yet\s+)?final(?:ized)?|"
-    r"still\s+open|to\s+be\s+decided|yet\s+to\s+decide|we\s+could\s+(?:try|switch|use|explore))\b",
+    r"still\s+open|to\s+be\s+decided|yet\s+to\s+decide|we\s+could\s+(?:try|switch|use|explore|split)|"
+    r"possible\s+alternative|advise\s+against|not\s+recommended|recommend(?:ed|ing|ation)?|"
+    r"talk\s+(?:with|to)\s+(?:the\s+)?(?:team|them|management|leadership|internally)|"
+    r"i\s+think\s+we\s+can|revisit|come\s+back\s+to\s+you|confirm\s+(?:if|whether)|"
+    r"workable|suggestion|suggested)\b",
     re.IGNORECASE,
 )
 
@@ -100,18 +104,27 @@ _CONDITIONAL_ACTION_RE = re.compile(
 
 _UNDER_INVESTIGATION_RISK_RE = re.compile(
     r"\b(?:investigate|check\s+(?:if|whether)|see\s+if|explore\s+(?:if|whether)|"
-    r"verify\s+(?:if|whether)|confirm\s+(?:if|whether)|not\s+sure\s+(?:if|whether)|"
+    r"verify\s+(?:if|whether)|confirm\s+(?:if|whether)|not\s+sure\s+(?:if|whether|how|what)|"
     r"need(?:s)?\s+to\s+(?:check|verify|investigate|confirm)|under\s+investigation|"
-    r"needs?\s+investigation|to\s+be\s+checked|unclear\s+(?:if|whether))\b",
+    r"needs?\s+investigation|to\s+be\s+checked|unclear\s+(?:if|whether|how|what|who|when|why)|"
+    r"unsure\s+(?:if|whether|how|what)|unknown\s+(?:if|whether|how|what)|need(?:s)?\s+clarity\s+on)\b",
     re.IGNORECASE,
 )
 
 _SYSTEM_CONSTRAINT_RE = re.compile(
-    r"\b(?:cannot|can'?t|does\s+not\s+support|doesn'?t\s+support|not\s+supported|"
+    r"\b(?:cannot|can'?t|does\s+not\s+(?:support|allow)|doesn'?t\s+(?:support|allow)|not\s+supported|"
+    r"won'?t\s+allow|will\s+not\s+allow|prevents?|disallows?|duplicate|cannot\s+repeat|"
     r"character\s+limit|max(?:imum)?\s+(?:length|characters)|fixed\s+format|"
-    r"auto[- ]?generated|not\s+editable|read[- ]?only|hardcoded|"
+    r"auto[- ]?generated|not\s+editable|read[- ]?only|hardcoded|restrict(?:s|ed|ion)?|"
     r"system\s+limitation|platform\s+limitation|technical\s+limitation|"
     r"limitation\s+in|constraint|cannot\s+be\s+(?:changed|edited|modified|duplicated))\b",
+    re.IGNORECASE,
+)
+
+_UNCLEAR_RISK_TO_QUESTION_RE = re.compile(
+    r"^(?:unclear\s+(?:if|whether|how|what|who|when|why)|unsure\s+(?:if|whether|how|what)|"
+    r"not\s+sure\s+(?:if|whether|how|what)|unknown\s+(?:if|whether|how|what)|"
+    r"need(?:s)?\s+clarity\s+on)",
     re.IGNORECASE,
 )
 
@@ -177,11 +190,21 @@ def extract_team_hints(
                 domains.append(pretty)
 
     title_orgs: List[str] = []
-    m_pair = re.search(r"\b([A-Za-z][A-Za-z0-9&]{1,18})\s*(?:x|<>|/|vs\.?|&)\s*([A-Za-z][A-Za-z0-9&]{1,18})\b", str(title or ""), re.IGNORECASE)
+    m_pair = re.search(
+        r"\b([A-Za-z][A-Za-z0-9&]{1,18})\s*(?:x|<>|/|vs\.?|&|[-–—])\s*([A-Za-z][A-Za-z0-9&]{1,18})\b",
+        str(title or ""),
+        re.IGNORECASE,
+    )
     if m_pair:
+        _non_org_words = {
+            "zoom", "teams", "meet", "call", "sync", "meeting", "implementation",
+            "planning", "review", "weekly", "daily", "monthly", "standup", "scrum",
+            "training", "onboarding", "internal", "external", "acct", "mgmt",
+            "cut", "ticket", "article", "coding", "logic", "notes", "session",
+        }
         for grp in (m_pair.group(1), m_pair.group(2)):
             g_clean = grp.strip()
-            if g_clean.lower() not in {"zoom", "teams", "meet", "call", "sync", "meeting", "implementation", "planning", "review"}:
+            if g_clean.lower() not in _non_org_words:
                 pretty = g_clean.upper() if len(g_clean) <= 4 else g_clean.capitalize()
                 if pretty not in title_orgs:
                     title_orgs.append(pretty)
@@ -788,13 +811,19 @@ def _match_segment(
         s_low = s_txt.lower()
         s_sec = float(s.get("start_time") or s.get("start") or 0.0)
         score = 0.0
+        lex_hit = False
         if q_low and len(q_low) >= 8 and q_low in s_low:
             score += 20.0
+            lex_hit = True
         elif q_tokens:
             s_tokens = set(_content_tokens(s_txt))
             overlap = len(q_tokens & s_tokens)
-            score += overlap * 2.5
-        if target_sec is not None:
+            if overlap > 0:
+                score += overlap * 2.5
+                lex_hit = True
+        # Only award timestamp proximity bonus when lexical overlap exists (or query has no content tokens),
+        # preventing ungrounded claims from snapping solely on timestamp proximity.
+        if target_sec is not None and (lex_hit or not q_tokens):
             diff = abs(s_sec - target_sec)
             if diff <= 3.0:
                 score += 6.0
@@ -1055,13 +1084,22 @@ def is_non_substantive_question(text: str, next_texts: Optional[Iterable[str]] =
     ) and not _PENDING_CONFIRMATION_RE.search(s_clean):
         return True
 
-    # If it's a direct turn question clearly answered affirmatively right after (e.g. "Should I standardize NAV to NVY?" -> "Yes, you should...")
+    # If it's a direct turn question clearly answered affirmatively right after
+    # (e.g. "Should I standardize NAV to NVY?" -> "Yes, you should..."), suppress it;
+    # do NOT let bare 1-2 word backchannels ("Yeah", "Okay") suppress real unanswered questions!
     if next_texts:
-        joined_next = " ".join(str(t or "").lower() for t in list(next_texts)[:2])
-        if re.search(r"\b(?:yes|yeah|you should go ahead|correct|confirmed|already done|no need)\b", joined_next):
-            # Only suppress if it doesn't mention an external unresolved gate
-            if not _PENDING_CONFIRMATION_RE.search(s_clean):
-                return True
+        joined_next = " ".join(str(t or "").strip().lower() for t in list(next_texts)[:2]).strip()
+        next_wc = len(joined_next.split())
+        has_explicit_resolution = bool(
+            re.search(
+                r"\b(?:you\s+should\s+go\s+ahead|yes,?\s+(?:we|you)\s+(?:should|can|will|do|are|have)|"
+                r"that'?s\s+confirmed|confirmed|already\s+done|no\s+need|correct,?\s+(?:go\s+ahead|we|it|that))\b",
+                joined_next,
+            )
+        )
+        has_substantive_yes = next_wc >= 4 and bool(re.search(r"^(?:yes|correct|confirmed)\b", joined_next))
+        if (has_explicit_resolution or has_substantive_yes) and not _PENDING_CONFIRMATION_RE.search(s_clean):
+            return True
 
     return False
 
@@ -1276,7 +1314,25 @@ def verify_and_normalize_intelligence(
         if rtype not in ("risk", "blocker"):
             rtype = "blocker" if "block" in cleaned_desc.lower() else "risk"
 
-        # Risk certainty verification (prevent unverified investigations from being labeled confirmed blockers)
+        # Route open questions masquerading as risks/blockers straight into open_questions!
+        if (_UNCLEAR_RISK_TO_QUESTION_RE.match(cleaned_desc) or cleaned_desc.endswith("?")) and not _SYSTEM_CONSTRAINT_RE.search(cleaned_desc):
+            norm_rq_q = " ".join(cleaned_desc.lower().split())
+            if norm_rq_q not in seen_oq:
+                seen_oq.add(norm_rq_q)
+                clean_oqs.append({
+                    "question": cleaned_desc,
+                    "category": "pending_confirmation",
+                    "asked_by": seg_spk,
+                    "context": str(r.get("mitigation") or "").strip() or (f"Raised at {ts_clean}" if ts_clean else ""),
+                    "timestamp_str": ts_clean,
+                    "timestamp_sec": seg_sec,
+                    "evidence_quote": str(r.get("evidence_quote") or seg_txt or "").strip()[:220],
+                    "status": "Pending Confirmation",
+                })
+                report["risk_certainty_adjustments"] += 1
+            continue
+
+        # Risk certainty verification (prevent unverified investigations or system constraints from becoming confirmed blockers)
         raw_cert = str(r.get("certainty") or "").strip().lower()
         risk_probe = f"{cleaned_desc} {ev_r} {seg_txt}"
         if _UNDER_INVESTIGATION_RISK_RE.search(risk_probe):
@@ -1286,6 +1342,13 @@ def verify_and_normalize_intelligence(
                 report["risk_certainty_adjustments"] += 1
             elif raw_cert != "under_investigation":
                 report["risk_certainty_adjustments"] += 1
+        elif _SYSTEM_CONSTRAINT_RE.search(risk_probe):
+            certainty = "system_constraint"
+            if rtype == "blocker":
+                rtype = "risk"
+                report["risk_certainty_adjustments"] += 1
+            elif raw_cert != "system_constraint":
+                report["risk_certainty_adjustments"] += 1
         elif raw_cert in valid_certainties:
             certainty = raw_cert
             if certainty == "under_investigation" and rtype == "blocker":
@@ -1293,8 +1356,6 @@ def verify_and_normalize_intelligence(
                 report["risk_certainty_adjustments"] += 1
         elif rtype == "blocker":
             certainty = "confirmed_blocker"
-        elif _SYSTEM_CONSTRAINT_RE.search(risk_probe):
-            certainty = "system_constraint"
         else:
             certainty = "potential_risk"
 
@@ -1637,10 +1698,21 @@ def verify_and_normalize_intelligence(
                     dec_window_parts.append(str(segs[seg_idx + 1].get("text") or ""))
         full_dec_probe = " ".join(p for p in dec_window_parts if p)
 
-        stat = str(d.get("status") or "confirmed").strip().lower()
+        stat = str(d.get("status") or "proposed").strip().lower()
         if stat not in valid_states:
-            stat = "confirmed"
+            stat = "proposed"
         modality = str(d.get("speaker_modality") or "").strip().lower()
+
+        # Robotic "Confirm if/whether..." is ALWAYS pending_confirmation, never confirmed!
+        if re.match(r"^\s*confirm\s+(?:if|whether)\b", dec_txt, re.IGNORECASE):
+            if stat == "confirmed":
+                stat = "pending_confirmation"
+                report["decision_downgrades"] += 1
+            dec_txt = re.sub(r"^\s*confirm\s+(?:if|whether)\s+", "Verify whether ", dec_txt, flags=re.IGNORECASE)
+        elif re.match(r"^\s*confirm\s+(?:that\s+|to\s+)?", dec_txt, re.IGNORECASE):
+            rest_d = re.sub(r"^\s*confirm\s+(?:that\s+|to\s+)?", "", dec_txt, flags=re.IGNORECASE).strip()
+            if rest_d:
+                dec_txt = rest_d[0].upper() + rest_d[1:]
 
         # Chain-of-Fields modality enforcement: non-agreed modalities cannot remain 'confirmed'
         if stat == "confirmed" and modality in ("proposed_option", "exploring", "customer_request", "conditional"):
@@ -1653,9 +1725,9 @@ def verify_and_normalize_intelligence(
             report["decision_downgrades"] += 1
         elif stat == "confirmed" and _PROVISIONAL_DECISION_RE.search(full_dec_probe):
             low_p = full_dec_probe.lower()
-            if any(k in low_p for k in ("until", "confirm", "validate", "approval", "depends on", "if we decide", "check with")):
+            if any(k in low_p for k in ("until", "confirm", "validate", "approval", "depends on", "if we decide", "check with", "talk with", "talk to", "come back")):
                 stat = "pending_confirmation"
-            elif any(k in low_p for k in ("explore", "exploring", "thinking of", "considering", "look into", "evaluate")):
+            elif any(k in low_p for k in ("explore", "exploring", "thinking of", "considering", "look into", "evaluate", "revisit")):
                 stat = "under_discussion"
             else:
                 stat = "proposed"
@@ -1670,6 +1742,9 @@ def verify_and_normalize_intelligence(
         spk = str(d.get("speaker") or seg_spk or "").strip()
         if spk.lower() in ("you", "you (mic)") and self_owner_label != "You (Mic)":
             spk = self_owner_label
+        # Never falsely attribute a remote system-track decision to the local user
+        if seg_spk and "you (mic)" not in seg_spk.lower() and spk.lower() in (self_owner_label.lower(), "you (mic)", "you"):
+            spk = "" if _GENERIC_SPEAKER_RE.match(seg_spk) else seg_spk
 
         clean_decs.append({
             "decision": dec_txt,
@@ -1689,25 +1764,30 @@ def verify_and_normalize_intelligence(
         report["verified_claims"] += 1
     out["decisions"] = clean_decs
 
-    # 5. Snap timestamps for follow_ups & deduplicate against action_items
+    # 5. Snap timestamps for follow_ups & cross-deduplicate internally, against action_items, and against risk mitigations
     clean_fus: List[Dict[str, Any]] = []
-    seen_fu: set[str] = set()
+    seen_fu_texts: List[str] = []
     act_descs = [a["description"] for a in clean_actions]
+    risk_mits = [r["mitigation"] for r in clean_risks if r.get("mitigation")]
     for f in list(out.get("follow_ups") or []):
         if not isinstance(f, dict) or not str(f.get("item") or "").strip():
             continue
         item_txt = str(f.get("item")).strip()
         norm_fu = " ".join(item_txt.lower().split())
-        if norm_fu in seen_fu:
+        if any(norm_fu == " ".join(prev.lower().split()) or _token_jaccard(item_txt, prev) >= 0.60 for prev in seen_fu_texts):
+            report["followups_deduped"] += 1
             continue
-        # Suppress duplicate follow-ups that already appear verbatim or near-identically in action_items
+        # Suppress duplicate follow-ups that already appear verbatim or near-identically in action_items or risk mitigations
         if any(
-            norm_fu == " ".join(ad.lower().split()) or _token_jaccard(item_txt, ad) >= 0.62
+            norm_fu == " ".join(ad.lower().split()) or _token_jaccard(item_txt, ad) >= 0.58
             for ad in act_descs
+        ) or any(
+            norm_fu == " ".join(rm.lower().split()) or _token_jaccard(item_txt, rm) >= 0.62
+            for rm in risk_mits
         ):
             report["followups_deduped"] += 1
             continue
-        seen_fu.add(norm_fu)
+        seen_fu_texts.append(item_txt)
         raw_own = f.get("owner")
         own_s = str(raw_own).strip() if raw_own is not None else ""
         if own_s.lower() in _NULL_TOKENS or _GENERIC_SPEAKER_RE.match(own_s):

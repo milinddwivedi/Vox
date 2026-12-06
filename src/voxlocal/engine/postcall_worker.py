@@ -280,6 +280,21 @@ class PostCallSubprocessRunner:
         if not env.get("VOXLOCAL_APP_ROOT"):
             env["VOXLOCAL_APP_ROOT"] = str(get_app_root())
 
+        # Dynamically scale timeout for long meetings (2.5x audio duration, minimum timeout_sec)
+        max_audio_dur = 0.0
+        for wp in (mixed_wav_path, sys_wav_path, mic_wav_path):
+            if wp:
+                try:
+                    import wave
+                    p_w = Path(wp)
+                    if p_w.is_file() and p_w.stat().st_size > 44:
+                        with wave.open(str(p_w), "rb") as wf:
+                            fr = wf.getframerate() or 16000
+                            max_audio_dur = max(max_audio_dur, float(wf.getnframes()) / float(fr))
+                except Exception:
+                    pass
+        effective_timeout_sec = max(float(timeout_sec), max_audio_dur * 2.5)
+
         creationflags = (CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
         progress_offset = 0
         pending_prog_bytes = b""
@@ -365,8 +380,8 @@ class PostCallSubprocessRunner:
                 if ret is not None:
                     break
 
-                if active_elapsed >= timeout_sec:
-                    logger.error("Post-call worker subprocess timed out after %.1fs; terminating.", timeout_sec)
+                if active_elapsed >= effective_timeout_sec:
+                    logger.error("Post-call worker subprocess timed out after %.1fs; terminating.", effective_timeout_sec)
                     self.cancel()
                     raise TimeoutError(f"Post-call transcription timed out after {int(timeout_sec)}s.")
 

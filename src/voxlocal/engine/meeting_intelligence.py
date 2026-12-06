@@ -2653,10 +2653,10 @@ class MeetingIntelligenceEngine:
                     actions.sort(key=lambda a: -_ent_rank(f"{a.get('description', '')} {a.get('owner', '')}"))
                 act_lines = []
                 for a in actions[:24]:
-                    own = str(a.get("owner") or "").strip() or "Owner needed"
+                    own = str(a.get("owner") or "").strip() or "Owner Not Assigned"
                     due = str(a.get("due_date") or "").strip()
                     stat = str(a.get("status") or "pending").strip()
-                    due_txt = f" | Due: {due}" if due else ""
+                    due_txt = f" | Due: {due}" if due else " | Due: Not Specified"
                     act_lines.append(f"  - Owner: {own}{due_txt} | Status: {stat} | Task: {str(a.get('description') or '').strip()}")
                 sec_map["actions"] = ("User-Scoped Action Items" if self_only else "Action Items") + ":\n" + "\n".join(act_lines)
 
@@ -2666,7 +2666,7 @@ class MeetingIntelligenceEngine:
                     follow_ups.sort(key=lambda f: -_ent_rank(f"{f.get('item', '')} {f.get('owner', '')}"))
                 fu_lines = []
                 for f in follow_ups[:12]:
-                    fown = str(f.get("owner") or "").strip() or "Owner needed"
+                    fown = str(f.get("owner") or "").strip() or "Owner Not Assigned"
                     fu_lines.append(f"  - Owner: {fown} | Follow-Up: {str(f.get('item') or '').strip()}")
                 sec_map["follow_ups"] = "Follow-Ups:\n" + "\n".join(fu_lines)
 
@@ -3670,8 +3670,8 @@ class MeetingIntelligenceEngine:
             lines.append("| Meeting | Owner | Action Item | Due Date | Status |")
             lines.append("|---|---|---|---|---|")
             for mtitle, a in collected_actions[:25]:
-                own = str(a.get("owner") or "").strip() or "Owner needed"
-                due = str(a.get("due_date") or "").strip() or "TBD"
+                own = str(a.get("owner") or "").strip() or "Owner Not Assigned"
+                due = str(a.get("due_date") or "").strip() or "Not Specified"
                 stat = str(a.get("status") or "pending").title()
                 desc = str(a.get("description") or "").replace("|", "/").strip()
                 lines.append(f"| {mtitle.replace('|', '/')} | {own} | {desc} | {due} | {stat} |")
@@ -3733,7 +3733,7 @@ class MeetingIntelligenceEngine:
         if explicit_actions:
             lines.append("**Explicit Action Items:**\n")
             for act in explicit_actions:
-                owner = str(act.get("owner") or "").strip() or "Owner needed"
+                owner = str(act.get("owner") or "").strip() or "Owner Not Assigned"
                 desc = act.get("description", "")
                 due = act.get("due_date", "")
                 due_str = f" *(Due: {due})*" if due else ""
@@ -4100,6 +4100,10 @@ class MeetingMinutesPipeline:
         local_user_name = str(kwargs.get("local_user_name") or "").strip()
         calendar_attendees = str(kwargs.get("calendar_attendees") or "").strip()
         calendar_organizer = str(kwargs.get("calendar_organizer") or "").strip()
+        recording_coverage_note = str(kwargs.get("recording_coverage_note") or "").strip()
+        recording_coverage = kwargs.get("recording_coverage") if isinstance(kwargs.get("recording_coverage"), dict) else None
+        if not recording_coverage_note and isinstance(recording_coverage, dict):
+            recording_coverage_note = str(recording_coverage.get("coverage_note") or "").strip()
 
         # Check for Local LLM Engine (when provided); synthesize segment dicts from full_transcript evidence if segments was empty
         llm_segments = segments or [
@@ -4124,6 +4128,7 @@ class MeetingMinutesPipeline:
                         local_user_name=local_user_name,
                         calendar_attendees=calendar_attendees,
                         calendar_organizer=calendar_organizer,
+                        recording_coverage_note=recording_coverage_note,
                     )
                 except TypeError:
                     try:
@@ -4134,14 +4139,26 @@ class MeetingMinutesPipeline:
                             duration_sec=calc_duration,
                             meeting_timestamp=meeting_timestamp,
                             local_user_name=local_user_name,
+                            calendar_attendees=calendar_attendees,
+                            calendar_organizer=calendar_organizer,
                         )
                     except TypeError:
-                        llm_analysis = llm_engine.generate_meeting_analysis(
-                            segments=llm_segments,
-                            title=title,
-                            platform=platform,
-                            duration_sec=calc_duration,
-                        )
+                        try:
+                            llm_analysis = llm_engine.generate_meeting_analysis(
+                                segments=llm_segments,
+                                title=title,
+                                platform=platform,
+                                duration_sec=calc_duration,
+                                meeting_timestamp=meeting_timestamp,
+                                local_user_name=local_user_name,
+                            )
+                        except TypeError:
+                            llm_analysis = llm_engine.generate_meeting_analysis(
+                                segments=llm_segments,
+                                title=title,
+                                platform=platform,
+                                duration_sec=calc_duration,
+                            )
             except Exception as exc:
                 logger.warning("Local LLM meeting analysis failed (%s), falling back to rule-based extraction.", exc)
 
@@ -4188,9 +4205,9 @@ class MeetingMinutesPipeline:
                 cat = str(d.get("category", "General")).strip().capitalize()
                 if cat not in ("Strategic", "Technical", "Product", "Budget", "Process", "General"):
                     cat = "General"
-                raw_state = str(d.get("decision_state") or d.get("status") or "confirmed").strip().lower()
+                raw_state = str(d.get("decision_state") or d.get("status") or "proposed").strip().lower()
                 if raw_state not in ("confirmed", "proposed", "under_discussion", "rejected", "pending_confirmation", "unresolved", "unclassified"):
-                    raw_state = "confirmed"
+                    raw_state = "proposed"
                 stat_map = {
                     "confirmed": "confirmed",
                     "proposed": "proposed",
@@ -4200,7 +4217,7 @@ class MeetingMinutesPipeline:
                     "unresolved": "unresolved",
                     "unclassified": "unclassified",
                 }
-                stat = stat_map.get(raw_state, "confirmed")
+                stat = stat_map.get(raw_state, "proposed")
                 evo = str(d.get("evolution_relationship", "new")).strip().lower()
                 if evo not in ("new", "repeated", "superseded", "reversed"):
                     evo = "new"
@@ -4520,10 +4537,46 @@ class MeetingMinutesPipeline:
             "verification": verification,
         }
 
+        # Build canonical single-source-of-truth intelligence projection for UI & exports
+        canonical_intel_dict: Dict[str, Any] = {}
+        try:
+            from voxlocal.engine.report_model import build_canonical_intelligence_payload
+
+            canonical_intel_dict = build_canonical_intelligence_payload(
+                verified_analysis={
+                    "meeting_purpose": meeting_purpose,
+                    "business_context": business_context,
+                    "overall_outcome": overall_outcome,
+                    "brief_summary": llm_brief,
+                    "executive_summary": executive_summary,
+                    "detailed_summary": llm_detailed,
+                    "topics": mom_json["topics_structured"],
+                    "key_discussion_points": llm_key_points,
+                    "requirements_specs": llm_requirements_specs,
+                    "options_discussed": llm_options_discussed,
+                    "decisions": decisions_list,
+                    "action_items": action_list,
+                    "risks": risks,
+                    "open_questions": questions_list,
+                    "follow_ups": llm_follow_ups,
+                },
+                meeting_meta={
+                    "title": suggested_title or title,
+                    "platform": platform,
+                    "duration_sec": calc_duration,
+                    "started_at": meeting_timestamp or "",
+                    "segments": llm_segments,
+                },
+                recording_coverage=recording_coverage,
+            )
+        except Exception:
+            canonical_intel_dict = {}
+
         return {
             "suggested_title": suggested_title,
             "mom_markdown": mom_markdown,
             "mom_json": mom_json,
+            "canonical_intelligence": canonical_intel_dict,
             "summary": mom_markdown,
             "brief_summary": llm_brief,
             "detailed_summary": llm_detailed,

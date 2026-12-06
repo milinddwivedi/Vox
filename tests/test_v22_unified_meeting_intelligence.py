@@ -445,7 +445,7 @@ def test_v22_ui_rail_citations_copy_risk_spacing_and_reanalysis(monkeypatch):
             act_w = VoxActionItemMatrixWidget(theme="light")
             act_w.set_items([{"id": 1, "description": "Verify customer sheet", "owner": None, "priority": "Medium", "confirmation_state": "confirmed_commitment"}])
             labels = [lbl.text() for lbl in act_w.findChildren(__import__("PyQt6.QtWidgets").QtWidgets.QLabel)]
-            assert "Owner needed" in labels
+            assert "Owner Not Assigned" in labels
             assert "Owner unknown" not in labels
             assert "Medium priority" not in labels
             assert "Confirmed" not in labels

@@ -1011,6 +1011,59 @@ class AppController(QObject):
             except Exception:
                 pass
 
+    def _resolve_local_user_emails(self) -> List[str]:
+        """Collect all verified local user email addresses across VOX auth, config, and connected calendar accounts."""
+        emails: List[str] = []
+        seen: set[str] = set()
+
+        def _add(val: Any) -> None:
+            s = str(val or "").strip().lower()
+            if s and "@" in s and " " not in s and s not in seen:
+                seen.add(s)
+                emails.append(s)
+
+        try:
+            if hasattr(self, "get_account_status"):
+                st = self.get_account_status() or {}
+                if st.get("signed_in"):
+                    _add(st.get("email"))
+        except Exception:
+            pass
+        for attr in ("calendar_account_email", "google_calendar_account_email", "zoom_account_email"):
+            _add(getattr(self.config, attr, ""))
+        try:
+            if getattr(self, "db", None) is not None and hasattr(self.db, "list_calendar_accounts"):
+                for acc in self.db.list_calendar_accounts(user_id=getattr(self.config, "current_user_id", "default")) or []:
+                    _add(acc.get("account_email"))
+        except Exception:
+            pass
+        return emails
+
+    @staticmethod
+    def _extract_calendar_time_and_attendees(meeting: Any) -> Tuple[str, str, str]:
+        """Extract (scheduled_start_iso, scheduled_end_iso, calendar_attendees_json) from a CalendarMeeting or dict."""
+        if meeting is None:
+            return "", "", "[]"
+        if isinstance(meeting, dict):
+            st = meeting.get("start_time") or ""
+            et = meeting.get("end_time") or ""
+            att_det = meeting.get("attendees_detailed") or []
+            att_flat = meeting.get("attendees") or []
+        else:
+            st_v = getattr(meeting, "start_time", None)
+            et_v = getattr(meeting, "end_time", None)
+            st = st_v.isoformat() if hasattr(st_v, "isoformat") else str(st_v or "")
+            et = et_v.isoformat() if hasattr(et_v, "isoformat") else str(et_v or "")
+            att_det = getattr(meeting, "attendees_detailed", None) or []
+            att_flat = getattr(meeting, "attendees", None) or []
+        if isinstance(att_det, list) and att_det:
+            att_json = json.dumps(att_det, ensure_ascii=False)
+        elif isinstance(att_flat, list) and att_flat:
+            att_json = json.dumps([{"name": str(a)} for a in att_flat if str(a).strip()], ensure_ascii=False)
+        else:
+            att_json = "[]"
+        return str(st or ""), str(et or ""), att_json
+
     def _start_live_participant_tracker(self, platform: str = "") -> None:
         self._stop_live_participant_tracker()
         if getattr(self, "_shutting_down", False):
@@ -1022,12 +1075,18 @@ class AppController(QObject):
         try:
             from voxlocal.audio.live_participant_tracker import LiveParticipantTracker
 
+            local_emails = self._resolve_local_user_emails()
             tracker = LiveParticipantTracker(
                 hwnd_provider=lambda: int(getattr(self, "_active_meeting_target_hwnd", 0) or 0),
+                pid_provider=lambda: int(getattr(self, "_active_meeting_pid", 0) or 0),
+                platform_provider=lambda: str(getattr(self, "_active_meeting_platform", "") or platform or ""),
+                elapsed_sec_provider=lambda: float(getattr(self.meeting_recorder, "elapsed_seconds", 0.0) or 0.0),
+                is_paused_provider=lambda: str(getattr(self.meeting_recorder, "state", "")) == "paused",
                 platform_hint=platform or "",
                 local_user_name=self._resolve_local_user_name(),
-                local_user_email=str(getattr(self.config, "calendar_account_email", "") or ""),
-                poll_interval=2.0,
+                local_user_email=local_emails[0] if local_emails else "",
+                local_user_emails=local_emails,
+                poll_interval=1.0,
             )
             tracker.start()
             self._live_participant_tracker = tracker
@@ -2414,12 +2473,17 @@ class AppController(QObject):
         if start_recording:
             return self.start_meeting_from_calendar(meeting)
         self._prepared_calendar_meeting = meeting
+        self._prepared_calendar_set_ts = time.time()
+        sched_s, sched_e, att_j = self._extract_calendar_time_and_attendees(meeting)
         self._active_meeting_calendar_event_id = getattr(meeting, "id", "")
         self._active_meeting_calendar_join_url = getattr(meeting, "join_url", "") or ""
         self._active_meeting_calendar_attendees = getattr(meeting, "attendees_str", "")
+        self._active_meeting_calendar_attendees_json = att_j
         self._active_meeting_calendar_organizer = getattr(meeting, "organizer", "")
         self._active_meeting_calendar_provider = str(getattr(meeting, "provider_type", ""))
         self._active_meeting_calendar_account_id = str(getattr(meeting, "account_id", ""))
+        self._active_meeting_scheduled_start_at = sched_s
+        self._active_meeting_scheduled_end_at = sched_e
         self._active_meeting_platform = str(getattr(meeting, "meeting_platform_label", None) or getattr(meeting, "platform", "Meeting"))
         try:
             self._prepared_priming_terms = (
@@ -2442,12 +2506,16 @@ class AppController(QObject):
                 webbrowser.open(join_url)
 
             # Record calendar metadata for active session
+            sched_s, sched_e, att_j = self._extract_calendar_time_and_attendees(meeting)
             self._active_meeting_calendar_event_id = getattr(meeting, "id", "")
             self._active_meeting_calendar_join_url = join_url or ""
             self._active_meeting_calendar_attendees = getattr(meeting, "attendees_str", "")
+            self._active_meeting_calendar_attendees_json = att_j
             self._active_meeting_calendar_organizer = getattr(meeting, "organizer", "")
             self._active_meeting_calendar_provider = str(getattr(meeting, "provider_type", ""))
             self._active_meeting_calendar_account_id = str(getattr(meeting, "account_id", ""))
+            self._active_meeting_scheduled_start_at = sched_s
+            self._active_meeting_scheduled_end_at = sched_e
             self._active_meeting_platform = str(getattr(meeting, "platform", "Meeting"))
 
             ok, msg = self.start_meeting_recording(title=title)
@@ -3909,7 +3977,31 @@ class AppController(QObject):
                 pid=self._active_meeting_pid,
             )
 
-            # Associate active calendar event (including organizer/attendees) even when recording started manually
+            # Expire stale prepared calendar bindings (> 20 min old) so dismissed/abandoned preps never leak
+            prep_ts = float(getattr(self, "_prepared_calendar_set_ts", 0.0) or 0.0)
+            if prep_ts > 0.0 and (time.time() - prep_ts) > 1200.0 and getattr(self, "_prepared_calendar_meeting", None) is not None:
+                self._prepared_calendar_meeting = None
+                self._prepared_calendar_set_ts = 0.0
+                self._active_meeting_calendar_event_id = ""
+                self._active_meeting_calendar_join_url = ""
+                self._active_meeting_calendar_attendees = ""
+                self._active_meeting_calendar_attendees_json = "[]"
+                self._active_meeting_calendar_organizer = ""
+                self._active_meeting_calendar_provider = ""
+                self._active_meeting_calendar_account_id = ""
+                self._active_meeting_scheduled_start_at = ""
+                self._active_meeting_scheduled_end_at = ""
+
+            # Capture call-detector first-seen timestamp (when call was already active before recording started)
+            detected_at_iso = ""
+            try:
+                det_epoch = float(getattr(active_sess, "first_detected_at", 0.0) or 0.0) if active_sess else 0.0
+                if det_epoch > 1_000_000_000:
+                    detected_at_iso = datetime.fromtimestamp(det_epoch, tz=timezone.utc).isoformat()
+            except Exception:
+                detected_at_iso = ""
+
+            # Associate active calendar event (including scheduled start/end + organizer/attendees) even when recording started manually
             if (
                 not getattr(self, "_active_meeting_calendar_event_id", "")
                 and getattr(self, "calendar_engine", None) is not None
@@ -3924,12 +4016,16 @@ class AppController(QObject):
                         window_title=raw_win_title or meeting_title,
                     )
                     if matched_cal is not None:
+                        sched_s, sched_e, att_j = self._extract_calendar_time_and_attendees(matched_cal)
                         self._active_meeting_calendar_event_id = getattr(matched_cal, "id", "") or ""
                         self._active_meeting_calendar_join_url = getattr(matched_cal, "join_url", "") or ""
                         self._active_meeting_calendar_attendees = getattr(matched_cal, "attendees_str", "") or ""
+                        self._active_meeting_calendar_attendees_json = att_j
                         self._active_meeting_calendar_organizer = getattr(matched_cal, "organizer", "") or ""
                         self._active_meeting_calendar_provider = str(getattr(matched_cal, "provider_type", "") or "")
                         self._active_meeting_calendar_account_id = str(getattr(matched_cal, "account_id", "") or "")
+                        self._active_meeting_scheduled_start_at = sched_s
+                        self._active_meeting_scheduled_end_at = sched_e
                         if is_generic_placeholder and getattr(matched_cal, "title", ""):
                             meeting_title = str(matched_cal.title).strip() or meeting_title
                 except Exception as cal_bind_exc:
@@ -4041,9 +4137,11 @@ class AppController(QObject):
             with self._state_lock:
                 self._active_recording_mode = effective_rec_mode
                 self._active_meeting_title = meeting_title
-                planned_mixed = str(meeting_folder / "mixed.wav")
-                planned_mic = str(meeting_folder / "mic.wav")
-                planned_sys = str(meeting_folder / "sys.wav")
+                rec_started_utc = str(getattr(self.meeting_recorder, "_started_at_utc", "") or "") or datetime.now(timezone.utc).isoformat()
+                self._meeting_started_at = time.time()
+                planned_mixed = str(meeting_folder / "meeting_mixed.wav")
+                planned_mic = str(meeting_folder / "mic_track.wav")
+                planned_sys = str(meeting_folder / "system_track.wav")
                 planned_video = str(meeting_folder / "meeting_screen.mp4") if should_rec_screen else ""
                 self._active_meeting_id = self.db.create_meeting(
                     title=meeting_title,
@@ -4063,6 +4161,11 @@ class AppController(QObject):
                     calendar_provider=getattr(self, "_active_meeting_calendar_provider", "") or "",
                     calendar_account_id=getattr(self, "_active_meeting_calendar_account_id", "") or "",
                     user_id=getattr(self.config, "current_user_id", "default") or "default",
+                    scheduled_start_at=getattr(self, "_active_meeting_scheduled_start_at", "") or "",
+                    scheduled_end_at=getattr(self, "_active_meeting_scheduled_end_at", "") or "",
+                    meeting_detected_at=detected_at_iso,
+                    recording_started_at=rec_started_utc,
+                    calendar_attendees_json=getattr(self, "_active_meeting_calendar_attendees_json", "[]") or "[]",
                 )
                 self._progressive_cursor_sec = 0.0
                 self._progressive_segment_idx = 0
@@ -4190,10 +4293,14 @@ class AppController(QObject):
             self._active_meeting_calendar_event_id = ""
             self._active_meeting_calendar_join_url = ""
             self._active_meeting_calendar_attendees = ""
+            self._active_meeting_calendar_attendees_json = "[]"
             self._active_meeting_calendar_organizer = ""
             self._active_meeting_calendar_provider = ""
             self._active_meeting_calendar_account_id = ""
+            self._active_meeting_scheduled_start_at = ""
+            self._active_meeting_scheduled_end_at = ""
             self._prepared_calendar_meeting = None
+            self._prepared_calendar_set_ts = 0.0
 
         if mute_guard is not None:
             try:
@@ -4203,9 +4310,12 @@ class AppController(QObject):
 
         live_parts: List[str] = []
         live_timeline: List[Dict[str, Any]] = []
+        live_events: List[Dict[str, Any]] = []
         if live_tracker is not None:
             try:
                 live_parts, live_timeline = live_tracker.stop()
+                if hasattr(live_tracker, "get_participant_events"):
+                    live_events = list(live_tracker.get_participant_events() or [])
             except Exception as lt_exc:
                 logger.debug("LiveParticipantTracker stop note: %s", lt_exc)
 
@@ -4217,6 +4327,8 @@ class AppController(QObject):
                     upd_fin["live_participants_json"] = json.dumps(live_parts, ensure_ascii=False)
                 if live_timeline:
                     upd_fin["live_speaker_timeline_json"] = json.dumps(live_timeline, ensure_ascii=False)
+                if live_events:
+                    upd_fin["live_participant_events_json"] = json.dumps(live_events, ensure_ascii=False)
                 self.db.update_meeting(meeting_id, **upd_fin)
             except Exception as db_exc:
                 logger.debug("Non-fatal status transition to finalizing for meeting #%s: %s", meeting_id, db_exc)
@@ -4368,13 +4480,20 @@ class AppController(QObject):
                     return s
 
                 audio_health = getattr(result, "audio_health", None)
+                rec_ended_utc = str(getattr(result, "ended_at_utc", "") or "") or datetime.now(timezone.utc).isoformat()
+                rec_paused = float(getattr(result, "paused_sec", 0.0) or 0.0)
                 upd_kwargs: Dict[str, Any] = {
                     "status": "transcribing",
                     "ended_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "recording_ended_at": rec_ended_utc,
+                    "recording_paused_sec": round(rec_paused, 2),
                     "duration_sec": dur_val,
                     "post_call_stage": "recording_saved",
                     "post_call_status_message": "Recording saved — queued for post-call transcription",
                 }
+                rec_started_res = str(getattr(result, "started_at_utc", "") or "").strip()
+                if rec_started_res:
+                    upd_kwargs["recording_started_at"] = rec_started_res
                 for db_col, res_attr in (
                     ("audio_path", "mixed_wav_path"),
                     ("mic_audio_path", "mic_wav_path"),
@@ -4873,7 +4992,9 @@ class AppController(QObject):
                     except Exception as mux_err:
                         logger.warning("Audio-video muxing warning: %s", mux_err)
 
-                ended_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                existing_m_pre = self.db.get_meeting(meeting_id) or {}
+                # Never overwrite actual recording ended_at with finalization/re-transcription wall clock!
+                preserved_ended_at = str(existing_m_pre.get("ended_at") or "").strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
                 def _safe_str_field(val: Any) -> str:
                     if val is None or hasattr(val, "_mock_return_value") or type(val).__name__.startswith("Mock"):
@@ -4892,7 +5013,7 @@ class AppController(QObject):
 
                 self.db.update_meeting(
                     meeting_id,
-                    ended_at=ended_at,
+                    ended_at=preserved_ended_at,
                     duration_sec=dur_val,
                     mic_device=mic_dev,
                     loopback_device=loop_dev,
@@ -4920,9 +5041,41 @@ class AppController(QObject):
                 meeting_rec = self.db.get_meeting(meeting_id) or {}
                 m_title = (meeting_rec.get("title") or getattr(self, "_current_meeting_title", "") or "").strip()
                 local_user_name_fin = self._resolve_local_user_name()
-                self_email = str(getattr(self.config, "calendar_account_email", "") or "").strip().lower()
+                local_emails_fin = self._resolve_local_user_emails()
+                self_email = local_emails_fin[0] if local_emails_fin else ""
                 raw_org = str(meeting_rec.get("calendar_organizer") or "").strip()
-                raw_atts = meeting_rec.get("calendar_attendees") or ""
+                raw_atts = meeting_rec.get("calendar_attendees_json") or meeting_rec.get("calendar_attendees") or ""
+                if isinstance(raw_atts, str) and raw_atts.strip() in ("", "[]"):
+                    raw_atts = meeting_rec.get("calendar_attendees") or ""
+
+                # Retroactively bind calendar metadata (scheduled start/end + attendees) if calendar was synced after call start
+                if not str(meeting_rec.get("scheduled_start_at") or "").strip():
+                    try:
+                        from voxlocal.calendar.meeting_linker import find_matching_calendar_event_for_meeting
+                        matched_ev = find_matching_calendar_event_for_meeting(meeting_rec, self.db)
+                        if matched_ev:
+                            retro_upd: Dict[str, Any] = {}
+                            if matched_ev.get("start_time"):
+                                retro_upd["scheduled_start_at"] = str(matched_ev["start_time"])
+                            if matched_ev.get("end_time"):
+                                retro_upd["scheduled_end_at"] = str(matched_ev["end_time"])
+                            if not meeting_rec.get("calendar_event_id") and matched_ev.get("id"):
+                                retro_upd["calendar_event_id"] = str(matched_ev["id"])
+                            if not meeting_rec.get("calendar_join_url") and matched_ev.get("join_url"):
+                                retro_upd["calendar_join_url"] = str(matched_ev["join_url"])
+                            if not raw_org and matched_ev.get("organizer"):
+                                raw_org = str(matched_ev["organizer"])
+                                retro_upd["calendar_organizer"] = raw_org
+                            if (not raw_atts or raw_atts == "[]") and matched_ev.get("attendees_detailed"):
+                                att_j = json.dumps(matched_ev["attendees_detailed"], ensure_ascii=False)
+                                raw_atts = att_j
+                                retro_upd["calendar_attendees_json"] = att_j
+                                retro_upd["calendar_attendees"] = ", ".join(matched_ev.get("attendees") or [])
+                            if retro_upd:
+                                self.db.update_meeting(meeting_id, **retro_upd)
+                                meeting_rec.update(retro_upd)
+                    except Exception as retro_exc:
+                        logger.debug("Retroactive calendar match note: %s", retro_exc)
 
                 # Load live Teams/Zoom/Meet UIA participant roster & active-speaker timeline captured during call
                 live_participants_list: List[str] = []
@@ -5135,7 +5288,7 @@ class AppController(QObject):
                         )
                         if not is_mocked_pipeline:
                             run_kwargs["expected_remote_count"] = expected_remote_count
-                            run_kwargs["extract_voiceprints"] = voiceprints_enabled
+                            run_kwargs["extract_voiceprints"] = speaker_auto_id_enabled
                         segments = run_fn(**run_kwargs)
                         track_stats = dict(asr_pipe.last_track_stats or {})
                         diar_stats = dict(asr_pipe.last_diarization_stats or {})
@@ -5275,19 +5428,50 @@ class AppController(QObject):
                             resolved_roster_names = list(spk_res.get("roster") or resolved_roster_names)
 
                             # Apply resolved speaker names & safe ASR participant spelling correction
+                            vp_names = [
+                                str(vp.get("display_name") or "").strip()
+                                for vp in (saved_vps or [])
+                                if str(vp.get("display_name") or "").strip()
+                            ]
+                            ki_participant_names: List[str] = []
+                            if hasattr(self.db, "list_knowledge_items"):
+                                try:
+                                    for ki in self.db.list_knowledge_items(item_type="participant", limit=60) or []:
+                                        kn = str(ki.get("title") or "").strip()
+                                        if kn and "'s " not in kn:
+                                            ki_participant_names.append(kn)
+                                except Exception:
+                                    pass
                             correction_pool = deduplicate_participant_names(
                                 resolved_roster_names
                                 + list(resolved_aliases.values())
                                 + ([local_user_name_fin] if local_user_name_fin else [])
+                                + known_contacts_list
+                                + vp_names
+                                + ki_participant_names
                             )
+                            prof_by_raw = {
+                                str(p.get("raw_label") or "").strip(): p
+                                for p in resolved_profiles
+                                if str(p.get("raw_label") or "").strip()
+                            }
                             for seg in cleaned_segments:
                                 if str(seg.get("source_track") or "system") != "mic":
-                                    raw_k = str(seg.get("raw_speaker") or "").strip()
+                                    raw_k = str(seg.get("raw_speaker") or seg.get("speaker") or "").strip()
+                                    seg["raw_speaker"] = raw_k
                                     cur_k = str(seg.get("speaker") or "").strip()
                                     if raw_k and raw_k in resolved_aliases:
                                         seg["speaker"] = resolved_aliases[raw_k]
                                     elif cur_k in resolved_aliases:
                                         seg["speaker"] = resolved_aliases[cur_k]
+                                    prof_hit = prof_by_raw.get(raw_k) or prof_by_raw.get(cur_k)
+                                    if prof_hit is not None:
+                                        seg["speaker_confidence"] = float(prof_hit.get("confidence") or 0.0)
+                                        seg["speaker_resolution_source"] = str(prof_hit.get("resolution_source") or "")
+                                else:
+                                    seg["raw_speaker"] = str(seg.get("raw_speaker") or "You (Mic)")
+                                    seg["speaker_confidence"] = 1.0
+                                    seg["speaker_resolution_source"] = "local_mic_track"
                                 if correction_pool and bool(getattr(self.config, "meeting_glossary_correction", True)):
                                     cur_txt = str(seg.get("text") or "")
                                     fixed_txt = apply_participant_name_spelling_correction(cur_txt, correction_pool)
@@ -5295,6 +5479,9 @@ class AppController(QObject):
                                         seg["text"] = fixed_txt
                                         if fixed_txt != str(seg.get("raw_text") or ""):
                                             seg["corrected_text"] = fixed_txt
+                                        hist = list(seg.get("processing_history") or [])
+                                        hist.append({"stage": "participant_name_spelling", "changed": True})
+                                        seg["processing_history"] = hist
 
                             if resolved_aliases and hasattr(self.db, "set_speaker_aliases"):
                                 self.db.set_speaker_aliases(meeting_id, resolved_aliases)
@@ -5362,6 +5549,15 @@ class AppController(QObject):
                         backend_used=used_backend,
                         hardware_tier=exec_profile.tier_id,
                         finalization_duration_sec=time.perf_counter() - t_fin0,
+                        scheduled_start_at=str(meeting_rec.get("scheduled_start_at") or ""),
+                        scheduled_end_at=str(meeting_rec.get("scheduled_end_at") or ""),
+                        meeting_detected_at=str(meeting_rec.get("meeting_detected_at") or ""),
+                        recording_started_at=str(meeting_rec.get("recording_started_at") or ""),
+                        recording_ended_at=str(meeting_rec.get("recording_ended_at") or ""),
+                        created_at=str(meeting_rec.get("created_at") or ""),
+                        ended_at=str(meeting_rec.get("ended_at") or preserved_ended_at or ""),
+                        paused_sec=float(meeting_rec.get("recording_paused_sec") or 0.0),
+                        utc_offset_min=meeting_rec.get("utc_offset_min"),
                     )
                     if diar_stats:
                         comp_report["diarization"] = diar_stats
@@ -5423,11 +5619,13 @@ class AppController(QObject):
                 if diar_stats.get("num_clusters_final"):
                     engine_summary += f" · {int(diar_stats['num_clusters_final'])} speakers"
 
+                rec_cov_json = json.dumps(comp_report.get("meeting_coverage") or {}, ensure_ascii=False, default=str)
                 self.db.update_meeting(
                     meeting_id,
                     status=final_status,
                     model_used=used_model,
                     completeness_report_json=pre_s4_comp_json,
+                    recording_coverage_json=rec_cov_json,
                     finalization_reason=final_reason,
                     cleaned_transcript="\n".join(cleaned_lines),
                     video_path=video_path,
@@ -5452,6 +5650,7 @@ class AppController(QObject):
                 open_questions_json = "[]"
                 requirements_json = "[]"
                 options_json = "[]"
+                canonical_intelligence_json = "{}"
                 llm_model_used = ""
                 llm_device_used = ""
                 llm_fallback_reason = ""
@@ -5532,6 +5731,13 @@ class AppController(QObject):
                             stage4_attendees_str = ", ".join(merged_att)
                         else:
                             stage4_attendees_str = stage4_attendees_raw
+                        cov_obj = {}
+                        try:
+                            cov_raw = str(meeting_obj.get("recording_coverage_json") or "") if meeting_obj else ""
+                            if cov_raw.strip().startswith("{"):
+                                cov_obj = json.loads(cov_raw)
+                        except Exception:
+                            cov_obj = {}
                         analysis = LocalMeetingSummarizer.analyze_full(
                             segments,
                             full_txt,
@@ -5544,6 +5750,8 @@ class AppController(QObject):
                             local_user_name=local_user_name,
                             calendar_attendees=stage4_attendees_str,
                             calendar_organizer=str(meeting_obj.get("calendar_organizer") or "") if meeting_obj else "",
+                            recording_coverage=cov_obj or None,
+                            recording_coverage_note=str(cov_obj.get("coverage_note") or ""),
                         )
                         summary = analysis.get("mom_markdown", analysis.get("summary", ""))
                         brief_summary = str(analysis.get("brief_summary") or "").strip()
@@ -5557,6 +5765,7 @@ class AppController(QObject):
                         open_questions_json = json.dumps(analysis.get("open_questions") or [], ensure_ascii=False)
                         requirements_json = json.dumps(analysis.get("requirements_specs") or [], ensure_ascii=False)
                         options_json = json.dumps(analysis.get("options_discussed") or [], ensure_ascii=False)
+                        canonical_intelligence_json = json.dumps(analysis.get("canonical_intelligence") or {}, ensure_ascii=False)
                         llm_model_used = str(analysis.get("llm_model") or "")
                         llm_device_used = str(analysis.get("llm_device") or "")
                         llm_fallback_reason = str(analysis.get("llm_fallback_reason") or "")
@@ -5811,6 +6020,7 @@ class AppController(QObject):
                     open_questions_json=open_questions_json,
                     requirements_json=requirements_json,
                     options_json=options_json,
+                    canonical_intelligence_json=canonical_intelligence_json,
                     llm_model_used=llm_model_used,
                     llm_device_used=llm_device_used,
                     llm_fallback_reason=llm_fallback_reason,
@@ -6581,22 +6791,19 @@ class AppController(QObject):
                 title = sess.clean_title if sess else f"{app_name} ({datetime.now().strftime('%b %d, %H:%M')})"
                 logger.info("CallDetector detected active call in '%s' (session_id=%s)", app_name, sess_id)
 
+                # Preview matched calendar title without binding _active_meeting_calendar_* while still idle
+                # (binding happens only when recording actually starts so dismissed prompts never leak metadata!)
+                matched_mtg_preview = None
                 if not getattr(self, "_active_meeting_calendar_event_id", "") and hasattr(self, "calendar_engine") and self.calendar_engine:
                     try:
                         raw_win_title = getattr(sess, "window_title", "") if sess else ""
-                        matched_mtg = self.match_active_call_to_calendar_meeting(
+                        matched_mtg_preview = self.match_active_call_to_calendar_meeting(
                             detected_platform=app_name,
                             window_title=raw_win_title or title,
                         )
-                        if matched_mtg is not None:
-                            self._active_meeting_calendar_event_id = matched_mtg.id
-                            self._active_meeting_calendar_join_url = matched_mtg.join_url or ""
-                            self._active_meeting_calendar_attendees = matched_mtg.attendees_str
-                            self._active_meeting_calendar_organizer = matched_mtg.organizer
-                            self._active_meeting_calendar_provider = str(matched_mtg.provider_type)
-                            self._active_meeting_calendar_account_id = str(getattr(matched_mtg, "account_id", ""))
+                        if matched_mtg_preview is not None:
                             if not title or title.startswith(app_name):
-                                title = matched_mtg.title
+                                title = matched_mtg_preview.title
                     except Exception as e_cal:
                         logger.debug("Auto calendar association note: %s", e_cal)
 
@@ -6912,6 +7119,31 @@ class AppController(QObject):
                         re_cal_atts = ", ".join(re_merged)
                 except Exception:
                     pass
+                re_cov_obj = {}
+                try:
+                    re_cov_raw = str(m_obj.get("recording_coverage_json") or "")
+                    if re_cov_raw.strip().startswith("{"):
+                        re_cov_obj = json.loads(re_cov_raw)
+                except Exception:
+                    re_cov_obj = {}
+                if not re_cov_obj:
+                    try:
+                        from voxlocal.engine.completeness import compute_recording_coverage
+
+                        re_cov_obj = compute_recording_coverage(
+                            scheduled_start_at=str(m_obj.get("scheduled_start_at") or ""),
+                            scheduled_end_at=str(m_obj.get("scheduled_end_at") or ""),
+                            meeting_detected_at=str(m_obj.get("meeting_detected_at") or ""),
+                            recording_started_at=str(m_obj.get("recording_started_at") or m_obj.get("started_at") or ""),
+                            recording_ended_at=str(m_obj.get("recording_ended_at") or m_obj.get("ended_at") or ""),
+                            created_at=str(m_obj.get("created_at") or ""),
+                            ended_at=str(m_obj.get("ended_at") or ""),
+                            duration_sec=float(m_obj.get("duration_sec") or 0.0),
+                            paused_sec=float(m_obj.get("recording_paused_sec") or 0.0),
+                            segments=segs,
+                        )
+                    except Exception:
+                        re_cov_obj = {}
                 analysis = LocalMeetingSummarizer.analyze_full(
                     segs,
                     full_txt,
@@ -6924,6 +7156,8 @@ class AppController(QObject):
                     local_user_name=local_name,
                     calendar_attendees=re_cal_atts,
                     calendar_organizer=str(m_obj.get("calendar_organizer") or ""),
+                    recording_coverage=re_cov_obj or None,
+                    recording_coverage_note=str(re_cov_obj.get("coverage_note") or ""),
                 )
                 self.db.clear_meeting_outcomes(mid, preserve_completed=True)
                 for act in analysis.get("action_items", []):
@@ -6995,7 +7229,7 @@ class AppController(QObject):
                             self.knowledge_store.ingest_meeting_knowledge(mid, k_items)
                     self.knowledge_store.index_meeting(mid)
                 actions_str = "\n".join(
-                    f"- [ ] [{a.get('owner') or 'Owner needed'}] {a['description']}"
+                    f"- [ ] [{a.get('owner') or 'Owner Not Assigned'}] {a['description']}"
                     for a in analysis.get("action_items", [])
                 ) or "- [ ] No explicit action items detected."
                 decisions_str = "\n".join(
@@ -7016,6 +7250,8 @@ class AppController(QObject):
                     open_questions_json=json.dumps(analysis.get("open_questions") or [], ensure_ascii=False),
                     requirements_json=json.dumps(analysis.get("requirements_specs") or [], ensure_ascii=False),
                     options_json=json.dumps(analysis.get("options_discussed") or [], ensure_ascii=False),
+                    canonical_intelligence_json=json.dumps(analysis.get("canonical_intelligence") or {}, ensure_ascii=False),
+                    recording_coverage_json=json.dumps(re_cov_obj, ensure_ascii=False) if re_cov_obj else str(m_obj.get("recording_coverage_json") or ""),
                     llm_model_used=str(analysis.get("llm_model") or ""),
                     llm_device_used=str(analysis.get("llm_device") or ""),
                     llm_fallback_reason=str(analysis.get("llm_fallback_reason") or ""),

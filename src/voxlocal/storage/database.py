@@ -505,7 +505,20 @@ class LocalDatabase:
                 ("post_call_stage", "ALTER TABLE meetings ADD COLUMN post_call_stage TEXT DEFAULT '';"),
                 ("post_call_status_message", "ALTER TABLE meetings ADD COLUMN post_call_status_message TEXT DEFAULT '';"),
                 ("post_call_engine_summary", "ALTER TABLE meetings ADD COLUMN post_call_engine_summary TEXT DEFAULT '';"),
+                ("scheduled_start_at", "ALTER TABLE meetings ADD COLUMN scheduled_start_at TEXT DEFAULT '';"),
+                ("scheduled_end_at", "ALTER TABLE meetings ADD COLUMN scheduled_end_at TEXT DEFAULT '';"),
+                ("meeting_detected_at", "ALTER TABLE meetings ADD COLUMN meeting_detected_at TEXT DEFAULT '';"),
+                ("recording_started_at", "ALTER TABLE meetings ADD COLUMN recording_started_at TEXT DEFAULT '';"),
+                ("recording_ended_at", "ALTER TABLE meetings ADD COLUMN recording_ended_at TEXT DEFAULT '';"),
+                ("recording_paused_sec", "ALTER TABLE meetings ADD COLUMN recording_paused_sec REAL DEFAULT 0.0;"),
+                ("recording_coverage_json", "ALTER TABLE meetings ADD COLUMN recording_coverage_json TEXT DEFAULT '{}';"),
+                ("calendar_attendees_json", "ALTER TABLE meetings ADD COLUMN calendar_attendees_json TEXT DEFAULT '[]';"),
+                ("live_participant_events_json", "ALTER TABLE meetings ADD COLUMN live_participant_events_json TEXT DEFAULT '[]';"),
+                ("canonical_intelligence_json", "ALTER TABLE meetings ADD COLUMN canonical_intelligence_json TEXT DEFAULT '{}';"),
                 ("raw_text", "ALTER TABLE transcript_segments ADD COLUMN raw_text TEXT DEFAULT '';"),
+                ("raw_speaker", "ALTER TABLE transcript_segments ADD COLUMN raw_speaker TEXT DEFAULT '';"),
+                ("speaker_confidence", "ALTER TABLE transcript_segments ADD COLUMN speaker_confidence REAL DEFAULT NULL;"),
+                ("speaker_resolution_source", "ALTER TABLE transcript_segments ADD COLUMN speaker_resolution_source TEXT DEFAULT '';"),
                 ("is_uncertain", "ALTER TABLE transcript_segments ADD COLUMN is_uncertain INTEGER DEFAULT 0;"),
                 ("normalized_text", "ALTER TABLE transcript_segments ADD COLUMN normalized_text TEXT DEFAULT '';"),
                 ("corrected_text", "ALTER TABLE transcript_segments ADD COLUMN corrected_text TEXT DEFAULT '';"),
@@ -559,6 +572,7 @@ class LocalDatabase:
                     location TEXT DEFAULT '',
                     join_url TEXT DEFAULT '',
                     attendees TEXT DEFAULT '',
+                    attendees_json TEXT DEFAULT '[]',
                     organizer TEXT DEFAULT '',
                     platform TEXT DEFAULT 'generic',
                     is_online INTEGER DEFAULT 0,
@@ -677,6 +691,7 @@ class LocalDatabase:
                 "ALTER TABLE calendar_events ADD COLUMN is_all_day INTEGER DEFAULT 0;",
                 "ALTER TABLE calendar_events ADD COLUMN response_status TEXT DEFAULT '';",
                 "ALTER TABLE calendar_events ADD COLUMN show_as TEXT DEFAULT '';",
+                "ALTER TABLE calendar_events ADD COLUMN attendees_json TEXT DEFAULT '[]';",
                 # action_items rich fields
                 "ALTER TABLE action_items ADD COLUMN priority TEXT DEFAULT '';",
                 "ALTER TABLE action_items ADD COLUMN context TEXT DEFAULT '';",
@@ -1153,19 +1168,24 @@ class LocalDatabase:
         calendar_provider: str = "",
         calendar_account_id: str = "",
         user_id: str = "default",
+        scheduled_start_at: str = "",
+        scheduled_end_at: str = "",
+        meeting_detected_at: str = "",
+        recording_started_at: str = "",
+        calendar_attendees_json: str = "[]",
     ) -> int:
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_local = datetime.now().astimezone()
+        now = now_local.strftime("%Y-%m-%d %H:%M:%S")
+        rec_start_iso = str(recording_started_at or "").strip()
         eff_tz = str(timezone or "").strip()
         eff_off = utc_offset_min
         if not eff_tz or eff_tz.lower() in ("utc", "local"):
-            local_dt = datetime.now().astimezone()
-            eff_tz = local_dt.tzname() or "Local"
-            if eff_off is None and local_dt.utcoffset() is not None:
-                eff_off = int(local_dt.utcoffset().total_seconds() // 60)
+            eff_tz = now_local.tzname() or "Local"
+            if eff_off is None and now_local.utcoffset() is not None:
+                eff_off = int(now_local.utcoffset().total_seconds() // 60)
         elif eff_off is None:
-            local_dt = datetime.now().astimezone()
-            if local_dt.utcoffset() is not None:
-                eff_off = int(local_dt.utcoffset().total_seconds() // 60)
+            if now_local.utcoffset() is not None:
+                eff_off = int(now_local.utcoffset().total_seconds() // 60)
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
@@ -1175,8 +1195,9 @@ class LocalDatabase:
                     folder_id, meeting_type, source_platform, engagement_score, sentiment_score, topics,
                     timezone, utc_offset_min,
                     calendar_event_id, calendar_join_url, calendar_attendees, calendar_organizer, calendar_provider,
-                    calendar_account_id, user_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'recording', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    calendar_account_id, user_id,
+                    scheduled_start_at, scheduled_end_at, meeting_detected_at, recording_started_at, calendar_attendees_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'recording', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     title,
@@ -1204,6 +1225,11 @@ class LocalDatabase:
                     calendar_provider,
                     calendar_account_id,
                     user_id or "default",
+                    str(scheduled_start_at or ""),
+                    str(scheduled_end_at or ""),
+                    str(meeting_detected_at or ""),
+                    rec_start_iso,
+                    str(calendar_attendees_json or "[]"),
                 ),
             )
             conn.commit()
@@ -1423,6 +1449,16 @@ class LocalDatabase:
             "open_questions_json",
             "requirements_json",
             "options_json",
+            "scheduled_start_at",
+            "scheduled_end_at",
+            "meeting_detected_at",
+            "recording_started_at",
+            "recording_ended_at",
+            "recording_paused_sec",
+            "recording_coverage_json",
+            "calendar_attendees_json",
+            "live_participant_events_json",
+            "canonical_intelligence_json",
         }
         fields = {k: v for k, v in kwargs.items() if k in allowed}
         if not fields:
@@ -1645,6 +1681,9 @@ class LocalDatabase:
                     unc_json = json.dumps(list(seg.get("uncertainty_reasons") or []))
                     rec_json = json.dumps(seg.get("recognition_params") or {})
                     hist_json = json.dumps(list(seg.get("processing_history") or []))
+                    raw_spk = str(seg.get("raw_speaker") or speaker).strip()
+                    spk_conf = seg.get("speaker_confidence")
+                    spk_src = str(seg.get("speaker_resolution_source") or "").strip()
                     conn.execute(
                         """
                         INSERT INTO transcript_segments (
@@ -1653,8 +1692,9 @@ class LocalDatabase:
                             normalized_text, corrected_text, asr_model, asr_backend, asr_device,
                             asr_compute_type, transcript_stage, transcript_state, raw_model_score, no_speech_prob,
                             confidence_calibrated, detected_language, uncertainty_reasons_json,
-                            recognition_params_json, processing_history_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            recognition_params_json, processing_history_json,
+                            raw_speaker, speaker_confidence, speaker_resolution_source
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             meeting_id,
@@ -1682,6 +1722,9 @@ class LocalDatabase:
                             unc_json,
                             rec_json,
                             hist_json,
+                            raw_spk,
+                            spk_conf,
+                            spk_src,
                         ),
                     )
                     mm = int(start_t // 60)
@@ -1901,6 +1944,32 @@ class LocalDatabase:
             )
             conn.commit()
 
+    def set_speaker_aliases(self, meeting_id: int, aliases: Dict[str, str]) -> int:
+        """Batch upsert raw_label -> display_name speaker aliases for a meeting."""
+        if not aliases:
+            return 0
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        count = 0
+        with self._lock, self._connect() as conn:
+            for raw_label, display_name in aliases.items():
+                raw_c = str(raw_label or "").strip()
+                disp_c = str(display_name or "").strip()
+                if not raw_c or not disp_c:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO speaker_aliases (meeting_id, raw_label, display_name, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(meeting_id, raw_label) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        updated_at = excluded.updated_at
+                    """,
+                    (meeting_id, raw_c, disp_c, now_ts),
+                )
+                count += 1
+            conn.commit()
+        return count
+
     def get_speaker_aliases(self, meeting_id: int) -> Dict[str, str]:
         with self._read_connect() as conn:
             rows = conn.execute(
@@ -1965,6 +2034,16 @@ class LocalDatabase:
                 try:
                     old_vec = np.frombuffer(bytes(old_blob), dtype=np.float32)
                     if old_vec.size == actual_dim and np.all(np.isfinite(old_vec)):
+                        cos_sim = float(np.dot(old_vec, in_vec))
+                        # Guard against centroid poisoning from misidentified non-user-confirmed samples
+                        if cos_sim < 0.35 and source != "user_confirmed":
+                            logger.warning(
+                                "Skipping voiceprint merge for '%s' (cosine=%.3f < 0.35, source=%s) to prevent centroid poisoning.",
+                                disp,
+                                cos_sim,
+                                source,
+                            )
+                            return int(existing["id"])
                         # Cap historical weight at 8 so voiceprints stay accurate yet adapt to new microphones
                         w_old = float(min(old_cnt, 8))
                         w_new = 1.5 if source == "user_confirmed" else 1.0
@@ -4726,7 +4805,17 @@ class LocalDatabase:
                     et = str(ev.get("end_time") or "")
                     loc = str(ev.get("location") or "")
                     jurl = str(ev.get("join_url") or "")
-                    att = ", ".join(ev.get("attendees") or []) if isinstance(ev.get("attendees"), list) else str(ev.get("attendees") or "")
+                    raw_att_list = ev.get("attendees") or []
+                    att = ", ".join(raw_att_list) if isinstance(raw_att_list, list) else str(raw_att_list or "")
+                    att_struct = ev.get("attendees_detailed") or ev.get("attendees_json")
+                    if isinstance(att_struct, str):
+                        att_json = att_struct
+                    elif isinstance(att_struct, list) and att_struct:
+                        att_json = json.dumps(att_struct)
+                    elif isinstance(raw_att_list, list) and raw_att_list:
+                        att_json = json.dumps([{"name": str(x)} for x in raw_att_list if str(x).strip()])
+                    else:
+                        att_json = "[]"
                     org = str(ev.get("organizer") or "")
                     plat = str(ev.get("platform") or "generic")
                     is_on = 1 if ev.get("is_online") else 0
@@ -4758,7 +4847,15 @@ class LocalDatabase:
                     et = et_dt.isoformat() if hasattr(et_dt, "isoformat") else str(et_dt or "")
                     loc = str(getattr(ev, "location", "") or "")
                     jurl = str(getattr(ev, "join_url", "") or "")
-                    att = ", ".join(getattr(ev, "attendees", []) or [])
+                    raw_att_obj = getattr(ev, "attendees", []) or []
+                    att = ", ".join(raw_att_obj)
+                    att_det_obj = getattr(ev, "attendees_detailed", None)
+                    if isinstance(att_det_obj, list) and att_det_obj:
+                        att_json = json.dumps(att_det_obj)
+                    elif isinstance(raw_att_obj, list) and raw_att_obj:
+                        att_json = json.dumps([{"name": str(x)} for x in raw_att_obj if str(x).strip()])
+                    else:
+                        att_json = "[]"
                     org = str(getattr(ev, "organizer", "") or "")
                     plat = str(getattr(ev, "platform", "generic") or "generic")
                     is_on = 1 if getattr(ev, "is_online", False) else 0
@@ -4782,17 +4879,17 @@ class LocalDatabase:
                         calendar_id, calendar_name, ical_uid, series_master_id,
                         is_modified_occurrence, timezone_name, conference_id,
                         title, start_time, end_time, location, join_url,
-                        attendees, organizer, platform, is_online, is_cancelled,
+                        attendees, attendees_json, organizer, platform, is_online, is_cancelled,
                         is_all_day, is_recurring, response_status, show_as, description, source_accounts_json,
                         source_providers_json, source_event_ids_json, last_synced_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ev_id, uid, ev_acc, ptype, pacc,
                         cal_id, cal_name, ical_uid, series_id,
                         mod_occ, tz_name, conf_id,
                         title, st, et, loc, jurl,
-                        att, org, plat, is_on, is_canc,
+                        att, att_json, org, plat, is_on, is_canc,
                         is_allday, is_rec, resp_st, show_as, desc, src_accs, src_provs, src_ids, now,
                     ),
                 )
@@ -4825,13 +4922,24 @@ class LocalDatabase:
             conn.commit()
             return cur.rowcount
 
-    def clear_calendar_events_for_account(self, account_id: str, user_id: str = "default") -> int:
+    def clear_calendar_events_for_account(
+        self,
+        account_id: str,
+        user_id: str = "default",
+        since_iso: Optional[str] = None,
+    ) -> int:
         uid = user_id or "default"
         with self._lock, self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM calendar_events WHERE user_id = ? AND account_id = ?",
-                (uid, account_id),
-            )
+            if since_iso:
+                cur = conn.execute(
+                    "DELETE FROM calendar_events WHERE user_id = ? AND account_id = ? AND start_time >= ?",
+                    (uid, account_id, since_iso),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM calendar_events WHERE user_id = ? AND account_id = ?",
+                    (uid, account_id),
+                )
             conn.commit()
             return cur.rowcount
 
@@ -4869,7 +4977,22 @@ class LocalDatabase:
                 d["is_recurring"] = bool(d.get("is_recurring"))
                 d["is_modified_occurrence"] = bool(d.get("is_modified_occurrence"))
                 att_raw = d.get("attendees") or ""
-                d["attendees"] = [a.strip() for a in att_raw.split(",") if a.strip()]
+                att_detailed: List[Dict[str, Any]] = []
+                try:
+                    parsed_att = json.loads(d.get("attendees_json") or "[]")
+                    if isinstance(parsed_att, list):
+                        att_detailed = [x for x in parsed_att if isinstance(x, dict)]
+                except Exception:
+                    att_detailed = []
+                d["attendees_detailed"] = att_detailed
+                if att_detailed:
+                    d["attendees"] = [
+                        str(x.get("display") or x.get("name") or x.get("email") or "").strip()
+                        for x in att_detailed
+                        if str(x.get("display") or x.get("name") or x.get("email") or "").strip()
+                    ]
+                else:
+                    d["attendees"] = [a.strip() for a in att_raw.split(",") if a.strip()]
                 for jcol, key in [
                     ("source_accounts_json", "source_accounts"),
                     ("source_providers_json", "source_providers"),

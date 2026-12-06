@@ -1133,14 +1133,28 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
         )
 
         attendees: List[str] = []
+        attendees_detailed: List[Dict[str, Any]] = []
         for att in item.get("attendees", []):
             em_data = att.get("emailAddress") or {}
             a_name = str(em_data.get("name") or "").strip()
             a_email = str(em_data.get("address") or "").strip()
-            if a_name:
-                attendees.append(f"{a_name} ({a_email})" if (a_email and a_name != a_email) else a_name)
-            elif a_email:
-                attendees.append(a_email)
+            a_type = str(att.get("type") or "").strip().lower()
+            a_resp = str((att.get("status") or {}).get("response") or "").strip().lower()
+            is_res = a_type == "resource"
+            is_declined_att = a_resp == "declined"
+            disp = f"{a_name} ({a_email})" if (a_name and a_email and a_name != a_email) else (a_name or a_email)
+            if disp:
+                attendees_detailed.append({
+                    "name": a_name,
+                    "email": a_email,
+                    "display": disp,
+                    "response": a_resp,
+                    "role": a_type or "required",
+                    "is_resource": is_res,
+                    "is_self": bool(a_email and self._account_upn and a_email.lower() == self._account_upn.lower()),
+                })
+                if not is_res and not is_declined_att:
+                    attendees.append(disp)
 
         online_mtg = item.get("onlineMeeting") or {}
         join_url = online_mtg.get("joinUrl")
@@ -1201,6 +1215,7 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
             conference_id=str(online_mtg.get("conferenceId") or ""),
             response_status=resp_status,
             show_as=show_as,
+            attendees_detailed=attendees_detailed,
         )
         return meeting, False, m_id
 
@@ -1338,8 +1353,9 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
                 return []
 
         now_dt = datetime.now(timezone.utc)
+        lookback_dt = now_dt - timedelta(minutes=60)
         end_dt = now_dt + timedelta(minutes=max(15, window_minutes))
-        start_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        start_iso = lookback_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         cal_name_map = {c.get("id", ""): c.get("name", "") for c in self._available_calendars}
@@ -1353,7 +1369,7 @@ class MsGraphCalendarProvider(BaseCalendarProvider):
             url: Optional[str] = (
                 f"{self.GRAPH_BASE_URL}{base_path}"
                 f"?startDateTime={start_iso}&endDateTime={end_iso}"
-                f"&$select=id,subject,start,end,location,organizer,attendees,onlineMeeting,isCancelled,sensitivity,body,iCalUId,seriesMasterId,type"
+                f"&$select=id,subject,start,end,location,organizer,attendees,onlineMeeting,isCancelled,isAllDay,responseStatus,showAs,sensitivity,body,iCalUId,seriesMasterId,type"
                 f"&$top=100"
             )
             max_pages = 10

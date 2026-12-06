@@ -876,7 +876,13 @@ class UnifiedCalendarEngine(QObject):
                     # Return full active set for this account from DB so cache has unchanged + delta updates
                     items = self._load_cached_account_meetings(key)
                 else:
-                    self._db.clear_calendar_events_for_account(key, user_id=self.user_id)
+                    # Prune only future/windowed events when non-ICS providers poll forward-only,
+                    # preserving recently ended meetings for retroactive linking & recording coverage!
+                    if ptype == CalendarProviderType.ICS.value:
+                        self._db.clear_calendar_events_for_account(key, user_id=self.user_id)
+                    else:
+                        prune_since = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
+                        self._db.clear_calendar_events_for_account(key, user_id=self.user_id, since_iso=prune_since)
                     if items:
                         self._db.upsert_calendar_events(items, user_id=self.user_id, account_id=key)
             except Exception as exc:

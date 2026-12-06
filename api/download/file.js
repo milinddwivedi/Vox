@@ -12,11 +12,13 @@ const CONFIGURED_RELEASE_URL = (process.env.VOX_RELEASE_DOWNLOAD_URL || '').trim
 
 const DEFAULT_PRIVATE_ARTIFACT_ORIGIN =
   CONFIGURED_RELEASE_URL ||
-  'https://github.com/milinddwivedi/vox-releases/releases/download/v2.14.1/VoxLocal-Setup.exe';
+  'https://github.com/milinddwivedi/vox-releases/releases/download/v2.15.0/VoxLocal-Setup.exe';
 
 const RELEASE_DOWNLOAD_URLS = {
-  'releases/2.14.1/VoxLocal-Setup.exe':
+  'releases/2.15.0/VoxLocal-Setup.exe':
     CONFIGURED_RELEASE_URL ||
+    'https://github.com/milinddwivedi/vox-releases/releases/download/v2.15.0/VoxLocal-Setup.exe',
+  'releases/2.14.1/VoxLocal-Setup.exe':
     'https://github.com/milinddwivedi/vox-releases/releases/download/v2.14.1/VoxLocal-Setup.exe',
   'releases/2.14.0/VoxLocal-Setup.exe':
     'https://github.com/milinddwivedi/vox-releases/releases/download/v2.14.0/VoxLocal-Setup.exe',
@@ -64,12 +66,13 @@ const RELEASE_DOWNLOAD_URLS = {
     'https://github.com/milinddwivedi/vox-releases/releases/download/v2.3.0/VoxLocal-Setup.exe',
   'VoxLocal-Setup.exe':
     CONFIGURED_RELEASE_URL ||
-    'https://github.com/milinddwivedi/vox-releases/releases/download/v2.14.1/VoxLocal-Setup.exe',
+    'https://github.com/milinddwivedi/vox-releases/releases/download/v2.15.0/VoxLocal-Setup.exe',
   'releases/2.1.0/VoxLocal-Setup.exe':
     'https://github.com/milinddwivedi/vox-releases/releases/download/v2.1.0/VoxLocal-Setup.exe',
 };
 
 const ALLOWED_ARTIFACTS = new Set([
+  'releases/2.15.0/VoxLocal-Setup.exe',
   'releases/2.14.1/VoxLocal-Setup.exe',
   'releases/2.14.0/VoxLocal-Setup.exe',
   'releases/2.13.1/VoxLocal-Setup.exe',

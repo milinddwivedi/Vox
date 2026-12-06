@@ -1792,7 +1792,14 @@ class VoxInteractiveTranscriptTab(QWidget):
         )
         if ok and new_name and new_name.strip() and new_name.strip() != old_name:
             clean_new = new_name.strip()
-            if self.db and self.meeting_id and hasattr(self.db, "rename_meeting_speaker"):
+            # Prefer the connected controller slot (rename_meeting_speaker_and_reindex) when wired so
+            # speaker profiles, aliases, voiceprints, and RAG stay in sync without double-renaming SQLite.
+            has_controller_slot = False
+            try:
+                has_controller_slot = self.receivers(self.speaker_renamed) > 0
+            except Exception:
+                has_controller_slot = False
+            if (not has_controller_slot) and self.db and self.meeting_id and hasattr(self.db, "rename_meeting_speaker"):
                 try:
                     self.db.rename_meeting_speaker(int(self.meeting_id), old_name, clean_new)
                 except Exception as exc:
@@ -2056,32 +2063,37 @@ def _resolve_browser_fit_width(browser: QTextBrowser, width_hint: int = 0) -> in
     if width_hint >= 180:
         return int(width_hint)
     vp = browser.viewport()
-    if vp is not None and browser.isVisible() and vp.width() >= 180:
+    if vp is not None and vp.width() >= 180:
         return int(vp.width())
-    # Walk up ancestors to borrow the live QScrollArea viewport width (minus unified card padding)
+    # Walk up ancestors to borrow the live QScrollArea viewport width (minus unified card + scrollbar padding)
     anc = browser.parentWidget()
     while anc is not None:
         if isinstance(anc, QScrollArea) and anc.viewport() is not None and anc.viewport().width() >= 240:
-            return max(180, int(anc.viewport().width()) - 56)
-        if anc.isVisible() and anc.width() >= 260:
-            w_cand = int(anc.width()) - 56
+            return max(180, int(anc.viewport().width()) - 76)
+        if anc.width() >= 260:
+            w_cand = int(anc.width()) - 84
             if w_cand >= 180:
                 return w_cand
         anc = anc.parentWidget()
-    if vp is not None and vp.width() >= 180:
-        return int(vp.width())
     return 580
 
 
 def _fit_browser_height(browser: QTextBrowser, min_h: int = 44, width_hint: int = 0) -> None:
-    """Resize a QTextBrowser cleanly to its content height so outer scrolling never traps or leaves blank gaps."""
+    """Resize a QTextBrowser cleanly to its exact wrapped content height so text never clips or leaves blank gaps."""
     doc = browser.document()
     if doc is None:
         return
-    eff_w = _resolve_browser_fit_width(browser, width_hint=width_hint)
+    vp = browser.viewport()
+    live_vp_w = vp.width() if (vp is not None and vp.width() >= 180) else 0
+    if live_vp_w >= 180:
+        eff_w = max(160, live_vp_w - 6)
+    else:
+        eff_w = max(160, _resolve_browser_fit_width(browser, width_hint=width_hint) - 8)
+    doc.setDocumentMargin(3.0)
     doc.setTextWidth(float(eff_w))
-    raw_h = doc.size().height()
-    h = max(int(min_h), int(raw_h + 0.999) + 12)
+    layout = doc.documentLayout()
+    raw_h = layout.documentSize().height() if layout is not None else doc.size().height()
+    h = max(int(min_h), int(raw_h + 0.999) + 16)
     if hasattr(browser, "_min_fit_height"):
         browser._min_fit_height = int(min_h)
     if hasattr(browser, "_last_fit_width"):
@@ -2294,7 +2306,11 @@ class VoxSummaryDeliverablesTab(QWidget):
         r_row1_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         r_row1_scroll.setFixedHeight(36)
         r_row1_scroll.setMinimumWidth(0)
+        r_row1_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        if r_row1_scroll.viewport() is not None:
+            r_row1_scroll.viewport().setStyleSheet("background: transparent;")
         r_row1_host = QWidget()
+        r_row1_host.setStyleSheet("background: transparent;")
         r_row1_host.setMinimumWidth(0)
         r_row1 = QHBoxLayout(r_row1_host)
         r_row1.setContentsMargins(0, 0, 0, 0)
@@ -2308,9 +2324,9 @@ class VoxSummaryDeliverablesTab(QWidget):
         self.detail_mode_control.selection_changed.connect(self._on_detail_mode_changed)
         r_row1.addWidget(self.detail_mode_control)
 
-        self.search_summary_input = VoxSearchField("Filter...")
-        self.search_summary_input.setMinimumWidth(80)
-        self.search_summary_input.setMaximumWidth(140)
+        self.search_summary_input = VoxSearchField("Filter summary...")
+        self.search_summary_input.setMinimumWidth(96)
+        self.search_summary_input.setMaximumWidth(175)
         self.search_summary_input.textChanged.connect(self._on_summary_search_changed)
         r_row1.addWidget(self.search_summary_input)
 
@@ -2337,6 +2353,7 @@ class VoxSummaryDeliverablesTab(QWidget):
         self.feedback_pill = VoxInlineFeedbackPill(parent=ribbon, theme=self.theme)
         r_row1.addWidget(self.feedback_pill)
 
+        # Hidden backward-compat hook (consolidated into single clean Copy menu button)
         self.btn_copy_overall = AnimatedPushButton("")
         self.btn_copy_overall.setFixedSize(28, 28)
         self.btn_copy_overall.setIconSize(QSize(14, 14))
@@ -2344,15 +2361,18 @@ class VoxSummaryDeliverablesTab(QWidget):
         self.btn_copy_overall.setToolTip("Copy Brief Summary")
         self.btn_copy_overall.setAccessibleName("Copy overall summary")
         self.btn_copy_overall.clicked.connect(self._copy_overall_summary)
+        self.btn_copy_overall.setVisible(False)
         r_row1.addWidget(self.btn_copy_overall)
 
         self.btn_copy_menu = AnimatedPushButton("Copy")
         self.btn_copy_menu.setIconSize(QSize(13, 13))
+        self.btn_copy_menu.setToolTip("Copy Brief, Detailed, or individual summary sections")
         self.btn_copy_menu.clicked.connect(self._show_copy_menu)
         r_row1.addWidget(self.btn_copy_menu)
 
         self.btn_export_menu = AnimatedPushButton("Export")
         self.btn_export_menu.setIconSize(QSize(13, 13))
+        self.btn_export_menu.setToolTip("Export PDF, HTML, Markdown, Plain Text, or JSON")
         self.btn_export_menu.clicked.connect(self._show_export_menu)
         r_row1.addWidget(self.btn_export_menu)
 
@@ -2365,6 +2385,7 @@ class VoxSummaryDeliverablesTab(QWidget):
 
         self.lbl_summary_save_status = QLabel("✓ Saved")
         self.lbl_summary_save_status.setObjectName("summarySaveStatus")
+        self.lbl_summary_save_status.setContentsMargins(2, 0, 4, 0)
         r_row1.addWidget(self.lbl_summary_save_status)
 
         self.lbl_decision_count = QLabel("0 Decisions")
@@ -2442,36 +2463,72 @@ class VoxSummaryDeliverablesTab(QWidget):
         self.lbl_llm_fallback_banner.setVisible(False)
         c_layout.addWidget(self.lbl_llm_fallback_banner)
 
-        # Single Unified Editorial Summary Document Box (Brief | Detailed sections + per-section Copy)
+        # Single Unified Editorial Summary Document Box (Google Material Design 3)
         self.unified_doc_card = QFrame()
         self.unified_doc_card.setObjectName("unifiedSummaryDocCard")
         self.unified_doc_card.setMinimumWidth(0)
         doc_layout = QVBoxLayout(self.unified_doc_card)
-        doc_layout.setContentsMargins(20, 18, 20, 18)
-        doc_layout.setSpacing(4)
+        doc_layout.setContentsMargins(24, 22, 24, 22)
+        doc_layout.setSpacing(6)
 
         doc_hdr = QHBoxLayout()
-        doc_hdr.setSpacing(10)
+        doc_hdr.setSpacing(12)
         doc_title_col = QVBoxLayout()
-        doc_title_col.setSpacing(2)
+        doc_title_col.setSpacing(4)
+
+        self.lbl_doc_eyebrow = QLabel("BRIEF SUMMARY")
+        self.lbl_doc_eyebrow.setObjectName("summaryDocEyebrow")
+        self.lbl_doc_eyebrow.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        doc_title_col.addWidget(self.lbl_doc_eyebrow)
+
         self.lbl_doc_title = QLabel("Meeting Summary")
         self.lbl_doc_title.setWordWrap(True)
         self.lbl_doc_title.setMinimumWidth(0)
         doc_title_col.addWidget(self.lbl_doc_title)
+
         self.lbl_doc_meta = QLabel("")
         self.lbl_doc_meta.setWordWrap(True)
         self.lbl_doc_meta.setMinimumWidth(0)
         doc_title_col.addWidget(self.lbl_doc_meta)
         doc_hdr.addLayout(doc_title_col, 1)
 
+        # Hidden backward-compat button (consolidated into single Copy button in top ribbon)
         self.btn_doc_copy_all = AnimatedPushButton("Copy Brief Summary")
         self.btn_doc_copy_all.setIconSize(QSize(13, 13))
         self.btn_doc_copy_all.setFixedHeight(28)
         self.btn_doc_copy_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_doc_copy_all.setToolTip("Copy complete Brief Summary to clipboard")
         self.btn_doc_copy_all.clicked.connect(self._copy_overall_summary)
+        self.btn_doc_copy_all.setVisible(False)
         doc_hdr.addWidget(self.btn_doc_copy_all, 0, Qt.AlignmentFlag.AlignTop)
         doc_layout.addLayout(doc_hdr)
+
+        # Wrapping Participant Avatar Chips Strip
+        self.participants_strip_host = QWidget()
+        self.participants_strip_host.setMinimumWidth(0)
+        self.participants_strip_layout = VoxFlowLayout(self.participants_strip_host, margin=0, h_spacing=6, v_spacing=5)
+        self.participants_strip_host.setVisible(False)
+        doc_layout.addWidget(self.participants_strip_host)
+
+        # Conditional Calm Recording Coverage Banner (Partial / Late-Start Capture Notice)
+        self.coverage_banner = QFrame()
+        self.coverage_banner.setObjectName("recordingCoverageBanner")
+        cov_lay = QHBoxLayout(self.coverage_banner)
+        cov_lay.setContentsMargins(12, 8, 12, 8)
+        cov_lay.setSpacing(8)
+        self.lbl_coverage_notice = QLabel("")
+        self.lbl_coverage_notice.setWordWrap(True)
+        self.lbl_coverage_notice.setMinimumWidth(0)
+        cov_lay.addWidget(self.lbl_coverage_notice, 1)
+        self.coverage_banner.setVisible(False)
+        doc_layout.addWidget(self.coverage_banner)
+
+        # Clickable At-a-Glance Summary KPI Strip
+        self.kpi_strip_host = QWidget()
+        self.kpi_strip_host.setMinimumWidth(0)
+        self.kpi_strip_layout = VoxFlowLayout(self.kpi_strip_host, margin=0, h_spacing=8, v_spacing=6)
+        self.kpi_strip_host.setVisible(False)
+        doc_layout.addWidget(self.kpi_strip_host)
 
         self.doc_header_divider = QFrame()
         self.doc_header_divider.setObjectName("summaryDocDivider")
@@ -2734,7 +2791,10 @@ class VoxSummaryDeliverablesTab(QWidget):
 
     def _on_detail_mode_changed(self, mode: str) -> None:
         self._detail_mode = "detailed" if str(mode).lower() == "detailed" else "brief"
-        self._refresh_summary_browser()
+        if hasattr(self, "lbl_doc_eyebrow"):
+            self.lbl_doc_eyebrow.setText("DETAILED SUMMARY" if self._detail_mode == "detailed" else "BRIEF SUMMARY")
+        self._rebuild_report_model()
+        self._render_all_sections()
         self._update_copy_overall_labels()
         self._apply_detail_mode_visibility()
         self._refit_all_browsers()
@@ -2742,6 +2802,10 @@ class VoxSummaryDeliverablesTab(QWidget):
 
     def _on_summary_search_changed(self, text: str) -> None:
         self._summary_search_query = str(text or "").strip().lower()
+        if hasattr(self, "decisions_widget") and hasattr(self.decisions_widget, "set_search_filter"):
+            self.decisions_widget.set_search_filter(self._summary_search_query)
+        if hasattr(self, "actions_widget") and hasattr(self.actions_widget, "set_search_filter"):
+            self.actions_widget.set_search_filter(self._summary_search_query)
         self._render_all_sections()
         self._apply_detail_mode_visibility()
 
@@ -2819,6 +2883,11 @@ class VoxSummaryDeliverablesTab(QWidget):
             card.set_collapsed(collapsed)
 
     def _jump_to_section(self, key: str) -> None:
+        if self._detail_mode == "brief" and key in ("topics", "requirements", "options", "risks", "questions", "followups"):
+            if hasattr(self, "detail_mode_control") and hasattr(self.detail_mode_control, "set_current"):
+                self.detail_mode_control.set_current("detailed", emit=True)
+            else:
+                self._on_detail_mode_changed("detailed")
         card = self._section_cards.get(key)
         if card is None:
             return
@@ -2902,13 +2971,29 @@ class VoxSummaryDeliverablesTab(QWidget):
             self.doc_header_divider.setStyleSheet(
                 f"QFrame#summaryDocDivider {{ background-color: {t['line']}; border: none; }}"
             )
+        if hasattr(self, "lbl_doc_eyebrow"):
+            self.lbl_doc_eyebrow.setStyleSheet(
+                f"font-size: 10px; font-weight: 700; letter-spacing: 0.08em; "
+                f"color: {t['accent_dawn_text']}; background-color: {t['accent_dawn']}; "
+                f"border-radius: 5px; padding: 2px 8px;"
+            )
         if hasattr(self, "lbl_doc_title"):
             self.lbl_doc_title.setStyleSheet(
-                f"font-size: 16px; font-weight: 700; color: {t['text_primary']}; background: transparent; border: none;"
+                f"font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: {t['text_primary']}; background: transparent; border: none;"
             )
         if hasattr(self, "lbl_doc_meta"):
             self.lbl_doc_meta.setStyleSheet(
-                f"font-size: 12px; color: {t['text_muted']}; background: transparent; border: none;"
+                f"font-size: 12.5px; color: {t['text_secondary']}; background: transparent; border: none;"
+            )
+        if hasattr(self, "coverage_banner"):
+            self.coverage_banner.setStyleSheet(
+                f"QFrame#recordingCoverageBanner {{ background-color: {t['status_warning_bg']}; "
+                f"border: 1px solid {t['outline_variant']}; border-left: 3px solid {t['status_warning']}; "
+                f"border-radius: 8px; }}"
+            )
+        if hasattr(self, "lbl_coverage_notice"):
+            self.lbl_coverage_notice.setStyleSheet(
+                f"font-size: 12px; color: {t['status_warning_text']}; font-weight: 500; background: transparent; border: none;"
             )
         edit_css = (
             f"QTextEdit {{ background-color: {t['input_bg']}; color: {t['text_primary']}; "
@@ -2941,7 +3026,17 @@ class VoxSummaryDeliverablesTab(QWidget):
         browser_css = (
             f"QTextBrowser {{ background: transparent; color: {t['text_primary']}; border: none; padding: 0px; }}"
         )
-        for br in (self.overview_browser, self.summary_browser, self.takeaways_browser, self.topics_browser, self.followups_browser, self.risks_browser, self.questions_browser):
+        for br in (
+            self.overview_browser,
+            self.summary_browser,
+            self.takeaways_browser,
+            self.topics_browser,
+            self.requirements_browser,
+            self.options_browser,
+            self.followups_browser,
+            self.risks_browser,
+            self.questions_browser,
+        ):
             br.setStyleSheet(browser_css)
         if hasattr(self, "search_summary_input"):
             self.search_summary_input.setStyleSheet(
@@ -3251,31 +3346,153 @@ class VoxSummaryDeliverablesTab(QWidget):
             self.lbl_summary_save_status.setStyleSheet(
                 f"color: {t['status_success_text']}; font-size: 11px; font-weight: 700;"
             )
+            if hasattr(self, "lbl_doc_eyebrow"):
+                self.lbl_doc_eyebrow.setText("DETAILED SUMMARY" if self._detail_mode == "detailed" else "BRIEF SUMMARY")
             if hasattr(self, "lbl_doc_title"):
                 self.lbl_doc_title.setText(str(self.meeting_data.get("title") or "Meeting Summary"))
-            if hasattr(self, "lbl_doc_meta"):
-                date_local = format_meeting_local_datetime(
-                    self.meeting_data.get("created_at") or self.meeting_data.get("started_at"),
-                    str(self.meeting_data.get("timezone") or ""),
-                )
-                dur_s = float(self.meeting_data.get("duration_sec") or 0.0)
-                dur_lbl = format_seconds_hms(dur_s) if dur_s > 0 else ""
-                plat = str(self.meeting_data.get("source_platform") or "").strip()
-                meta_parts = [p for p in (date_local, dur_lbl, plat) if p]
-                self.lbl_doc_meta.setText("  ·  ".join(meta_parts))
-            self._clean_counts["decisions"] = len(decisions)
-            self._clean_counts["actions"] = len(actions)
+            self._rebuild_report_model()
+            self._render_document_header()
             self._render_all_sections()
-            followups_list = self._clean_followups_list()
-            oq_list = self._clean_open_questions_list()
-            self.card_followups.set_collapsed(len(followups_list) == 0)
-            self.card_risks.set_collapsed(self._clean_counts.get("risks", 0) == 0)
-            self.card_questions.set_collapsed(len(oq_list) == 0)
-            self.card_checklists.set_collapsed(len(actions) == 0)
+            rep = self._report_model or {}
+            det_v = rep.get("detailed") or {}
+            self.card_followups.set_collapsed(len(det_v.get("follow_ups") or []) == 0)
+            self.card_risks.set_collapsed(len(det_v.get("risks") or []) == 0)
+            self.card_questions.set_collapsed(len(det_v.get("open_questions") or []) == 0)
+            self.card_checklists.set_collapsed(len(det_v.get("action_items") or []) == 0)
             self._update_copy_overall_labels()
             self._apply_detail_mode_visibility()
         finally:
             self._is_loading = False
+
+    def _rebuild_report_model(self) -> Dict[str, Any]:
+        from voxlocal.engine.report_model import build_meeting_report_model
+
+        db = self.db or (getattr(self.engine, "db", None) if self.engine else None)
+        self._report_model = build_meeting_report_model(
+            self.meeting_data or {},
+            detail_mode=self._detail_mode,
+            db=db,
+        )
+        # Keep Decisions and Action Items widgets driven from the exact same canonical model
+        det = self._report_model.get("detailed") or {}
+        brief = self._report_model.get("brief") or {}
+        if self._detail_mode == "brief":
+            shown_decs = list(brief.get("confirmed_decisions") or []) + list(brief.get("pending_proposals") or [])
+            shown_acts = list(brief.get("top_actions") or [])
+        else:
+            shown_decs = list(det.get("all_decisions") or [])
+            shown_acts = list(det.get("action_items") or [])
+
+        self.decisions_widget.set_decisions(shown_decs)
+        self.card_decisions.set_count_badge(f"{len(shown_decs)}" if shown_decs else "")
+        self.lbl_decision_count.setText(f"{len(shown_decs)} Decisions")
+        self._clean_counts["decisions"] = len(shown_decs)
+
+        if hasattr(self.actions_widget, "set_items"):
+            self.actions_widget.set_items(shown_acts)
+        elif hasattr(self.actions_widget, "set_action_items"):
+            self.actions_widget.set_action_items(shown_acts)
+        self.card_actions.set_count_badge(f"{len(shown_acts)}" if shown_acts else "")
+        self.lbl_action_count.setText(f"{len(shown_acts)} Action Items")
+        self._clean_counts["actions"] = len(shown_acts)
+        return self._report_model
+
+    def _render_document_header(self) -> None:
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        meta = rep.get("meta") or {}
+        counts = rep.get("counts") or {}
+        cov = meta.get("coverage") or {}
+        t = get_theme_tokens(self.theme)
+
+        if hasattr(self, "lbl_doc_title"):
+            self.lbl_doc_title.setText(str(meta.get("title") or "Meeting Summary"))
+
+        if hasattr(self, "lbl_doc_meta"):
+            rec_s = str(meta.get("recording_start_str") or "").strip()
+            sched_range = str(meta.get("scheduled_time_range") or "").strip()
+            dur_lbl = str(meta.get("duration_str") or "").strip()
+            plat = str(meta.get("platform") or "").strip()
+            parts: List[str] = []
+            if rec_s and sched_range and cov.get("late_start_sec", 0) >= 45:
+                parts.append(f"Recorded {rec_s} (Scheduled {sched_range})")
+            elif rec_s:
+                parts.append(rec_s)
+            if dur_lbl and dur_lbl != "0s":
+                parts.append(dur_lbl)
+            if plat:
+                parts.append(plat)
+            self.lbl_doc_meta.setText("  ·  ".join(parts))
+
+        # Participant Avatar Chips Strip
+        if hasattr(self, "participants_strip_layout"):
+            while self.participants_strip_layout.count():
+                it = self.participants_strip_layout.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.deleteLater()
+            participants = list(meta.get("participants") or [])
+            if participants:
+                for p in participants[:10]:
+                    pname = str(p.get("name") or "").strip()
+                    if not pname:
+                        continue
+                    if pname.lower().startswith("you"):
+                        initials = "ME"
+                    else:
+                        clean_toks = [re.sub(r"[^A-Za-z0-9]", "", tok) for tok in pname.split()]
+                        clean_toks = [tok for tok in clean_toks if tok]
+                        initials = "".join(tok[0].upper() for tok in clean_toks[:2]) or "?"
+                    chip = QLabel(f" {initials}  {pname}")
+                    chip.setStyleSheet(
+                        f"font-size: 11.5px; font-weight: 500; color: {t['text_secondary']}; "
+                        f"background-color: {t['surface_container']}; border: 1px solid {t['outline_variant']}; "
+                        f"border-radius: 11px; padding: 2px 9px 2px 6px;"
+                    )
+                    self.participants_strip_layout.addWidget(chip)
+                self.participants_strip_host.setVisible(True)
+            else:
+                self.participants_strip_host.setVisible(False)
+
+        # Conditional Calm Recording Coverage Notice
+        if hasattr(self, "coverage_banner"):
+            cov_note = str(cov.get("coverage_note") or "").strip()
+            if cov.get("is_partial_capture") and cov_note:
+                self.lbl_coverage_notice.setText(f"Recording Coverage Notice: {cov_note}")
+                self.coverage_banner.setVisible(True)
+            else:
+                self.coverage_banner.setVisible(False)
+
+        # Clickable At-a-Glance Summary KPI Strip
+        if hasattr(self, "kpi_strip_layout"):
+            while self.kpi_strip_layout.count():
+                it = self.kpi_strip_layout.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.deleteLater()
+            kpi_specs = [
+                ("decisions", f"{counts.get('confirmed_decisions', 0)} Confirmed", t["status_success_bg"], t["status_success_text"]),
+                ("decisions", f"{counts.get('proposed_validations', 0)} Pending Validation", t["status_warning_bg"], t["status_warning_text"]),
+                ("actions", f"{counts.get('action_items', 0)} Action Items", t["status_info_bg"], t["status_info_text"]),
+                ("risks", f"{counts.get('risks', 0)} Constraints & Risks", t["surface_container"], t["text_secondary"]),
+                ("questions", f"{counts.get('open_questions', 0)} Open Questions", t["surface_container"], t["text_secondary"]),
+            ]
+            shown_kpis = 0
+            for sec_key, lbl_txt, bg_c, fg_c in kpi_specs:
+                num_prefix = int(lbl_txt.split(" ", 1)[0])
+                if num_prefix <= 0:
+                    continue
+                btn = QPushButton(lbl_txt.replace("&", "&&"))
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setFixedHeight(25)
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {bg_c}; color: {fg_c}; border: 1px solid {t['outline_variant']}; "
+                    f"border-radius: 12px; padding: 2px 10px; font-size: 11.5px; font-weight: 600; }} "
+                    f"QPushButton:hover {{ border-color: {t['border']}; }}"
+                )
+                btn.clicked.connect(lambda _=False, k=sec_key: self._jump_to_section(k))
+                self.kpi_strip_layout.addWidget(btn)
+                shown_kpis += 1
+            self.kpi_strip_host.setVisible(shown_kpis > 0)
 
     def _matches_search(self, text: str) -> bool:
         if not self._summary_search_query:
@@ -3283,6 +3500,9 @@ class VoxSummaryDeliverablesTab(QWidget):
         return self._summary_search_query in str(text or "").lower()
 
     def _render_all_sections(self) -> None:
+        if not getattr(self, "_report_model", None):
+            self._rebuild_report_model()
+        self._render_document_header()
         self._render_overview_html()
         self._refresh_summary_browser()
         self._render_takeaways_html()
@@ -3340,27 +3560,47 @@ class VoxSummaryDeliverablesTab(QWidget):
         _fit_browser_height(self.overview_browser, min_h=56)
 
     def _refresh_summary_browser(self) -> None:
-        raw_brief = str(self.meeting_data.get("brief_summary") or self.meeting_data.get("summary") or "").strip()
-        raw_detailed = str(self.meeting_data.get("detailed_summary") or raw_brief).strip()
-        chosen_raw = raw_detailed if self._detail_mode == "detailed" else (raw_brief or raw_detailed)
-        chosen = clean_user_facing_text(chosen_raw)
-        if chosen and is_greeting_or_chatter(chosen):
-            chosen = ""
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        brief_v = rep.get("brief") or {}
+        det_v = rep.get("detailed") or {}
+        if self._detail_mode == "detailed":
+            chosen = str(det_v.get("executive_summary") or brief_v.get("purpose_and_outcome") or "").strip()
+            purpose = str(det_v.get("meeting_purpose") or "").strip()
+            biz_ctx = str(det_v.get("business_context") or "").strip()
+            outcome = str(det_v.get("overall_outcome") or "").strip()
+        else:
+            chosen = str(brief_v.get("purpose_and_outcome") or det_v.get("executive_summary") or "").strip()
+            purpose = ""
+            biz_ctx = ""
+            outcome = str(brief_v.get("overall_outcome") or "").strip()
+
         t = get_theme_tokens(self.theme)
-        if not chosen:
+        if not chosen and not (purpose or biz_ctx or outcome):
             self.summary_browser.setHtml(
                 f'<div style="color:{t["text_muted"]};font-style:italic;font-size:13px;">No summary generated yet for this meeting.</div>'
             )
             _fit_browser_height(self.summary_browser, min_h=44)
             return
-        if self._summary_search_query and not self._matches_search(chosen):
+
+        full_probe = f"{purpose} {biz_ctx} {chosen} {outcome}"
+        if self._summary_search_query and not self._matches_search(full_probe):
             self.summary_browser.setHtml(
                 f'<div style="color:{t["text_muted"]};font-style:italic;font-size:12.5px;">No summary lines match your filter.</div>'
             )
             _fit_browser_height(self.summary_browser, min_h=40)
             return
-        self.summary_browser.setHtml(render_safe_markdown_html(chosen, theme=self.theme))
-        _fit_browser_height(self.summary_browser, min_h=60)
+
+        parts_md: List[str] = []
+        if purpose and purpose.lower() not in chosen.lower():
+            parts_md.append(f"**Meeting Purpose:** {purpose}")
+        if biz_ctx and biz_ctx.lower() not in chosen.lower():
+            parts_md.append(f"**Context:** {biz_ctx}")
+        if chosen:
+            parts_md.append(chosen)
+        if outcome and outcome.lower() not in chosen.lower():
+            parts_md.append(f"**Outcome:** {outcome}")
+        self.summary_browser.setHtml(render_safe_markdown_html("\n\n".join(parts_md), theme=self.theme))
+        _fit_browser_height(self.summary_browser, min_h=64)
 
     def _clean_takeaways_list(self) -> List[Tuple[str, str]]:
         kp_raw = self._parse_json_list(
@@ -3502,16 +3742,32 @@ class VoxSummaryDeliverablesTab(QWidget):
         return cleaned
 
     def _render_takeaways_html(self) -> None:
+        from voxlocal.ui.meeting_ui_helpers import _apply_inline_markdown_html
+
         t = get_theme_tokens(self.theme)
-        takeaways = self._clean_takeaways_list()
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        kp_list = (rep.get("brief") or {}).get("key_highlights") if self._detail_mode == "brief" else (rep.get("detailed") or {}).get("key_points")
+        if not kp_list:
+            kp_list = [{"topic": top, "summary": sm, "timestamp_str": ""} for top, sm in self._clean_takeaways_list()]
+
         items: List[str] = []
-        for top, sm in takeaways:
+        for kp in (kp_list or []):
+            top = str(kp.get("topic") or "").strip()
+            sm = str(kp.get("summary") or "").strip()
+            ts_s = str(kp.get("timestamp_str") or "").strip()
+            ts_sec = float(kp.get("timestamp_sec") or 0.0)
             blob = f"{top}: {sm}" if top else sm
-            if not self._matches_search(blob):
+            if not sm or not self._matches_search(blob):
                 continue
             top_html = f'<strong style="color:{t["text_primary"]};">{html.escape(top)}:</strong> ' if top else ""
+            body_html = _apply_inline_markdown_html(html.escape(sm), t, include_timestamp_chips=False)
+            ts_html = (
+                f' &nbsp;<a href="seek:{ts_sec:.1f}" style="color:{t["text_muted"]};font-size:11px;'
+                f'text-decoration:none;font-family:{get_mono_font_family()};">[{html.escape(ts_s)}]</a>'
+                if ts_s and ts_s != "00:00" else ""
+            )
             items.append(
-                f'<li style="margin-bottom:6px;color:{t["text_primary"]};">{top_html}{html.escape(sm)}</li>'
+                f'<li style="margin-bottom:7px;color:{t["text_primary"]};">{top_html}{body_html}{ts_html}</li>'
             )
         self._clean_counts["takeaways"] = len(items)
         self.card_takeaways.set_count_badge(f"{len(items)}" if items else "")
@@ -3519,7 +3775,7 @@ class VoxSummaryDeliverablesTab(QWidget):
         html_font = get_html_font_family()
         if items:
             self.takeaways_browser.setHtml(
-                f'<div style="font-family:{html_font};font-size:13px;line-height:1.58;color:{t["text_primary"]};">'
+                f'<div style="font-family:{html_font};font-size:13.5px;line-height:1.62;color:{t["text_primary"]};">'
                 f'<ul style="margin:2px 0 2px 18px;padding:0;">'
                 + "".join(items)
                 + "</ul></div>"
@@ -3531,22 +3787,40 @@ class VoxSummaryDeliverablesTab(QWidget):
         _fit_browser_height(self.takeaways_browser, min_h=38)
 
     def _render_topics_html(self) -> None:
+        from voxlocal.ui.meeting_ui_helpers import _apply_inline_markdown_html
+
         t = get_theme_tokens(self.theme)
-        topics = self._clean_topics_list()
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        topics = (rep.get("detailed") or {}).get("topics") or []
         blocks: List[str] = []
-        for top in topics:
-            title = top["title"]
-            summary = top["summary"]
-            bullets = top["bullets"]
+        for idx, top in enumerate(topics):
+            title = str(top.get("title") or "Discussion Topic").strip()
+            summary = str(top.get("summary") or "").strip()
+            bullets = list(top.get("details") or [])
+            ts_s = str(top.get("timestamp_str") or "").strip()
+            ts_sec = float(top.get("timestamp_sec") or 0.0)
             blob = f"{title} {summary} {' '.join(bullets)}"
             if not self._matches_search(blob):
                 continue
-            b_html = "".join(f"<li style='margin-bottom:3px;'>{html.escape(b)}</li>" for b in bullets)
+            b_html = "".join(
+                f"<li style='margin-bottom:4px;'>{_apply_inline_markdown_html(html.escape(b), t, include_timestamp_chips=False)}</li>"
+                for b in bullets
+            )
+            ts_html = (
+                f' &nbsp;<a href="seek:{ts_sec:.1f}" style="color:{t["text_muted"]};font-size:11px;'
+                f'font-weight:500;text-decoration:none;font-family:{get_mono_font_family()};">[{html.escape(ts_s)}]</a>'
+                if ts_s and ts_s != "00:00" else ""
+            )
+            sep_css = f"border-top:1px solid {t['line']};padding-top:12px;margin-top:12px;" if blocks else "padding-top:2px;"
             blocks.append(
-                f'<div style="padding:4px 0 10px 0;margin-bottom:8px;border-bottom:1px solid {t["line"]};">'
-                f'<div style="font-weight:700;font-size:13.5px;color:{t["text_primary"]};margin-bottom:4px;">{html.escape(title)}</div>'
-                + (f'<div style="color:{t["text_secondary"]};font-size:13px;margin-bottom:4px;">{html.escape(summary)}</div>' if summary else "")
-                + (f'<ul style="margin:4px 0 0 18px;padding:0;color:{t["text_primary"]};font-size:12.5px;">{b_html}</ul>' if b_html else "")
+                f'<div style="{sep_css}">'
+                f'<div style="font-weight:600;font-size:14px;color:{t["text_primary"]};margin-bottom:4px;">{html.escape(title)}{ts_html}</div>'
+                + (
+                    f'<div style="color:{t["text_secondary"]};font-size:13.5px;margin-bottom:5px;">'
+                    f'{_apply_inline_markdown_html(html.escape(summary), t, include_timestamp_chips=False)}</div>'
+                    if summary else ""
+                )
+                + (f'<ul style="margin:4px 0 0 18px;padding:0;color:{t["text_primary"]};font-size:13px;">{b_html}</ul>' if b_html else "")
                 + "</div>"
             )
         self._clean_counts["topics"] = len(blocks)
@@ -3555,7 +3829,7 @@ class VoxSummaryDeliverablesTab(QWidget):
         html_font = get_html_font_family()
         if blocks:
             self.topics_browser.setHtml(
-                f'<div style="font-family:{html_font};font-size:13px;line-height:1.58;color:{t["text_primary"]};">'
+                f'<div style="font-family:{html_font};font-size:13.5px;line-height:1.6;color:{t["text_primary"]};">'
                 + "".join(blocks)
                 + "</div>"
             )
@@ -3568,34 +3842,39 @@ class VoxSummaryDeliverablesTab(QWidget):
     def _render_requirements_html(self) -> None:
         if not hasattr(self, "requirements_browser"):
             return
+        from voxlocal.ui.meeting_ui_helpers import _apply_inline_markdown_html
+
         t = get_theme_tokens(self.theme)
-        reqs_raw = self._parse_json_list(
-            self.meeting_data.get("requirements_json") or self.meeting_data.get("requirements_specs")
-        )
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        reqs = (rep.get("detailed") or {}).get("requirements_specs") or []
         rows: List[str] = []
-        for rq in reqs_raw:
-            if not isinstance(rq, dict):
+        for rq in reqs:
+            area = str(rq.get("area") or "General")
+            flbl = str(rq.get("field_label") or "Not Specified")
+            cur_b = str(rq.get("current_behavior") or "")
+            chg = str(rq.get("requested_change") or "")
+            if not chg or not self._matches_search(f"{area} {flbl} {cur_b} {chg}"):
                 continue
-            area = clean_user_facing_text(str(rq.get("area") or "General"))
-            flbl = clean_user_facing_text(str(rq.get("field_label") or "—"))
-            cur_b = clean_user_facing_text(str(rq.get("current_behavior") or ""))
-            chg = clean_user_facing_text(str(rq.get("requested_change") or ""))
-            if not chg:
-                continue
-            if not self._matches_search(f"{area} {flbl} {cur_b} {chg}"):
-                continue
-            stat = str(rq.get("status") or "requested").strip().lower()
-            st_lbl = stat.replace("_", " ").title()
+            stat = str(rq.get("status") or "requested").lower()
+            st_lbl = str(rq.get("status_label") or stat.replace("_", " ").title())
             st_bg = t["status_success_bg"] if stat == "confirmed" else (t["status_info_bg"] if stat in ("requested", "proposed") else t["status_warning_bg"])
             st_fg = t["status_success_text"] if stat == "confirmed" else (t["status_info_text"] if stat in ("requested", "proposed") else t["status_warning_text"])
-            cur_html = f'<div style="color:{t["text_muted"]};font-size:11.5px;margin-top:2px;">Current: {html.escape(cur_b)}</div>' if cur_b else ""
+            cur_html = (
+                f'<div style="color:{t["text_muted"]};font-size:11.5px;margin-top:3px;">Current: '
+                f'{_apply_inline_markdown_html(html.escape(cur_b), t, include_timestamp_chips=False)}</div>'
+                if cur_b and cur_b != "Not Specified" else ""
+            )
             rows.append(
-                f'<div style="padding:6px 0 8px 0;margin-bottom:6px;border-bottom:1px solid {t["line"]};">'
-                f'<span style="font-weight:700;color:{t["text_primary"]};">{html.escape(area)}</span>'
-                f' <span style="color:{t["text_muted"]};font-size:11.5px;">· {html.escape(flbl)}</span>'
-                f' <span style="background:{st_bg};color:{st_fg};border-radius:5px;padding:1px 6px;font-size:10.5px;font-weight:700;margin-left:6px;">{html.escape(st_lbl)}</span>'
-                f'<div style="color:{t["text_primary"]};margin-top:3px;">{html.escape(chg)}</div>'
-                f'{cur_html}</div>'
+                f'<tr>'
+                f'<td style="padding:8px 10px 8px 4px;border-bottom:1px solid {t["line"]};vertical-align:top;width:26%;">'
+                f'<div style="font-weight:600;color:{t["text_primary"]};font-size:13px;">{html.escape(area)}</div>'
+                f'<div style="color:{t["text_muted"]};font-size:11.5px;margin-top:2px;">{html.escape(flbl)}</div></td>'
+                f'<td style="padding:8px 10px;border-bottom:1px solid {t["line"]};vertical-align:top;">'
+                f'<div style="color:{t["text_primary"]};font-size:13px;">{_apply_inline_markdown_html(html.escape(chg), t, include_timestamp_chips=False)}</div>'
+                f'{cur_html}</td>'
+                f'<td style="padding:8px 4px 8px 10px;border-bottom:1px solid {t["line"]};vertical-align:top;white-space:nowrap;width:16%;">'
+                f'<span style="background:{st_bg};color:{st_fg};border-radius:6px;padding:2px 8px;font-size:11px;font-weight:600;">{html.escape(st_lbl)}</span></td>'
+                f'</tr>'
             )
         self._clean_counts["requirements"] = len(rows)
         self.card_requirements.set_count_badge(f"{len(rows)}" if rows else "")
@@ -3603,7 +3882,13 @@ class VoxSummaryDeliverablesTab(QWidget):
         html_font = get_html_font_family()
         if rows:
             self.requirements_browser.setHtml(
-                f'<div style="font-family:{html_font};font-size:13px;line-height:1.55;color:{t["text_primary"]};">{"".join(rows)}</div>'
+                f'<div style="font-family:{html_font};font-size:13px;line-height:1.55;color:{t["text_primary"]};">'
+                f'<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">'
+                f'<thead><tr style="background:{t["table_header_bg"]};">'
+                f'<th align="left" style="padding:7px 10px 7px 6px;font-size:11px;font-weight:600;color:{t["table_header_text"]};border-bottom:1px solid {t["border"]};">AREA / FIELD</th>'
+                f'<th align="left" style="padding:7px 10px;font-size:11px;font-weight:600;color:{t["table_header_text"]};border-bottom:1px solid {t["border"]};">REQUESTED CHANGE</th>'
+                f'<th align="left" style="padding:7px 6px 7px 10px;font-size:11px;font-weight:600;color:{t["table_header_text"]};border-bottom:1px solid {t["border"]};">STATUS</th>'
+                f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             )
         else:
             self.requirements_browser.setHtml(
@@ -3614,32 +3899,36 @@ class VoxSummaryDeliverablesTab(QWidget):
     def _render_options_html(self) -> None:
         if not hasattr(self, "options_browser"):
             return
+        from voxlocal.ui.meeting_ui_helpers import _apply_inline_markdown_html
+
         t = get_theme_tokens(self.theme)
-        opts_raw = self._parse_json_list(
-            self.meeting_data.get("options_json") or self.meeting_data.get("options_discussed")
-        )
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        opts = (rep.get("detailed") or {}).get("options_discussed") or []
         rows: List[str] = []
-        for op in opts_raw:
-            if not isinstance(op, dict):
+        for op in opts:
+            oname = str(op.get("option") or "Option")
+            odesc = str(op.get("description") or "")
+            ocons = str(op.get("considerations") or "")
+            if not (oname or odesc) or not self._matches_search(f"{oname} {odesc} {ocons}"):
                 continue
-            oname = clean_user_facing_text(str(op.get("option") or ""))
-            odesc = clean_user_facing_text(str(op.get("description") or ""))
-            ocons = clean_user_facing_text(str(op.get("considerations") or ""))
-            if not (oname or odesc):
-                continue
-            if not self._matches_search(f"{oname} {odesc} {ocons}"):
-                continue
-            stat = str(op.get("status") or "exploring").strip().lower()
-            st_lbl = stat.replace("_", " ").title()
+            stat = str(op.get("status") or "exploring").lower()
+            st_lbl = str(op.get("status_label") or stat.replace("_", " ").title())
             st_bg = t["status_success_bg"] if stat == "selected" else (t["status_danger_bg"] if stat == "rejected" else t["status_info_bg"])
             st_fg = t["status_success_text"] if stat == "selected" else (t["status_danger_text"] if stat == "rejected" else t["status_info_text"])
-            cons_html = f'<div style="color:{t["text_secondary"]};font-size:12px;margin-top:2px;"><strong>Trade-offs:</strong> {html.escape(ocons)}</div>' if ocons else ""
+            cons_html = (
+                f'<div style="color:{t["text_secondary"]};font-size:12px;margin-top:3px;"><strong>Trade-offs:</strong> '
+                f'{_apply_inline_markdown_html(html.escape(ocons), t, include_timestamp_chips=False)}</div>'
+                if ocons and ocons != "Not Specified" else ""
+            )
             rows.append(
-                f'<div style="padding:6px 0 8px 0;margin-bottom:6px;border-bottom:1px solid {t["line"]};">'
-                f'<span style="font-weight:700;color:{t["text_primary"]};">{html.escape(oname or "Option")}</span>'
-                f' <span style="background:{st_bg};color:{st_fg};border-radius:5px;padding:1px 6px;font-size:10.5px;font-weight:700;margin-left:6px;">{html.escape(st_lbl)}</span>'
-                + (f'<div style="color:{t["text_primary"]};margin-top:3px;">{html.escape(odesc)}</div>' if odesc else "")
-                + f'{cons_html}</div>'
+                f'<tr>'
+                f'<td style="padding:8px 10px 8px 4px;border-bottom:1px solid {t["line"]};vertical-align:top;width:26%;font-weight:600;color:{t["text_primary"]};font-size:13px;">{html.escape(oname)}</td>'
+                f'<td style="padding:8px 10px;border-bottom:1px solid {t["line"]};vertical-align:top;">'
+                f'<div style="color:{t["text_primary"]};font-size:13px;">{_apply_inline_markdown_html(html.escape(odesc), t, include_timestamp_chips=False)}</div>'
+                f'{cons_html}</td>'
+                f'<td style="padding:8px 4px 8px 10px;border-bottom:1px solid {t["line"]};vertical-align:top;white-space:nowrap;width:16%;">'
+                f'<span style="background:{st_bg};color:{st_fg};border-radius:6px;padding:2px 8px;font-size:11px;font-weight:600;">{html.escape(st_lbl)}</span></td>'
+                f'</tr>'
             )
         self._clean_counts["options"] = len(rows)
         self.card_options.set_count_badge(f"{len(rows)}" if rows else "")
@@ -3647,7 +3936,13 @@ class VoxSummaryDeliverablesTab(QWidget):
         html_font = get_html_font_family()
         if rows:
             self.options_browser.setHtml(
-                f'<div style="font-family:{html_font};font-size:13px;line-height:1.55;color:{t["text_primary"]};">{"".join(rows)}</div>'
+                f'<div style="font-family:{html_font};font-size:13px;line-height:1.55;color:{t["text_primary"]};">'
+                f'<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">'
+                f'<thead><tr style="background:{t["table_header_bg"]};">'
+                f'<th align="left" style="padding:7px 10px 7px 6px;font-size:11px;font-weight:600;color:{t["table_header_text"]};border-bottom:1px solid {t["border"]};">OPTION</th>'
+                f'<th align="left" style="padding:7px 10px;font-size:11px;font-weight:600;color:{t["table_header_text"]};border-bottom:1px solid {t["border"]};">APPROACH &amp; TRADE-OFFS</th>'
+                f'<th align="left" style="padding:7px 6px 7px 10px;font-size:11px;font-weight:600;color:{t["table_header_text"]};border-bottom:1px solid {t["border"]};">STATUS</th>'
+                f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             )
         else:
             self.options_browser.setHtml(
@@ -3656,26 +3951,32 @@ class VoxSummaryDeliverablesTab(QWidget):
         _fit_browser_height(self.options_browser, min_h=38)
 
     def _render_followups_html(self) -> None:
+        from voxlocal.ui.meeting_ui_helpers import _apply_inline_markdown_html
+
         t = get_theme_tokens(self.theme)
-        fu_clean = self._clean_followups_list()
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        fu_clean = (rep.get("detailed") or {}).get("follow_ups") or []
         blocks: List[str] = []
         for fu in fu_clean:
-            desc = fu["description"]
-            own = fu["owner"]
-            if not self._matches_search(f"{desc} {own}"):
+            desc = str(fu.get("item") or "").strip()
+            own = str(fu.get("owner_display") or "") if fu.get("owner_assigned") else ""
+            if not desc or not self._matches_search(f"{desc} {own}"):
                 continue
             own_html = (
                 f' <span style="background:{t["status_info_bg"]};color:{t["status_info_text"]};'
-                f'border-radius:5px;padding:1px 6px;font-size:10.5px;font-weight:600;margin-left:6px;">{html.escape(own)}</span>'
+                f'border-radius:6px;padding:1px 7px;font-size:11px;font-weight:600;margin-left:6px;">{html.escape(own)}</span>'
                 if own else ""
             )
-            blocks.append(f'<li style="margin-bottom:6px;color:{t["text_primary"]};">{html.escape(desc)}{own_html}</li>')
+            blocks.append(
+                f'<li style="margin-bottom:7px;color:{t["text_primary"]};">'
+                f'{_apply_inline_markdown_html(html.escape(desc), t, include_timestamp_chips=False)}{own_html}</li>'
+            )
         self._clean_counts["followups"] = len(blocks)
         self.card_followups.set_count_badge(f"{len(blocks)}" if blocks else "")
         html_font = get_html_font_family()
         if blocks:
             self.followups_browser.setHtml(
-                f'<div style="font-family:{html_font};font-size:13px;line-height:1.58;color:{t["text_primary"]};">'
+                f'<div style="font-family:{html_font};font-size:13.5px;line-height:1.6;color:{t["text_primary"]};">'
                 f'<ul style="margin:2px 0 2px 18px;padding:0;">'
                 + "".join(blocks)
                 + "</ul></div>"
@@ -3687,37 +3988,43 @@ class VoxSummaryDeliverablesTab(QWidget):
         _fit_browser_height(self.followups_browser, min_h=38)
 
     def _render_risks_html(self) -> None:
+        from voxlocal.ui.meeting_ui_helpers import _apply_inline_markdown_html
+
         t = get_theme_tokens(self.theme)
-        risks_clean = self._clean_risks_list()
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        risks_clean = (rep.get("detailed") or {}).get("risks") or []
+        if self._detail_mode == "brief":
+            risks_clean = risks_clean[:3]
         blocks: List[str] = []
         for r in risks_clean:
-            itype = r["item_type"]
-            cert = str(r.get("certainty") or "").strip().lower()
-            desc = r["description"]
-            mit = r["mitigation"]
-            sev = r["severity"]
-            own = r["owner"]
-            if not self._matches_search(f"{itype} {cert} {desc} {mit} {own}"):
+            cert = str(r.get("certainty") or "potential_risk").strip().lower()
+            desc = str(r.get("description") or "").strip()
+            mit = str(r.get("mitigation") or "").strip()
+            sev = str(r.get("impact") or "Medium").strip().capitalize()
+            if not desc or not self._matches_search(f"{cert} {desc} {mit}"):
                 continue
             if cert == "under_investigation":
                 badge_bg, badge_fg, badge_lbl = t["status_info_bg"], t["status_info_text"], "Under Investigation"
             elif cert == "system_constraint":
                 badge_bg, badge_fg, badge_lbl = t["status_neutral_bg"], t["status_neutral_text"], "System Constraint"
-            elif cert == "confirmed_blocker" or itype == "blocker":
+            elif cert == "confirmed_blocker":
                 badge_bg, badge_fg, badge_lbl = t["status_danger_bg"], t["status_danger_text"], "Confirmed Blocker"
+            elif cert == "dependency":
+                badge_bg, badge_fg, badge_lbl = t["status_purple_bg"], t["status_purple_text"], "Dependency"
             else:
                 badge_bg, badge_fg, badge_lbl = t["status_warning_bg"], t["status_warning_text"], f"{sev} Risk"
-            own_part = f' <span style="color:{t["text_muted"]};font-size:11.5px;">({html.escape(own)})</span>' if own else ""
             mit_html = (
-                f'<div style="margin-top:3px;color:{t["text_secondary"]};font-size:12px;">'
-                f'<strong>Mitigation:</strong> {html.escape(mit)}</div>'
+                f'<div style="margin-top:4px;color:{t["text_secondary"]};font-size:12.5px;">'
+                f'<strong>Mitigation:</strong> {_apply_inline_markdown_html(html.escape(mit), t, include_timestamp_chips=False)}</div>'
                 if mit else ""
             )
+            sep_css = f"border-top:1px solid {t['line']};padding-top:9px;margin-top:9px;" if blocks else "padding-top:2px;"
             blocks.append(
-                f'<div style="padding:6px 0 8px 0;margin-bottom:6px;border-bottom:1px solid {t["line"]};">'
-                f'<span style="background:{badge_bg};color:{badge_fg};border-radius:5px;padding:1px 7px;'
-                f'font-size:10.5px;font-weight:700;">{html.escape(badge_lbl)}</span>&nbsp;&nbsp;'
-                f'<span style="color:{t["text_primary"]};font-weight:500;">{html.escape(desc)}</span>{own_part}'
+                f'<div style="{sep_css}">'
+                f'<span style="background:{badge_bg};color:{badge_fg};border-radius:6px;padding:2px 8px;'
+                f'font-size:11px;font-weight:600;">{html.escape(badge_lbl)}</span>&nbsp;&nbsp;'
+                f'<span style="color:{t["text_primary"]};font-weight:500;">'
+                f'{_apply_inline_markdown_html(html.escape(desc), t, include_timestamp_chips=False)}</span>'
                 f'{mit_html}</div>'
             )
         self._clean_counts["risks"] = len(blocks)
@@ -3725,7 +4032,7 @@ class VoxSummaryDeliverablesTab(QWidget):
         html_font = get_html_font_family()
         if blocks:
             self.risks_browser.setHtml(
-                f'<div style="font-family:{html_font};font-size:13px;line-height:1.58;color:{t["text_primary"]};">'
+                f'<div style="font-family:{html_font};font-size:13.5px;line-height:1.6;color:{t["text_primary"]};">'
                 + "".join(blocks)
                 + "</div>"
             )
@@ -3736,20 +4043,30 @@ class VoxSummaryDeliverablesTab(QWidget):
         _fit_browser_height(self.risks_browser, min_h=38)
 
     def _render_open_questions_html(self) -> None:
+        from voxlocal.ui.meeting_ui_helpers import _apply_inline_markdown_html
+
         t = get_theme_tokens(self.theme)
-        oq_clean = self._clean_open_questions_list()
+        rep = getattr(self, "_report_model", None) or self._rebuild_report_model()
+        oq_clean = (rep.get("detailed") or {}).get("open_questions") or []
+        if self._detail_mode == "brief":
+            oq_clean = oq_clean[:4]
         blocks: List[str] = []
-        for qt in oq_clean:
-            if not self._matches_search(qt):
+        for q in oq_clean:
+            qt = str(q.get("question") or "").strip() if isinstance(q, dict) else str(q or "").strip()
+            ctx = str(q.get("context") or "").strip() if isinstance(q, dict) else ""
+            if not qt or not self._matches_search(f"{qt} {ctx}"):
                 continue
-            blocks.append(f'<li style="margin-bottom:6px;color:{t["text_primary"]};">{html.escape(qt)}</li>')
+            blocks.append(
+                f'<li style="margin-bottom:7px;color:{t["text_primary"]};">'
+                f'{_apply_inline_markdown_html(html.escape(qt), t, include_timestamp_chips=False)}</li>'
+            )
         self._clean_counts["questions"] = len(blocks)
         self.card_questions.set_count_badge(f"{len(blocks)}" if blocks else "")
         self.card_questions.set_collapsed(len(blocks) == 0)
         html_font = get_html_font_family()
         if blocks:
             self.questions_browser.setHtml(
-                f'<div style="font-family:{html_font};font-size:13px;line-height:1.58;color:{t["text_primary"]};">'
+                f'<div style="font-family:{html_font};font-size:13.5px;line-height:1.6;color:{t["text_primary"]};">'
                 f'<ul style="margin:2px 0 2px 18px;padding:0;">'
                 + "".join(blocks)
                 + "</ul></div>"
@@ -4113,20 +4430,13 @@ class VoxSummaryDeliverablesTab(QWidget):
         fmt_l = fmt.lower().lstrip(".")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if fmt_l == "md":
-            out_path.write_text(TranscriptExporter.to_markdown(m), encoding="utf-8")
+            out_path.write_text(TranscriptExporter.to_markdown(m, detail_mode=self._detail_mode), encoding="utf-8")
         elif fmt_l == "txt":
-            out_path.write_text(TranscriptExporter.to_txt(m), encoding="utf-8")
+            out_path.write_text(TranscriptExporter.to_txt(m, detail_mode=self._detail_mode), encoding="utf-8")
         elif fmt_l == "json":
             out_path.write_text(TranscriptExporter.to_json(m), encoding="utf-8")
         elif fmt_l == "html":
-            md_body = TranscriptExporter.to_markdown(m)
-            html_doc = (
-                "<!doctype html><html><head><meta charset='utf-8'>"
-                f"<title>{html.escape(str(m.get('title') or 'Meeting Report'))}</title></head>"
-                f"<body style='max-width:860px;margin:28px auto;font-family:Segoe UI,sans-serif;'>"
-                f"{render_safe_markdown_html(md_body, theme='light')}</body></html>"
-            )
-            out_path.write_text(html_doc, encoding="utf-8")
+            out_path.write_text(TranscriptExporter.to_html(m, detail_mode=self._detail_mode), encoding="utf-8")
         elif fmt_l == "pdf_internal":
             return TranscriptExporter.to_pdf(
                 m,

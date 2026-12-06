@@ -17,6 +17,7 @@ Provides:
 from __future__ import annotations
 
 import math
+import re
 from typing import Callable, List, Optional, Tuple
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -1632,15 +1633,23 @@ class VoxActionItemMatrixWidget(QFrame):
 
     def _clean_display_owner(self, raw_owner: Optional[str]) -> Optional[str]:
         s = str(raw_owner or "").strip()
-        if not s or s.lower() in ("none", "null", "unassigned", "unassigned — confirmation required", "owner unknown", "n/a"):
+        if not s or s.lower() in (
+            "none", "null", "unassigned", "unassigned — confirmation required",
+            "owner unknown", "owner needed", "owner not assigned", "not specified",
+            "tbd", "n/a", "-", "—",
+        ) or re.fullmatch(r"speaker\s*\d+", s, re.IGNORECASE):
             return None
         return s
 
     def _clean_display_due(self, raw_due: Optional[str]) -> Optional[str]:
         s = str(raw_due or "").strip()
-        if not s or s.lower() in ("none", "null", "not specified", "no due date", "tbd", "n/a"):
+        if not s or s.lower() in ("none", "null", "not specified", "no due date", "tbd", "n/a", "-", "—"):
             return None
         return s
+
+    def set_search_filter(self, query: str) -> None:
+        self._search_query = str(query or "").strip().lower()
+        self._render_items()
 
     def set_items(self, items: List[dict]) -> None:
         self._items = [dict(it) for it in (items or [])]
@@ -1659,7 +1668,7 @@ class VoxActionItemMatrixWidget(QFrame):
         for ow in owners:
             self.combo_participant.addItem(ow, ow)
         if has_unknown:
-            self.combo_participant.addItem("Owner Unknown", "__unknown__")
+            self.combo_participant.addItem("Owner Not Assigned", "__unknown__")
         idx = self.combo_participant.findData(prev_p)
         self.combo_participant.setCurrentIndex(idx if idx >= 0 else 0)
         self._participant_filter = str(self.combo_participant.currentData() or "")
@@ -1727,7 +1736,11 @@ class VoxActionItemMatrixWidget(QFrame):
 
         shown = filtered[: self._visible_limit]
         for idx_row, item in enumerate(shown):
-            item_id = int(item.get("id") or (idx_row + 1))
+            raw_id = item.get("id")
+            try:
+                item_id = int(raw_id) if raw_id is not None and str(raw_id).strip().lstrip("-").isdigit() else (idx_row + 1)
+            except Exception:
+                item_id = idx_row + 1
             is_done = str(item.get("status") or "pending").strip().lower() == "completed"
             owner = self._clean_display_owner(item.get("owner"))
             due = self._clean_display_due(item.get("due_date"))
@@ -1826,8 +1839,8 @@ class VoxActionItemMatrixWidget(QFrame):
                     f"background: {t['status_info_bg']}; border-radius: 6px; padding: 2px 8px;"
                 )
                 meta_row.addWidget(lbl_owner)
-            elif not self._clean_summary_mode:
-                lbl_owner = QLabel("Owner needed")
+            else:
+                lbl_owner = QLabel("Owner Not Assigned")
                 lbl_owner.setStyleSheet(
                     f"font-size: 11px; font-weight: 600; color: {t['status_neutral_text']}; "
                     f"background: {t['status_neutral_bg']}; border-radius: 6px; padding: 2px 8px;"
@@ -1864,6 +1877,13 @@ class VoxActionItemMatrixWidget(QFrame):
                 lbl_due.setStyleSheet(
                     f"font-size: 11px; font-weight: 600; color: {t['status_warning_text']}; "
                     f"background: {t['status_warning_bg']}; border-radius: 6px; padding: 2px 8px;"
+                )
+                meta_row.addWidget(lbl_due)
+            elif not self._clean_summary_mode:
+                lbl_due = QLabel("Due: Not Specified")
+                lbl_due.setStyleSheet(
+                    f"font-size: 11px; font-weight: 500; color: {t['text_muted']}; "
+                    f"background: {t['chip_bg']}; border-radius: 6px; padding: 2px 8px;"
                 )
                 meta_row.addWidget(lbl_due)
 
@@ -1979,7 +1999,12 @@ class VoxActionItemMatrixWidget(QFrame):
             item_ref["status"] = new_status
         else:
             for it in self._items:
-                if int(it.get("id") or 0) == int(item_id):
+                raw_it_id = it.get("id")
+                try:
+                    parsed_it_id = int(raw_it_id) if raw_it_id is not None and str(raw_it_id).strip().lstrip("-").isdigit() else 0
+                except Exception:
+                    parsed_it_id = 0
+                if parsed_it_id == int(item_id):
                     it["status"] = new_status
                     break
         self.status_toggled.emit(int(item_id), new_status)
@@ -2075,7 +2100,12 @@ class VoxActionItemMatrixWidget(QFrame):
                 "notes": e_notes.text().strip(),
             }
             item.update(updates)
-            self.action_edited.emit(int(item.get("id") or 0), updates)
+            raw_ed_id = item.get("id")
+            try:
+                ed_id = int(raw_ed_id) if raw_ed_id is not None and str(raw_ed_id).strip().lstrip("-").isdigit() else 0
+            except Exception:
+                ed_id = 0
+            self.action_edited.emit(ed_id, updates)
             pending_c = sum(1 for it in self._items if str(it.get("status") or "pending").lower() != "completed")
             self.lbl_count.setText(f"{pending_c} pending · {len(self._items)} total")
             self._render_items()
@@ -2163,6 +2193,7 @@ class VoxStructuredDecisionsWidget(QFrame):
         self._clean_summary_mode = bool(clean_summary_mode)
         self.setObjectName("decisionsMatrixContainer")
         self._decisions: List[dict] = []
+        self._search_query: str = ""
         self._build_ui()
         self.set_theme(self.theme)
 
@@ -2219,9 +2250,15 @@ class VoxStructuredDecisionsWidget(QFrame):
 
     apply_theme = set_theme
 
+    def set_search_filter(self, query: str) -> None:
+        self._search_query = str(query or "").strip().lower()
+        self._render_cards()
+
     def set_decisions(self, decisions: List[dict]) -> None:
+        from voxlocal.engine.report_model import classify_decision_bucket
+
         self._decisions = [dict(d) for d in (decisions or [])]
-        conf_cnt = sum(1 for d in self._decisions if str(d.get("status") or "").lower() == "confirmed")
+        conf_cnt = sum(1 for d in self._decisions if classify_decision_bucket(d)[0] == "confirmed")
         if conf_cnt:
             self.lbl_count.setText(f"{len(self._decisions)} total · {conf_cnt} confirmed")
         else:
@@ -2229,6 +2266,8 @@ class VoxStructuredDecisionsWidget(QFrame):
         self._render_cards()
 
     def _render_cards(self) -> None:
+        from voxlocal.engine.report_model import classify_decision_bucket, clean_decision_statement
+
         while self.cards_layout.count():
             item = self.cards_layout.takeAt(0)
             w = item.widget()
@@ -2238,13 +2277,22 @@ class VoxStructuredDecisionsWidget(QFrame):
                 w.deleteLater()
 
         t = get_theme_tokens(self.theme)
-        if not self._decisions:
+        visible_decs = self._decisions
+        if self._search_query:
+            visible_decs = [
+                d for d in self._decisions
+                if self._search_query in " ".join(
+                    str(d.get(k) or "") for k in ("decision", "rationale", "context", "speaker", "category", "status_label")
+                ).lower()
+            ]
+        if not visible_decs:
             empty_box = QFrame()
             empty_box.setStyleSheet(
                 f"background: {t['surface_alt']}; border: 1px dashed {t['border']}; border-radius: 10px; padding: 14px;"
             )
             el = QVBoxLayout(empty_box)
-            lbl_empty = QLabel("No explicit decisions were logged during this meeting.")
+            empty_msg = "No decisions match your filter." if self._search_query else "No explicit decisions were logged during this meeting."
+            lbl_empty = QLabel(empty_msg)
             lbl_empty.setStyleSheet(f"color: {t['text_muted']}; font-size: 12.5px; border: none;")
             lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             el.addWidget(lbl_empty)
@@ -2253,37 +2301,40 @@ class VoxStructuredDecisionsWidget(QFrame):
 
         confirmed_rows = []
         provisional_rows = []
-        for idx, dec in enumerate(self._decisions):
-            st_eff = str(dec.get("decision_state") or dec.get("status") or "confirmed").strip().lower()
-            if st_eff == "confirmed":
-                confirmed_rows.append((idx, dec))
+        rejected_rows = []
+        for idx, dec in enumerate(visible_decs):
+            bucket, st_eff, slbl = classify_decision_bucket(dec)
+            enriched = dict(dec, _bucket=bucket, _state=st_eff, _status_label=slbl)
+            if bucket == "confirmed":
+                confirmed_rows.append((idx, enriched))
+            elif bucket == "rejected":
+                rejected_rows.append((idx, enriched))
             else:
-                provisional_rows.append((idx, dec))
+                provisional_rows.append((idx, enriched))
 
         flat_entries: List[Tuple[str, int, dict]] = []
-        if confirmed_rows and provisional_rows:
+        if confirmed_rows:
             for pos, (i, d) in enumerate(confirmed_rows):
-                flat_entries.append(("Confirmed Decisions" if pos == 0 else "", i, d))
+                flat_entries.append(("Confirmed Decisions" if (pos == 0 and (provisional_rows or rejected_rows)) else "", i, d))
+        if provisional_rows:
             for pos, (i, d) in enumerate(provisional_rows):
-                flat_entries.append(("Proposals & Pending Alignment" if pos == 0 else "", i, d))
-        elif confirmed_rows:
-            for i, d in confirmed_rows:
-                flat_entries.append(("", i, d))
-        else:
-            for pos, (i, d) in enumerate(provisional_rows):
-                flat_entries.append(("Proposals & Pending Alignment" if pos == 0 else "", i, d))
+                flat_entries.append(("Proposed Solutions & Pending Validations" if pos == 0 else "", i, d))
+        if rejected_rows:
+            for pos, (i, d) in enumerate(rejected_rows):
+                flat_entries.append(("Rejected Approaches" if pos == 0 else "", i, d))
 
         for grp_title, idx, dec in flat_entries:
             if grp_title:
                 lbl_grp = QLabel(grp_title.upper())
                 lbl_grp.setStyleSheet(
                     f"font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; "
-                    f"color: {t['text_muted']}; margin-top: 4px; margin-bottom: 2px; border: none; background: transparent;"
+                    f"color: {t['text_muted']}; margin-top: 8px; margin-bottom: 2px; border: none; background: transparent;"
                 )
                 self.cards_layout.addWidget(lbl_grp)
-            dec_id = int(dec.get("id") or (idx + 1))
-            stat = str(dec.get("status") or "confirmed").strip().lower()
-            raw_state = str(dec.get("decision_state") or stat or "confirmed").strip().lower()
+            dec_id = int(dec.get("id") or (idx + 1)) if str(dec.get("id") or "").isdigit() else (idx + 1)
+            bucket = str(dec.get("_bucket") or "proposed")
+            raw_state = str(dec.get("_state") or dec.get("decision_state") or dec.get("status") or "proposed").strip().lower()
+            stat = "confirmed" if bucket == "confirmed" else raw_state
             cat = str(dec.get("category") or "General").strip()
             speaker = str(dec.get("speaker") or "").strip()
             ctx = str(dec.get("context") or "").strip()
@@ -2293,10 +2344,10 @@ class VoxStructuredDecisionsWidget(QFrame):
 
             state_meta = {
                 "confirmed": ("Confirmed", t["status_success"], t["status_success_bg"], t["status_success_text"]),
-                "proposed": ("Proposed", t["status_info"], t["status_info_bg"], t["status_info_text"]),
+                "proposed": (dec.get("_status_label") or "Proposed Solution", t["status_info"], t["status_info_bg"], t["status_info_text"]),
                 "pending_confirmation": ("Pending Confirmation", t["status_warning"], t["status_warning_bg"], t["status_warning_text"]),
                 "under_discussion": ("Under Discussion", t["status_warning"], t["status_warning_bg"], t["status_warning_text"]),
-                "unresolved": ("Unresolved", t["status_warning"], t["status_warning_bg"], t["status_warning_text"]),
+                "unresolved": ("Pending Confirmation", t["status_warning"], t["status_warning_bg"], t["status_warning_text"]),
                 "rejected": ("Rejected", t["status_danger"], t["status_danger_bg"], t["status_danger_text"]),
             }.get(
                 raw_state,
@@ -2323,9 +2374,8 @@ class VoxStructuredDecisionsWidget(QFrame):
 
             top = QHBoxLayout()
             top.setSpacing(6)
-            dec_text = str(dec.get("decision") or "")
+            dec_text = clean_decision_statement(str(dec.get("decision") or ""), bucket=bucket) or str(dec.get("decision") or "")
             if self._clean_summary_mode:
-                dec_text = clean_user_facing_text(dec_text) or dec_text
                 ctx = clean_user_facing_text(ctx) if ctx else ""
                 rationale = clean_user_facing_text(rationale) if rationale else ""
             lbl_dec = QLabel(f"•  {dec_text}" if self._clean_summary_mode else dec_text)

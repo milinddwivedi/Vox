@@ -298,32 +298,31 @@ class VocabularyManager:
     ) -> List[str]:
         """
         Extract domain terms from window titles and meeting attendee names
-        for real-time dynamic vocabulary biasing without overwriting existing custom mappings.
+        for real-time dynamic vocabulary biasing WITHOUT polluting the persistent
+        custom_vocabulary SQLite table with transient window-title words.
         """
         harvested: List[str] = []
-        existing_lower = {
-            str(it.get("spoken_phrase", "")).strip().lower()
-            for it in self.list_terms(active_only=False)
-        }
+        if not hasattr(self, "_ephemeral_context_terms"):
+            self._ephemeral_context_terms: set[str] = set()
         if window_title:
             cleaned = re.sub(r"[\\/_\-\|\:\.\(\)\[\]]", " ", window_title)
             tokens = [t.strip() for t in cleaned.split() if len(t.strip()) >= 3]
-            stop = {"microsoft", "google", "chrome", "edge", "teams", "zoom", "meet", "untitled", "window", "slack"}
+            stop = {
+                "microsoft", "google", "chrome", "edge", "teams", "zoom", "meet",
+                "untitled", "window", "slack", "new", "tab", "meeting", "chat",
+                "call", "browser", "inbox", "mail", "calendar", "document",
+            }
             for tok in tokens:
                 if tok.lower() not in stop and not tok.isdigit():
                     if tok not in harvested:
                         harvested.append(tok)
-                        if tok.lower() not in existing_lower:
-                            existing_lower.add(tok.lower())
-                            self.add_term(tok, tok, category="contextual")
+                        self._ephemeral_context_terms.add(tok)
 
         if attendees:
             for att in attendees:
-                clean_att = att.strip()
+                clean_att = str(att or "").strip()
                 if clean_att and clean_att not in harvested:
                     harvested.append(clean_att)
-                    if clean_att.lower() not in existing_lower:
-                        existing_lower.add(clean_att.lower())
-                        self.add_term(clean_att, clean_att, category="attendee")
+                    self._ephemeral_context_terms.add(clean_att)
 
         return harvested

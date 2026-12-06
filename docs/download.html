@@ -342,7 +342,7 @@
         <div>
           <div style="font-weight:700; font-size:20px; margin-bottom:4px; display:flex; align-items:center; gap:10px;">
             <span>VoxLocal-Setup.exe</span>
-            <span class="version-badge" id="relVersionBadge">Latest v2.14.1</span>
+            <span class="version-badge" id="relVersionBadge">Latest v2.15.0</span>
           </div>
           <div id="relMetaLine" style="font-size:13px; color:var(--text-muted);">
             Windows 10 / 11 (64-bit x64) · 219.0 MB · Released 2026-12-06
@@ -431,8 +431,9 @@
       </div>
 
       <div class="notes-box">
-        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.14.1</span></b>
+        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.15.0</span></b>
         <ul id="relNotesList">
+          <li>End-to-End Meeting Intelligence, Recording Coverage Honesty, Domain Glossary &amp; Material 3 Summary Redesign (v2.15.0): Distinguishes scheduled/detected meeting start from actual recording start with pause tracking, midstream capture detection, and a calm amber Recording Coverage Notice in UI and exports so unrecorded opening discussion is never fabricated; integrates structured upcoming calendar attendees (skipping declined/room resources without splitting 'Last, First' names), multi-HWND pause-aware LiveParticipantTracker join/presence events, centroid-poisoning voiceprint protection, and Indian-English phonetic name spelling correction (Milind, Abhilash, Hemanth) preserving immutable raw_text; adds a zero-false-positive context-gated ERP/PLM/eyewear/apparel/manufacturing domain glossary (SKU, Pantone, tech pack, lab dip, size code, waist, eyewear, apparel, HEX, lifecycle stage), conservative same-speaker sentence stitching, diarization-first turn-guided ASR chunking with cosine-guarded brief-speaker preservation, and phase-invariant mic echo-bleed suppression; rebuilds the local Qwen3.5 meeting intelligence engine around a single canonical report model (Evidence-First Extraction -&gt; Authoritative Verification -&gt; Post-Verification Narrative Synthesis) so Brief and Detailed summaries never contradict each other, strictly separating Confirmed Decisions from Proposed Solutions &amp; Pending Validations and Rejected Approaches, routing 'Unclear if/how/what...' risks to Open Questions, and standardizing Owner Not Assigned / Not Specified; and redesigns Brief &amp; Detailed Summary views (Light &amp; Dark) and ReportLab PDF/HTML/Markdown/TXT exports in Google Material Design 3 with Document Headers, Participant Avatar Chips, clickable At-a-Glance KPI pills, borderless-vertical Specifications &amp; Options tables, zero text clipping, and orphan-free PDF pagination.</li>
           <li>Refined Customer vs. 1:1 vs. Internal Context Grouping &amp; Material 3 Grouped Menus (v2.14.1): Upgraded Overall Meeting Intelligence context classification so dotted-initial names (Rumjhum.R, J. Smith, Priya S.), 2-word colleague calls (Astha Dhiman, Amar Vohra), and 1:1 hyphenated calls classify accurately as 1:1 &amp; People rather than Customer Accounts; replaced the flat All Accounts dropdown with a structured Material 3 All Contexts menu featuring non-selectable category headers (CUSTOMER ACCOUNTS, 1:1 &amp; PEOPLE, INTERNAL &amp; GENERAL), distinct color-coded Customer / 1:1 Call / Internal Sync / General badges on Overview cards, a summary breakdown pill, and a clearer (i) tooltip explaining automatic local grouping.</li>
           <li>Customer-Aware Cross-Meeting Intelligence, Participant Disambiguation &amp; Google Material 3 Overall Hub (v2.14.0): Automatically groups recurring calls per customer/account (e.g., Strata, JS Group, La Ligne, Avara) while separating internal multi-account syncs (Acct Mgmt) so commitments, decisions, and pricing never mix across customers; never guesses on duplicate names (e.g., Suzie Lee - Avara vs Suzie Mills - ABC vs Suzie Kelt - Everlane) or ambiguous prompts ('What did we promise them?', 'Prepare me for the next meeting'), asking concise clarifications with 1-click chips and seamless follow-up resolution; rejects gibberish, unrelated world trivia, and unsupported live external actions honestly without fabricating answers; fixes speaker-attributed transcript retrieval ('What did Suzie Mills say?'); adds 8-section evidence-based customer continuity briefings reconciling carry-over commitments, chronological decision changes, and Confirmed Facts vs Suggested Agendas; eliminates false red REVERSED decision badges from single-meeting LLM hallucinations and tightened 1-word compare_meetings conflicts; fixes elided folder dropdowns across VoxFlatComboBox popups; auto-hides the confusing single-meeting left sidebar when switching to Overall Intelligence (opening a clean 2-pane Material 3 Overall Hub side-by-side with the full-height Ask VOX conversational brain); and replaces Speaker 1 / Speaker 2 clutter with real identified participants.</li>
           <li>Responsive Auto-Growing Ask VOX Composer &amp; Material 3 Input UX Optimization (v2.13.1): Fixed Ask VOX input bar clipping and hidden first lines during continuous typing without Shift+Enter by eliminating global theme QPlainTextEdit padding/focus-border bleed (fixing the ghost empty-state scrollbar too), wiring documentLayout().documentSizeChanged, post-layout sync, resizeEvent, and exact QTextLayout/blockBoundingRect visual-line metrics so the bar smoothly expands line-by-line up to 7 visible lines while locking vertical scroll to top so line 1 stays 100% visible; added WrapAtWordBoundaryOrAnywhere for long unbroken URLs/SKUs, responsive rail/window resize re-wrapping, zero-dead-zone click-to-focus padding, crisp Material 3 hover/focus border elevation, subtle 4px transparent-track overflow scrolling beyond 7 lines, instant 1-line collapse on submit/clear, and upgraded the collapsed Summary-tab Ask VOX bar to the same auto-growing multiline editor.</li>
@@ -482,7 +483,7 @@
 
   <script>
     let _currentUserSession = null;
-    let _latestManifest = { version: '2.14.1', artifact: 'releases/2.14.1/VoxLocal-Setup.exe' };
+    let _latestManifest = { version: '2.15.0', artifact: 'releases/2.15.0/VoxLocal-Setup.exe' };
 
     function handleGoogleSignIn() {
       const btn = document.getElementById('btnGoogleAuth');
@@ -531,7 +532,7 @@
       _setDownloadStatus('ok', 'Verifying Google account authorization...');
 
       try {
-        const artifact = 'releases/' + (_latestManifest.version || '2.14.1') + '/VoxLocal-Setup.exe';
+        const artifact = 'releases/' + (_latestManifest.version || '2.15.0') + '/VoxLocal-Setup.exe';
         const res = await fetch('/api/download/authorize', {
           method: 'POST',
           headers: {
@@ -552,7 +553,7 @@
           return;
         }
         if (btnText) btnText.textContent = 'Downloading VoxLocal-Setup.exe...';
-        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.14.1') + '). Starting browser download...');
+        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.15.0') + '). Starting browser download...');
         window.location.href = data.download_url;
       } catch (err) {
         _setDownloadStatus('err', 'Network error authorizing download. Please check your connection and retry.');

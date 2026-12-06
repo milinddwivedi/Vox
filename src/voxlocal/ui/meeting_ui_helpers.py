@@ -257,7 +257,7 @@ def render_safe_markdown_html(text: str, theme: str = "light", include_timestamp
     lines = txt.splitlines()
     font_css = get_html_font_family()
     out: List[str] = [
-        f'<div style="font-family:{font_css};font-size:13.5px;line-height:1.62;color:{fg};overflow-wrap:anywhere;">'
+        f'<div style="font-family:{font_css};font-size:13.5px;line-height:148%;color:{fg};overflow-wrap:anywhere;">'
     ]
     in_ul = False
     in_ol = False
@@ -602,21 +602,19 @@ class VoxCollapsibleSectionCard(QFrame):
         self.setMinimumWidth(0)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 6, 0, 12) if self._flat_embedded else root.setContentsMargins(16, 12, 16, 14)
-        root.setSpacing(6 if self._flat_embedded else 10)
+        root.setContentsMargins(0, 12, 0, 16) if self._flat_embedded else root.setContentsMargins(16, 12, 16, 14)
+        root.setSpacing(8 if self._flat_embedded else 10)
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6 if self._flat_embedded else 8)
 
         self.btn_toggle = QPushButton("")
-        self.btn_toggle.setFixedSize(26, 26)
-        self.btn_toggle.setIconSize(QSize(14, 14))
+        self.btn_toggle.setFixedSize(24, 24) if self._flat_embedded else self.btn_toggle.setFixedSize(26, 26)
+        self.btn_toggle.setIconSize(QSize(13, 13) if self._flat_embedded else QSize(14, 14))
         self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle.setToolTip("Expand or collapse section")
         self.btn_toggle.setAccessibleName(f"Toggle {title} section")
         self.btn_toggle.clicked.connect(self.toggle_collapsed)
-        if self._flat_embedded:
-            self.btn_toggle.setVisible(False)
         hdr.addWidget(self.btn_toggle)
 
         self.lbl_title = QLabel(title)
@@ -678,7 +676,7 @@ class VoxCollapsibleSectionCard(QFrame):
     def set_count_badge(self, text: str) -> None:
         clean = str(text or "").strip()
         self.lbl_badge.setText(clean)
-        self.lbl_badge.setVisible(bool(clean) and not self._flat_embedded)
+        self.lbl_badge.setVisible(bool(clean))
 
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = bool(collapsed)
@@ -702,7 +700,7 @@ class VoxCollapsibleSectionCard(QFrame):
                 f"QFrame#voxFlatSection {{ background: transparent; border: none; border-bottom: 1px solid {t['outline_variant']}; }}"
             )
             self.lbl_title.setStyleSheet(
-                f"font-size: 13.5px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent;"
+                f"font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: {t['text_primary']}; border: none; background: transparent;"
             )
         else:
             self.setStyleSheet(
@@ -710,7 +708,7 @@ class VoxCollapsibleSectionCard(QFrame):
                 f"border: 1px solid {t['outline_variant']}; border-radius: 12px; }}"
             )
             self.lbl_title.setStyleSheet(
-                f"font-size: 14.5px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent;"
+                f"font-size: 15px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent;"
             )
         self.lbl_badge.setStyleSheet(
             f"background: {t['surface_container']}; color: {t['text_secondary']}; border: none; "

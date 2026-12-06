@@ -208,6 +208,49 @@ def _max_normalized_xcorr(mic_seg: np.ndarray, sys_win: np.ndarray) -> float:
     return float(np.max(norm_corr))
 
 
+def _max_envelope_xcorr(mic_seg: np.ndarray, sys_win: np.ndarray, frame_samples: int = 400, hop_samples: int = 160) -> float:
+    """
+    Phase-invariant normalized cross-correlation over short-time RMS energy envelopes.
+    Catches acoustic speaker bleed even when Windows 85Hz HPF or room reverberation alters waveform phase.
+    """
+    if mic_seg.size < frame_samples * 2 or sys_win.size < mic_seg.size:
+        return 0.0
+
+    def _rms_env(arr: np.ndarray) -> np.ndarray:
+        n_frames = 1 + (arr.size - frame_samples) // hop_samples
+        if n_frames < 3:
+            return np.zeros(0, dtype=np.float64)
+        # Strided RMS envelope computation
+        sq = np.square(arr.astype(np.float64))
+        cs = np.concatenate(([0.0], np.cumsum(sq)))
+        starts = np.arange(n_frames) * hop_samples
+        ends = starts + frame_samples
+        return np.sqrt(np.maximum(0.0, (cs[ends] - cs[starts]) / float(frame_samples)))
+
+    m_env = _rms_env(mic_seg)
+    s_env = _rms_env(sys_win)
+    if m_env.size < 3 or s_env.size < m_env.size:
+        return 0.0
+
+    m = m_env - float(np.mean(m_env))
+    m_energy = float(np.dot(m, m))
+    if m_energy < 1e-12:
+        return 0.0
+
+    valid_len = s_env.size - m_env.size + 1
+    best = 0.0
+    for off in range(valid_len):
+        sw = s_env[off : off + m_env.size]
+        s = sw - float(np.mean(sw))
+        s_energy = float(np.dot(s, s))
+        if s_energy < 1e-12:
+            continue
+        r = float(np.dot(m, s)) / float(np.sqrt(m_energy * s_energy))
+        if r > best:
+            best = r
+    return best
+
+
 def suppress_mic_echo_bleed(
     mic_audio: np.ndarray,
     sys_audio: np.ndarray,
@@ -217,7 +260,8 @@ def suppress_mic_echo_bleed(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """
     Filter out mic VAD chunks that are acoustic bleed from open speakers playing system audio.
-    Preserves true near-end speech and double-talk where mic energy significantly exceeds bleed.
+    Combines waveform cross-correlation, phase-invariant RMS energy-envelope correlation,
+    and short low-energy mic bleed rejection while preserving true near-end speech and double-talk.
     """
     if (
         mic_audio is None
@@ -236,9 +280,9 @@ def suppress_mic_echo_bleed(
     kept_chunks: List[Dict[str, Any]] = []
     suppressed = 0
     # Causal acoustic echo delay: audio leaves speakers (sys_audio) BEFORE reaching the mic,
-    # so search further BEFORE s_idx in sys_audio (0.35s before, 0.15s after).
-    pad_before = int(0.35 * SR)
-    pad_after = int(0.15 * SR)
+    # search up to 0.45s before and 0.25s after in sys_audio.
+    pad_before = int(0.45 * SR)
+    pad_after = int(0.25 * SR)
 
     for ch in mic_chunks:
         s_idx = int(ch["start_sample"])
@@ -259,11 +303,22 @@ def suppress_mic_echo_bleed(
             sys_direct = sys_audio[ov_s:ov_e] if ov_e > ov_s else sys_sl
             sys_rms = float(np.sqrt(np.mean(np.square(sys_direct)))) if sys_direct.size else 0.0
             mic_rms = float(ch.get("rms") or np.sqrt(np.mean(np.square(mic_sl))))
+            dur_sec = float(mic_sl.size) / float(SR)
+
             if sys_rms >= 0.003 and mic_rms > 0.0:
                 xcorr = _max_normalized_xcorr(mic_sl, sys_sl)
-                if (xcorr >= xcorr_threshold and mic_rms <= 1.8 * sys_rms) or (xcorr >= 0.45 and mic_rms <= 2.4 * sys_rms):
+                env_xcorr = _max_envelope_xcorr(mic_sl, sys_sl) if mic_rms <= 1.2 * sys_rms else 0.0
+                # Strong waveform xcorr, OR strong phase-invariant envelope correlation,
+                # OR short faint mic burst drowned out by loud active remote audio (e.g. sys_rms >= 3.5x mic_rms)
+                bleed_candidate = (
+                    (xcorr >= xcorr_threshold and mic_rms <= 1.8 * sys_rms)
+                    or (xcorr >= 0.45 and mic_rms <= 2.4 * sys_rms)
+                    or (env_xcorr >= 0.62 and mic_rms <= 0.75 * sys_rms)
+                    or (dur_sec <= 2.5 and sys_rms >= 0.015 and sys_rms >= 3.5 * mic_rms and mic_rms <= 0.018)
+                )
+                if bleed_candidate:
                     # Sub-window double-talk preservation: if any 0.4s sub-window has strong near-end speech
-                    # without strong bleed correlation, keep the chunk!
+                    # without strong bleed dominance, keep the chunk!
                     has_double_talk = False
                     if mic_sl.size >= int(0.8 * SR):
                         sub_n = int(0.4 * SR)
@@ -302,81 +357,126 @@ def apply_meeting_glossary(
     raw_text: str,
     vocabulary: Optional[List[Dict[str, Any]]] = None,
     glossary_items: Optional[List[Dict[str, Any]]] = None,
+    domain_profile: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """
     Apply safe deterministic domain/participant spelling normalization to produce `corrected_text`
     while strictly keeping `raw_text` immutable.
-    Never modifies voice-typing control phrases inside meeting transcripts.
+    Delegates to the two-tier context-gated domain glossary engine.
     """
     immutable_raw = str(raw_text or "").strip()
     if not immutable_raw:
         return "", ""
+    from voxlocal.engine.domain_glossary import apply_contextual_domain_glossary
 
-    blocked = {
-        "in caps", "all caps", "in a cats", "in cats", "all cats",
-        "press enter", "new line", "delete that", "scratch that", "send it",
-    }
-
-    rules: List[Tuple[str, str]] = []
-    seen_low: set[str] = set()
-
-    for row in (vocabulary or []):
-        is_act = row.get("is_active", 1)
-        if is_act is not None and int(is_act) == 0:
-            continue
-        cat = str(row.get("category") or "").strip().lower()
-        if "accent" in cat:
-            continue
-        sp = str(row.get("spoken_phrase") or "").strip()
-        rep = str(row.get("replacement") or "").strip()
-        if sp and rep and sp.lower() not in blocked and len(sp) >= 3 and sp.lower() not in seen_low:
-            rules.append((sp, rep))
-            seen_low.add(sp.lower())
-
-    for item in (glossary_items or []):
-        itype = str(item.get("item_type") or "").lower()
-        if itype not in ("glossary", "acronym", "entity", "participant"):
-            continue
-        canonical = str(item.get("title") or "").strip()
-        if not canonical or len(canonical) < 2:
-            continue
-        meta_raw = item.get("metadata_json") or "{}"
-        meta = {}
-        if isinstance(meta_raw, dict):
-            meta = meta_raw
-        elif isinstance(meta_raw, str):
-            try:
-                import json
-                meta = json.loads(meta_raw) if meta_raw.strip().startswith("{") else {}
-            except Exception:
-                meta = {}
-        aliases = meta.get("aliases") or []
-        if isinstance(aliases, str):
-            aliases = [a.strip() for a in aliases.split(",") if a.strip()]
-        for al in aliases:
-            al_s = str(al).strip()
-            if al_s and len(al_s) >= 3 and al_s.lower() != canonical.lower() and al_s.lower() not in seen_low:
-                rules.append((al_s, canonical))
-                seen_low.add(al_s.lower())
-
-    corrected = immutable_raw
-    # Sort longest spoken phrase first to avoid partial collisions; use lambda to escape backslashes
-    for sp, rep in sorted(rules, key=lambda r: -len(r[0])):
-        pat = re.compile(rf"(?<!\w){re.escape(sp)}(?!\w)", re.IGNORECASE)
-        corrected = pat.sub(lambda _m, r=rep: r, corrected)
-
-    corrected = re.sub(r"\s+", " ", corrected).strip()
+    corrected, _changes = apply_contextual_domain_glossary(
+        immutable_raw,
+        domain_profile=domain_profile,
+        vocabulary=vocabulary,
+        glossary_items=glossary_items,
+    )
     return immutable_raw, corrected
+
+
+def align_vad_chunks_with_diarization(
+    audio_16k: np.ndarray,
+    vad_chunks: List[Dict[str, Any]],
+    diar_turns: List[Dict[str, Any]],
+    *,
+    rms_floor: float = DEFAULT_RMS_SILENCE_FLOOR,
+    min_subchunk_sec: float = 0.35,
+) -> List[Dict[str, Any]]:
+    """
+    Split Silero VAD chunks cleanly along PyAnnote speaker-change boundaries so that
+    two different speakers speaking back-to-back (e.g. a quick handover) are never fused
+    into a single ASR chunk assigned to one speaker.
+    """
+    if not vad_chunks or not diar_turns or audio_16k is None or audio_16k.size == 0:
+        return list(vad_chunks or [])
+
+    # Collect timestamps where diarization switches from speaker A to speaker B
+    sorted_turns = sorted(diar_turns, key=lambda t: (float(t["start_sec"]), float(t["end_sec"])))
+    change_points: List[float] = []
+    for i in range(1, len(sorted_turns)):
+        prev_t = sorted_turns[i - 1]
+        cur_t = sorted_turns[i]
+        if str(prev_t.get("speaker")) != str(cur_t.get("speaker")):
+            # Midpoint if small gap, else start of new speaker turn
+            gap = float(cur_t["start_sec"]) - float(prev_t["end_sec"])
+            if 0.0 <= gap <= 0.6:
+                cp = 0.5 * (float(prev_t["end_sec"]) + float(cur_t["start_sec"]))
+            else:
+                cp = float(cur_t["start_sec"])
+            change_points.append(cp)
+
+    if not change_points:
+        return list(vad_chunks)
+
+    aligned: List[Dict[str, Any]] = []
+    total_samples = int(audio_16k.size)
+
+    for ch in vad_chunks:
+        cs = float(ch["start_sec"])
+        ce = float(ch["end_sec"])
+        # Find interior speaker-change points far enough from chunk edges
+        splits = [
+            cp
+            for cp in change_points
+            if (cp - cs) >= min_subchunk_sec and (ce - cp) >= min_subchunk_sec
+        ]
+        if not splits:
+            aligned.append(ch)
+            continue
+
+        # Deduplicate split points closer than min_subchunk_sec
+        clean_splits: List[float] = []
+        last_pt = cs
+        for cp in sorted(splits):
+            if (cp - last_pt) >= min_subchunk_sec and (ce - cp) >= min_subchunk_sec:
+                clean_splits.append(cp)
+                last_pt = cp
+
+        if not clean_splits:
+            aligned.append(ch)
+            continue
+
+        boundaries = [cs] + clean_splits + [ce]
+        for b0, b1 in zip(boundaries[:-1], boundaries[1:]):
+            s_idx = max(0, min(total_samples, int(round(b0 * SR))))
+            e_idx = max(s_idx, min(total_samples, int(round(b1 * SR))))
+            if (e_idx - s_idx) < int(0.25 * SR):
+                continue
+            sl = audio_16k[s_idx:e_idx]
+            rms = float(np.sqrt(np.mean(np.square(sl)))) if sl.size else 0.0
+            if rms < rms_floor:
+                continue
+            aligned.append(
+                {
+                    "start_sample": s_idx,
+                    "end_sample": e_idx,
+                    "start_sec": round(s_idx / SR, 3),
+                    "end_sec": round(e_idx / SR, 3),
+                    "rms": round(rms, 6),
+                }
+            )
+
+    return aligned or list(vad_chunks)
 
 
 def consolidate_diarization_turns(
     raw_turns: List[Dict[str, Any]],
     *,
     min_cluster_sec: float = DEFAULT_MIN_CLUSTER_SEC,
+    cluster_embeddings: Optional[Dict[str, np.ndarray]] = None,
+    min_preserve_distinct_sec: float = 1.8,
+    distinct_cosine_max: float = 0.45,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Consolidate tiny diarization micro-clusters (< min_cluster_sec) into their closest
     dominant cluster and renumber speakers chronologically (Speaker 1, Speaker 2, ...).
+    When `cluster_embeddings` are supplied, genuine brief speakers (>= 1.8s) whose
+    WeSpeaker voice embedding is acoustically distinct (cosine < 0.45) from every major
+    cluster are preserved as their own speaker instead of being silently absorbed.
     """
     if not raw_turns:
         return [], {"num_clusters_raw": 0, "num_clusters_final": 0, "speaker_durations": {}}
@@ -393,6 +493,35 @@ def consolidate_diarization_turns(
         # Keep top cluster if whole meeting is short
         top_s = max(dur_by_spk.items(), key=lambda kv: kv[1])[0]
         major = {top_s}
+
+    # Cosine-guarded preservation of brief genuinely distinct speakers (e.g., handover guest)
+    preserved_brief: List[str] = []
+    if cluster_embeddings and len(major) < len(dur_by_spk):
+        for spk, dur in dur_by_spk.items():
+            if spk in major or dur < min_preserve_distinct_sec:
+                continue
+            emb = cluster_embeddings.get(spk)
+            if emb is None or getattr(emb, "size", 0) == 0:
+                continue
+            n1 = float(np.linalg.norm(emb))
+            if n1 < 1e-8:
+                continue
+            max_sim = -1.0
+            compared = False
+            for m_spk in major:
+                m_emb = cluster_embeddings.get(m_spk)
+                if m_emb is None or getattr(m_emb, "size", 0) != emb.size:
+                    continue
+                n2 = float(np.linalg.norm(m_emb))
+                if n2 < 1e-8:
+                    continue
+                sim = float(np.dot(emb, m_emb) / (n1 * n2))
+                compared = True
+                if sim > max_sim:
+                    max_sim = sim
+            if compared and max_sim < distinct_cosine_max:
+                major.add(spk)
+                preserved_brief.append(spk)
 
     if len(major) < len(dur_by_spk):
         # Snapshot immutable major turns BEFORE mutating micro-cluster labels so reassigned
@@ -445,6 +574,7 @@ def consolidate_diarization_turns(
     stats = {
         "num_clusters_raw": raw_cluster_count,
         "num_clusters_final": len(remap),
+        "preserved_brief_speakers": len(preserved_brief),
         "speaker_durations": {k: round(v, 2) for k, v in final_durations.items()},
     }
     return merged, stats
@@ -617,7 +747,40 @@ class PostCallEnglishASRPipeline:
                 del sd_obj
                 del sd
                 gc.collect()
-            turns, stats = consolidate_diarization_turns(raw_turns, min_cluster_sec=min_cluster_sec)
+            # Compute pre-consolidation embeddings when brief micro-clusters (1.8s..min_cluster_sec) exist
+            # so genuinely distinct brief speakers (e.g. opening handover) are preserved instead of absorbed.
+            pre_embs: Optional[Dict[str, np.ndarray]] = None
+            if raw_turns and not (cancel_check and cancel_check()):
+                dur_raw: Dict[str, float] = {}
+                for rt in raw_turns:
+                    sp = str(rt["speaker"])
+                    dur_raw[sp] = dur_raw.get(sp, 0.0) + max(0.05, float(rt["end_sec"]) - float(rt["start_sec"]))
+                has_brief = any(1.8 <= d < min_cluster_sec for d in dur_raw.values())
+                has_major = any(d >= min_cluster_sec for d in dur_raw.values())
+                if has_brief and has_major:
+                    try:
+                        from voxlocal.engine.speaker_intelligence import extract_cluster_embeddings
+
+                        wespeaker_path = str(dia_dir / "wespeaker_en_voxceleb_resnet34_LM.onnx")
+                        raw_profs = extract_cluster_embeddings(
+                            sys_audio,
+                            raw_turns,
+                            wespeaker_path,
+                            num_threads=min(4, self.num_threads),
+                        )
+                        pre_embs = {
+                            k: np.asarray(v["embedding"], dtype=np.float32)
+                            for k, v in raw_profs.items()
+                            if v.get("embedding") is not None
+                        }
+                    except Exception as pre_exc:
+                        logger.debug("Pre-consolidation brief-speaker embedding guard skipped: %s", pre_exc)
+
+            turns, stats = consolidate_diarization_turns(
+                raw_turns,
+                min_cluster_sec=min_cluster_sec,
+                cluster_embeddings=pre_embs,
+            )
             cluster_profiles_json: Dict[str, Dict[str, Any]] = {}
             merged_1on1 = False
             if extract_voiceprints and turns and not (cancel_check and cancel_check()):
@@ -739,7 +902,36 @@ class PostCallEnglishASRPipeline:
                 bleed_stats["mic_chunks_kept"],
             )
 
-        # 2. Load Cohere Transcribe 2B once & decode chunks chronologically
+        # 2. Diarization-First Turn-Guided Chunking (unloads PyAnnote/WeSpeaker cleanly before ASR loads)
+        # Running diarization before Cohere splits cross-speaker VAD chunks cleanly at speaker-change boundaries
+        # while keeping peak RAM low because diarization models are unloaded + gc.collect() before ASR loads.
+        diar_turns: List[Dict[str, Any]] = []
+        diar_stats: Dict[str, Any] = {"enabled": False, "fallback_reason": "Diarization disabled"}
+        if diarization_enabled and sys_audio.size >= int(1.0 * SR) and not (cancel_check and cancel_check()):
+            if progress_callback:
+                progress_callback("Running neural speaker diarization (PyAnnote + WeSpeaker)...")
+            diar_turns, diar_stats = self._run_diarization(
+                sys_audio,
+                threshold=diarization_threshold,
+                min_cluster_sec=DEFAULT_MIN_CLUSTER_SEC,
+                cancel_check=cancel_check,
+                expected_remote_count=expected_remote_count,
+                extract_voiceprints=extract_voiceprints,
+            )
+            if diar_turns and sys_chunks:
+                before_cnt = len(sys_chunks)
+                sys_chunks = align_vad_chunks_with_diarization(sys_audio, sys_chunks, diar_turns)
+                if len(sys_chunks) != before_cnt:
+                    logger.info(
+                        "Turn-guided chunking split system VAD chunks along speaker boundaries: %d -> %d chunks",
+                        before_cnt,
+                        len(sys_chunks),
+                    )
+
+        if cancel_check and cancel_check():
+            return []
+
+        # 3. Load Cohere Transcribe 2B once & decode chunks chronologically
         self._ensure_asr_loaded()
         total_chunks = len(sys_chunks) + len(mic_chunks)
         done_chunks = 0
@@ -773,22 +965,17 @@ class PostCallEnglishASRPipeline:
                     progress_callback(f"Transcribing English speech ({done_chunks}/{max(1, total_chunks)} chunks)...")
 
                 dur_s = max(0.05, float(ch["end_sec"]) - float(ch["start_sec"]))
-                cleaned_raw = clean_repetition_tail(raw_txt).strip()
+                # Preserve true verbatim ASR output in `raw_text` BEFORE repetition tail trimming
+                verbatim_raw = str(raw_txt or "").strip()
+                cleaned_raw = clean_repetition_tail(verbatim_raw).strip()
                 if not cleaned_raw or is_hallucination(cleaned_raw, duration_sec=dur_s):
                     track_dropped_counts[track_name] += 1
                     continue
 
-                if glossary_correction:
-                    imm_raw, corr_txt = apply_meeting_glossary(
-                        cleaned_raw,
-                        vocabulary=vocabulary,
-                        glossary_items=glossary_items,
-                    )
-                else:
-                    imm_raw = cleaned_raw
-                    corr_txt = ""
+                seg_hist: List[Dict[str, Any]] = []
+                if cleaned_raw != verbatim_raw:
+                    seg_hist.append({"stage": "repetition_tail_clean", "from_len": len(verbatim_raw), "to_len": len(cleaned_raw)})
 
-                final_txt = corr_txt if (corr_txt and corr_txt != imm_raw) else imm_raw
                 track_decoded_counts[track_name] += 1
                 raw_segments.append(
                     {
@@ -796,10 +983,11 @@ class PostCallEnglishASRPipeline:
                         "end_time": round(float(ch["end_sec"]), 2),
                         "speaker": base_speaker,
                         "source_track": "mixed" if mixed_only else track_name,
-                        "raw_text": imm_raw,
-                        "normalized_text": imm_raw,
-                        "corrected_text": corr_txt if (corr_txt and corr_txt != imm_raw) else "",
-                        "text": final_txt,
+                        "raw_text": verbatim_raw,
+                        "normalized_text": cleaned_raw,
+                        "corrected_text": cleaned_raw if cleaned_raw != verbatim_raw else "",
+                        "text": cleaned_raw,
+                        "processing_history": seg_hist,
                         "confidence": 0.94,
                         "asr_model": self.MODEL_ID,
                         "asr_backend": self.BACKEND_ID,
@@ -837,21 +1025,6 @@ class PostCallEnglishASRPipeline:
                 asr_checkpoint_callback(ck_segs)
             except Exception as ck_exc:
                 logger.debug("ASR checkpoint callback skipped: %s", ck_exc)
-
-        # 3. Neural Speaker Diarization on system track (separate pass after ASR unload)
-        diar_turns: List[Dict[str, Any]] = []
-        diar_stats: Dict[str, Any] = {"enabled": False, "fallback_reason": "Diarization disabled"}
-        if diarization_enabled and sys_audio.size >= int(1.0 * SR):
-            if progress_callback:
-                progress_callback("Running neural speaker diarization (PyAnnote + WeSpeaker)...")
-            diar_turns, diar_stats = self._run_diarization(
-                sys_audio,
-                threshold=diarization_threshold,
-                min_cluster_sec=DEFAULT_MIN_CLUSTER_SEC,
-                cancel_check=cancel_check,
-                expected_remote_count=expected_remote_count,
-                extract_voiceprints=extract_voiceprints,
-            )
 
         # Fallback voiceprint centroid extraction for single-speaker calls when diarization
         # was disabled or produced 0 turns on short audio, so voiceprint matching still works
@@ -930,8 +1103,24 @@ class PostCallEnglishASRPipeline:
             seg["speaker"] = aliases.get(spk, spk)
 
         raw_segments.sort(key=lambda s: (float(s["start_time"]), float(s["end_time"])))
-        for idx, seg in enumerate(raw_segments):
-            seg["segment_index"] = idx
+
+        # 4. Meeting-level two-tier context-gated domain glossary + conservative sentence reconstruction
+        #    & punctuation polish (strictly keeps `raw_text` immutable and logs audit `processing_history_json`).
+        glossary_stats: Dict[str, Any] = {}
+        try:
+            from voxlocal.engine.domain_glossary import apply_glossary_and_reconstruct_segments
+
+            raw_segments, glossary_stats = apply_glossary_and_reconstruct_segments(
+                raw_segments,
+                vocabulary=vocabulary,
+                glossary_items=glossary_items,
+                enable_glossary=bool(glossary_correction),
+                enable_reconstruction=True,
+            )
+        except Exception as g_exc:
+            logger.debug("Domain glossary / reconstruction pass skipped: %s", g_exc)
+            for idx, seg in enumerate(raw_segments):
+                seg["segment_index"] = idx
 
         elapsed_total = round(time.perf_counter() - t_all0, 2)
         track_stats: Dict[str, Any] = {
@@ -945,6 +1134,7 @@ class PostCallEnglishASRPipeline:
             "decoded_segments": len(raw_segments),
             "dropped_hallucinations_or_empty": track_dropped_counts["system"] + track_dropped_counts["mic"],
             "diarization": diar_stats,
+            "domain_glossary": glossary_stats,
         }
         if sys_audio.size > 0 and not mixed_only:
             track_stats["system"] = {
