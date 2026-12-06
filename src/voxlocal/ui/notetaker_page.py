@@ -2298,17 +2298,43 @@ class NotetakerPage(QWidget):
 
     def set_workspace_context(self, mode: str) -> None:
         norm = "overall" if str(mode or "").strip().lower() == "overall" else "meeting"
+        prev_mode = getattr(self, "_workspace_context", "meeting")
         self._workspace_context = norm
         if hasattr(self, "mode_switcher"):
             self.mode_switcher.set_current(norm, emit=False)
         if hasattr(self, "context_stack"):
             self.context_stack.setCurrentIndex(1 if norm == "overall" else 0)
-        if norm == "overall" and hasattr(self, "overall_view"):
-            if getattr(self, "_overall_theme_dirty", False):
-                self._overall_theme_dirty = False
-                self.overall_view.apply_theme(self._theme)
-            self.overall_view.refresh_folders()
-            self.overall_view.refresh_data()
+
+        # In Overall Intelligence, hide the single-meeting left library panel (no misleading blue-selected
+        # individual meeting beside cross-meeting intelligence!) and restore it cleanly on This Meeting.
+        if norm == "overall":
+            if hasattr(self, "lib_card"):
+                self.lib_card.setVisible(False)
+            if hasattr(self, "btn_toggle_sidebar"):
+                self.btn_toggle_sidebar.setVisible(False)
+            if hasattr(self, "overall_view"):
+                if getattr(self, "_overall_theme_dirty", False):
+                    self._overall_theme_dirty = False
+                    self.overall_view.apply_theme(self._theme)
+                self.overall_view.refresh_folders()
+                self.overall_view.refresh_data()
+            # Automatically open conversational Ask VOX as a generous 2-pane Gemini Workspace on desktop
+            # unless the user explicitly closed it while in Overall mode.
+            if (
+                prev_mode != "overall"
+                and not getattr(self, "_overall_user_closed_ask", False)
+                and (self.width() <= 0 or self.width() >= 1060)
+            ):
+                self._toggle_ask_rail(True)
+            else:
+                self._dock_or_float_ask_panel()
+        else:
+            if hasattr(self, "lib_card"):
+                self.lib_card.setVisible(not bool(getattr(self, "_sidebar_collapsed", False)))
+            if hasattr(self, "btn_toggle_sidebar"):
+                self.btn_toggle_sidebar.setVisible(True)
+            self._dock_or_float_ask_panel()
+
         self._sync_processing_indicators()
         self._refresh_ask_rail_ui()
 
@@ -4499,8 +4525,13 @@ class NotetakerPage(QWidget):
             self.ask_panel.set_compact_mode(False)
 
         self.ask_panel.setVisible(self._ask_rail_open)
-        if w < 1240 and self._ask_rail_open:
-            self.splitter.setSizes([236, max(440, w - 560), 310])
+        if self._ask_rail_open:
+            if getattr(self, "_workspace_context", "meeting") == "overall":
+                # Clean 2-pane NotebookLM/Gemini proportion (left lib_card hidden)
+                ask_w = min(430, max(320, int(w * 0.34)))
+                self.splitter.setSizes([0, max(520, w - ask_w), ask_w])
+            elif w < 1240:
+                self.splitter.setSizes([236, max(440, w - 560), 310])
 
         if hasattr(self, "studio") and hasattr(self.studio, "tab_summary") and hasattr(self.studio.tab_summary, "ask_box"):
             self.studio.tab_summary.ask_box.setVisible(not self._ask_rail_open)
@@ -4513,6 +4544,8 @@ class NotetakerPage(QWidget):
             self._ask_rail_open = not self._ask_rail_open
         else:
             self._ask_rail_open = bool(visible)
+        if getattr(self, "_workspace_context", "meeting") == "overall":
+            self._overall_user_closed_ask = not self._ask_rail_open
         if hasattr(self, "btn_ask_vox_rail"):
             self.btn_ask_vox_rail.blockSignals(True)
             self.btn_ask_vox_rail.setChecked(self._ask_rail_open)
@@ -4649,15 +4682,32 @@ class NotetakerPage(QWidget):
         """Return (scope_mode, scope_label, context_text, placeholder, chips)."""
         scope_mode = str(self.combo_ask_scope.currentData() or "this_meeting") if hasattr(self, "combo_ask_scope") else "this_meeting"
         if self._workspace_context == "overall":
+            cust_name = (
+                self.overall_view.get_active_customer_name()
+                if hasattr(self, "overall_view") and hasattr(self.overall_view, "get_active_customer_name")
+                else ""
+            )
+            if cust_name:
+                return (
+                    "overall",
+                    self._overall_scope_label,
+                    f"Account · {self._overall_scope_label}",
+                    f"Ask VOX about {cust_name}...",
+                    [
+                        ("Prep Next Call", f"Prepare me for the next {cust_name} meeting."),
+                        ("Still Pending", f"What is still pending or promised with {cust_name}?"),
+                        ("Decisions && Risks", f"Summarize key decisions, changes, and open risks for {cust_name}."),
+                    ],
+                )
             return (
                 "overall",
                 self._overall_scope_label,
                 f"Overall · {self._overall_scope_label}",
-                "Ask VOX anything...",
+                "Ask VOX across your meetings...",
                 [
-                    ("Last 3 Recap", "Summarize the last 3 meetings and list action items that belong only to me."),
-                    ("Commitments", "Summarize all open commitments and owners across these meetings."),
-                    ("Conflicts", "Compare key decisions across meetings and flag any contradictions."),
+                    ("Account Overview", "Give me a customer-by-customer status overview with open commitments."),
+                    ("Open Promises", "What commitments and promises are still pending across these meetings?"),
+                    ("Decisions && Risks", "Compare key decisions across meetings and flag any contradictions or risks."),
                 ],
             )
         if scope_mode in ("last_3", "last_5", "all"):
@@ -4709,16 +4759,22 @@ class NotetakerPage(QWidget):
         key = self._active_ask_key()
         self._ask_last_scope_by_key.setdefault(key, scope_mode)
 
-        empty_title = (
-            "Ask across your meetings"
-            if self._workspace_context == "overall" or scope_mode in ("last_3", "last_5", "all")
-            else "Ask about this meeting"
+        cust_name = (
+            self.overall_view.get_active_customer_name()
+            if self._workspace_context == "overall"
+            and hasattr(self, "overall_view")
+            and hasattr(self.overall_view, "get_active_customer_name")
+            else ""
         )
-        empty_sub = (
-            f"Answers stay grounded in {scope_lbl}."
-            if (self._workspace_context == "overall" or scope_mode in ("last_3", "last_5", "all"))
-            else "Get summaries, decisions, action items, or answers from this conversation."
-        )
+        if cust_name:
+            empty_title = f"Ask about {cust_name}"
+            empty_sub = f"Customer history, decisions, promises, and next-call prep strictly for {cust_name}."
+        elif self._workspace_context == "overall" or scope_mode in ("last_3", "last_5", "all"):
+            empty_title = "Ask across your meetings"
+            empty_sub = f"Customer continuity, commitments, participant lookups, and call prep grounded in {scope_lbl}."
+        else:
+            empty_title = "Ask about this meeting"
+            empty_sub = "Get summaries, decisions, action items, or answers from this conversation."
         self.ask_panel.set_context_display(
             scope_selector_visible=(self._workspace_context != "overall"),
             context_text=ctx_txt,
@@ -5092,7 +5148,7 @@ class NotetakerPage(QWidget):
                     res = self.controller.query_meeting_memory(query, meeting_id=meeting_id)
                 ans = str((res or {}).get("answer") or "No relevant excerpts found in scoped recorded meetings.")
                 cits = list((res or {}).get("citations") or [])
-                suggs = [str(s).strip() for s in ((res or {}).get("suggestions") or []) if str(s).strip()][:3]
+                suggs = [str(s).strip() for s in ((res or {}).get("suggestions") or []) if str(s).strip()][:4]
                 if local_qid in self._inflight_ask_requests:
                     self._inflight_ask_requests[local_qid]["suggestions"] = suggs
             except Exception as exc:
@@ -5177,7 +5233,7 @@ class NotetakerPage(QWidget):
         q = str(res_dict.get("question") or info["query"])
         ans = str(res_dict.get("answer") or "")
         cits = list(res_dict.get("citations") or info["asst_msg"].citations or [])
-        suggs = [str(s).strip() for s in (res_dict.get("suggestions") or []) if str(s).strip()][:3]
+        suggs = [str(s).strip() for s in (res_dict.get("suggestions") or []) if str(s).strip()][:4]
         err_msg = ""
         if res_dict.get("error") or str(res_dict.get("intent") or "").lower() == "error":
             err_msg = str(res_dict.get("error_message") or ans or "Couldn't generate a response right now.")
@@ -5226,7 +5282,7 @@ class NotetakerPage(QWidget):
         if not error_message and not clean_ans:
             clean_ans = "No matching information was found in the selected meeting scope."
 
-        clean_suggs = [str(s).strip() for s in (suggestions or []) if str(s).strip()][:3] if not error_message else []
+        clean_suggs = [str(s).strip() for s in (suggestions or []) if str(s).strip()][:4] if not error_message else []
 
         asst_msg: Optional[AskChatMessage] = info["asst_msg"] if info else None
         if asst_msg is None:

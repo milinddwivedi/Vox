@@ -62,15 +62,33 @@ def main() -> int:
     ver_data = json.loads((ROOT_DIR / "packaging" / "version.json").read_text(encoding="utf-8"))
     version = str(ver_data["version"])
 
+    dist_root = ROOT_DIR / "dist"
+    dist_app = dist_root / "VoxLocal"
     if not args.skip_app_build:
-        print(f"[1/5] Building VoxLocal v{version} bundle via PyInstaller...")
+        if dist_app.exists():
+            try:
+                shutil.rmtree(dist_app)
+            except OSError:
+                dist_root = ROOT_DIR / "build" / f"dist_stage_{version.replace('.', '_')}"
+                if dist_root.exists():
+                    shutil.rmtree(dist_root, ignore_errors=True)
+                dist_app = dist_root / "VoxLocal"
+        print(f"[1/5] Building VoxLocal v{version} bundle via PyInstaller (distpath={dist_root})...")
         subprocess.run(
-            [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "VoxLocal.spec"],
+            [
+                sys.executable,
+                "-m",
+                "PyInstaller",
+                "--noconfirm",
+                "--clean",
+                "--distpath",
+                str(dist_root),
+                "VoxLocal.spec",
+            ],
             cwd=str(ROOT_DIR),
             check=True,
         )
 
-    dist_app = ROOT_DIR / "dist" / "VoxLocal"
     if not (dist_app / "VoxLocal.exe").is_file():
         raise FileNotFoundError(f"Expected {dist_app / 'VoxLocal.exe'} not found!")
 
@@ -136,6 +154,11 @@ def main() -> int:
 
     notes = (
         f"# VOX v{version} Release Notes ({ver_data['release_date']})\n\n"
+        "- **v2.14.0 Customer-Aware Cross-Meeting Intelligence, Participant Disambiguation & Google Material 3 Overall Hub**:\n"
+        "  - **Customer Workspaces & Strict Cross-Meeting Boundary Isolation**: Automatically groups recurring calls per customer/account (e.g., `Strata`, `JS Group`, `La Ligne`, `Avara`) while separating internal multi-account syncs (`Acct Mgmt`). Cross-meeting queries, continuity briefings, and pronoun follow-ups isolate strictly to the target customer so commitments, decisions, and pricing never bleed between accounts.\n"
+        "  - **Zero-Guess Participant & Account Disambiguation**: Tracks real human participants across meetings with their exact customer associations. When multiple people share a first or partial name (e.g., `Suzie Lee — Avara`, `Suzie Mills — ABC`, `Suzie Kelt — Everlane`) or an unanchored prompt (`What did we promise them?`, `Prepare me for the next meeting`) spans multiple accounts, VOX never guesses—it asks a concise clarification with 1-click option chips and seamlessly resolves follow-up replies.\n"
+        "  - **Question Validation, Speaker-Aware Retrieval & Evidence-Based Continuity Briefings**: Politely handles gibberish (`asdfghjkl`, `???`), unrelated world trivia (`weather`, `World Cup`, `recipes`), and unsupported live external actions (`send an email right now`) without fabricating answers; fixes speaker-attributed transcript retrieval (`What did Suzie Mills say?`); delivers 8-section customer continuity briefings reconciling completed carry-over actions, detecting chronological decision changes, and separating Confirmed Facts from Suggested Agendas.\n"
+        "  - **Fixed False `REVERSED` Decision Badges, Elided Folder Dropdowns & Google Material 3 2-Pane Workspace**: Eliminated single-meeting LLM hallucinations that painted red `REVERSED` badges on unrelated decisions (`supersedes_id=None`), tightened `compare_meetings` matching to eliminate 1-word false conflicts, fixed `VoxFlatComboBox` popups so full folder names (`Architecture & Design`, `Customer Support`) never truncate into `...& Design`, auto-hid the confusing single-meeting left sidebar when switching to `Overall Intelligence` (pairing native Material 3 Customer/Account, Actions, Decisions, and Brief & Compare cards side-by-side with the full-height Ask VOX conversational brain), and replaced `Speaker 1 / Speaker 2` clutter with real identified participants.\n"
         "- **v2.13.1 Responsive Auto-Growing Ask VOX Composer & Material 3 Input UX Optimization**:\n"
         "  - **Fixed Soft-Wrap Line Clipping & Hidden First Line**: Eliminated global theme `QPlainTextEdit` padding/focus-border bleed (`contentsMargins = 0`) that stole vertical height and triggered a permanent ghost scrollbar even when empty; connected `documentLayout().documentSizeChanged`, post-layout `QTimer`, `resizeEvent`, and `showEvent` with exact `QTextLayout` + `blockBoundingRect` line metrics so typing continuously **without** pressing `Shift+Enter` smoothly expands the Ask VOX bar line-by-line (up to 7 visible lines) while locking `verticalScrollBar().value() == 0` so line 1 never scrolls out of sight.\n"
         "  - **Modern 2027 Material 3 Composer Polish Across Both Ask VOX Bars**: Added `WrapAtWordBoundaryOrAnywhere` so long unbroken URLs/SKUs wrap cleanly without horizontal clipping, responsive height recalculation when resizing the Ask VOX rail or window, zero-dead-zone click-to-focus padding, crisp hover/focus border elevation, sleek 4px transparent-track overflow scrolling beyond 7 lines, instant collapse back to a 1-line pill upon submit/clear, and upgraded the collapsed Summary-tab Ask VOX bar (`askVoxBar`) to the same auto-growing multiline editor.\n"

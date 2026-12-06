@@ -20,6 +20,19 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from voxlocal.core.logger import get_logger
+from voxlocal.engine.customer_context import (
+    CustomerWorkspace,
+    ParticipantRecord,
+    build_customer_continuity_briefing,
+    build_customer_workspace_index,
+    build_participant_directory,
+    check_participant_or_customer_disambiguation,
+    is_continuity_or_briefing_query,
+    is_verified_decision_evolution,
+    match_customer_in_text,
+    resolve_disambiguation_followup,
+    validate_user_question,
+)
 from voxlocal.storage.exporter import format_seconds_hms
 
 logger = get_logger("intelligence")
@@ -827,6 +840,144 @@ class MeetingIntelligenceEngine:
         self.knowledge_store = knowledge_store
         self._last_retrieved_knowledge: List[Dict[str, Any]] = []
 
+    def _preflight_customer_and_accuracy_guard(
+        self,
+        cleaned_q: str,
+        *,
+        all_meetings: List[Dict[str, Any]],
+        target_meeting_id: Optional[int],
+        scoped_meeting: Optional[Dict[str, Any]],
+        allowed_ids: Optional[Set[int]],
+        effective_scope_label: str,
+        conversation_history: Optional[List[Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Run accuracy-first pre-flight checks shared by both `query()` and `query_stream()`:
+        1. Question validation (gibberish / off-topic trivia / unsupported live external actions)
+        2. Disambiguation follow-up resolution (e.g. replying 'Suzie Lee' or 'Avara' or '1')
+        3. Participant & customer disambiguation (never guess across duplicate names like Suzie Lee vs Suzie Mills!)
+        4. Strict customer boundary isolation for cross-meeting customer & continuity queries
+        """
+        out: Dict[str, Any] = {
+            "early_reply": None,
+            "effective_q": cleaned_q,
+            "allowed_ids": allowed_ids,
+            "all_meetings": all_meetings,
+            "effective_scope_label": effective_scope_label,
+            "target_customer_ws": None,
+            "target_participant": None,
+            "continuity_briefing": None,
+        }
+        if not all_meetings and scoped_meeting is None:
+            return out
+
+        pool = [scoped_meeting] if (scoped_meeting is not None and target_meeting_id is not None) else list(all_meetings)
+        customer_index = build_customer_workspace_index(self.db, meetings=pool)
+        participants = build_participant_directory(self.db, pool, customer_index)
+
+        # 1. Question relevance & gibberish / off-topic / unsupported-action validation
+        val_block = validate_user_question(
+            cleaned_q,
+            meetings=pool,
+            customer_index=customer_index,
+            participants=participants,
+            scoped_meeting=scoped_meeting if target_meeting_id is not None else None,
+            conversation_history=conversation_history,
+        )
+        if val_block is not None:
+            out["early_reply"] = val_block
+            return out
+
+        # 2. Check if user is replying to our previous disambiguation prompt
+        resolved_followup = resolve_disambiguation_followup(
+            cleaned_q, conversation_history, customer_index, participants
+        )
+        if resolved_followup is not None:
+            res_q, res_cust, res_person = resolved_followup
+            out["effective_q"] = res_q
+            out["target_customer_ws"] = res_cust
+            out["target_participant"] = res_person
+            if target_meeting_id is None:
+                strict_mids: Set[int] = set()
+                if res_person is not None and res_person.meeting_ids:
+                    strict_mids.update(int(x) for x in res_person.meeting_ids)
+                if res_cust is not None and res_cust.meeting_ids:
+                    if not strict_mids:
+                        strict_mids.update(int(x) for x in res_cust.meeting_ids)
+                    else:
+                        # Intersect person + customer if overlap exists so zero cross-customer bleed occurs
+                        inter = strict_mids & {int(x) for x in res_cust.meeting_ids}
+                        if inter:
+                            strict_mids = inter
+                if strict_mids:
+                    if allowed_ids is not None:
+                        strict_mids = strict_mids & allowed_ids or strict_mids
+                    out["allowed_ids"] = strict_mids
+                    out["all_meetings"] = [m for m in all_meetings if m.get("id") in strict_mids]
+                    if res_cust is not None:
+                        out["effective_scope_label"] = f"{res_cust.display_name} ({len(out['all_meetings'])} meeting{'s' if len(out['all_meetings']) != 1 else ''})"
+            return out
+
+        # 3. Participant & unanchored customer disambiguation (NEVER guess when 2+ people share a name!)
+        disambig = check_participant_or_customer_disambiguation(
+            cleaned_q,
+            db=self.db,
+            meetings=pool,
+            customer_index=customer_index,
+            participants=participants,
+            scoped_meeting=scoped_meeting if target_meeting_id is not None else None,
+            conversation_history=conversation_history,
+        )
+        if disambig is not None:
+            out["early_reply"] = disambig
+            return out
+
+        # 4. Strict customer boundary isolation on cross-meeting customer / continuity queries
+        if target_meeting_id is None:
+            q_low = cleaned_q.lower()
+            is_multi_compare = bool(
+                re.search(r"\b(?:compare|comparison|versus|vs\.?|contrast|across\s+all|all\s+customers|between\s+.+\s+and\s+)\b", q_low)
+            )
+            matched_custs = match_customer_in_text(cleaned_q, customer_index)
+            # Also check if a single unambiguous named participant belongs to one customer
+            matched_person: Optional[ParticipantRecord] = None
+            for p in participants:
+                if len(p.canonical_name) >= 3 and re.search(rf"(?<!\w){re.escape(p.canonical_name.lower())}(?!\w)", q_low):
+                    matched_person = p
+                    break
+            if not matched_custs and matched_person is not None and len(matched_person.customer_keys) == 1:
+                ws_p = customer_index.get(matched_person.customer_keys[0])
+                if ws_p is not None and ws_p.kind != "internal":
+                    matched_custs = [ws_p]
+
+            # On follow-up turns with pronouns ('what did we promise them?'), carry forward prior customer boundary
+            if not matched_custs and not is_multi_compare and _is_followup_reference(cleaned_q, conversation_history):
+                from voxlocal.engine.customer_context import _extract_active_customer_from_history
+                hist_ws = _extract_active_customer_from_history(conversation_history, customer_index)
+                if hist_ws is not None:
+                    matched_custs = [hist_ws]
+
+            if len(matched_custs) == 1 and not is_multi_compare:
+                cws = matched_custs[0]
+                out["target_customer_ws"] = cws
+                out["target_participant"] = matched_person
+                cust_mids = {int(x) for x in cws.meeting_ids}
+                if allowed_ids is not None:
+                    cust_mids = cust_mids & allowed_ids or cust_mids
+                if cust_mids:
+                    out["allowed_ids"] = cust_mids
+                    out["all_meetings"] = [m for m in all_meetings if m.get("id") in cust_mids]
+                    out["effective_scope_label"] = f"{cws.display_name} ({len(out['all_meetings'])} meeting{'s' if len(out['all_meetings']) != 1 else ''})"
+                if is_continuity_or_briefing_query(cleaned_q):
+                    out["continuity_briefing"] = build_customer_continuity_briefing(
+                        self.db,
+                        cws.display_name,
+                        customer_index=customer_index,
+                        all_meetings=all_meetings,
+                    )
+
+        return out
+
     def query(
         self,
         question: str,
@@ -924,6 +1075,36 @@ class MeetingIntelligenceEngine:
                     "suggestions": []
                 }
 
+            # Accuracy-first pre-flight: query validation, participant/customer disambiguation & strict customer isolation
+            preflight = self._preflight_customer_and_accuracy_guard(
+                cleaned_q,
+                all_meetings=all_meetings,
+                target_meeting_id=target_meeting_id,
+                scoped_meeting=scoped_meeting,
+                allowed_ids=allowed_ids,
+                effective_scope_label=effective_scope_label,
+                conversation_history=conversation_history,
+            )
+            if preflight["early_reply"] is not None:
+                er = preflight["early_reply"]
+                return {
+                    "question": question,
+                    "answer": er["answer"],
+                    "citations": [],
+                    "intent": er.get("intent", "clarification"),
+                    "suggestions": er.get("suggestions", []),
+                    "effective_scope_label": effective_scope_label,
+                    "disambiguation": er if er.get("disambiguation_type") else None,
+                    "validation": {"grounded": True, "reason": er.get("validation_reason") or er.get("disambiguation_type") or "guard"},
+                }
+            if preflight["effective_q"] != cleaned_q:
+                cleaned_q = preflight["effective_q"]
+                intent, tokens, scoped_title = self._classify_query(cleaned_q)
+            allowed_ids = preflight["allowed_ids"]
+            all_meetings = preflight["all_meetings"]
+            effective_scope_label = preflight["effective_scope_label"]
+            continuity_briefing = preflight["continuity_briefing"]
+
             # If not explicitly provided, check if the user named a specific meeting
             if target_meeting_id is None and scoped_title:
                 st_lower = scoped_title.lower().strip()
@@ -985,6 +1166,7 @@ class MeetingIntelligenceEngine:
                 self_only=self_only,
                 retrieved_knowledge=local_retrieved_knowledge,
                 is_followup_turn=is_followup_turn,
+                continuity_briefing=continuity_briefing,
             )
 
             title_map = _build_meeting_title_map(all_meetings, scoped_meeting)
@@ -1145,6 +1327,40 @@ class MeetingIntelligenceEngine:
                     "suggestions": [],
                 }
 
+            # Accuracy-first pre-flight: query validation, participant/customer disambiguation & strict customer isolation
+            preflight = self._preflight_customer_and_accuracy_guard(
+                cleaned_q,
+                all_meetings=all_meetings,
+                target_meeting_id=target_meeting_id,
+                scoped_meeting=scoped_meeting,
+                allowed_ids=allowed_ids,
+                effective_scope_label=effective_scope_label,
+                conversation_history=conversation_history,
+            )
+            if preflight["early_reply"] is not None:
+                er = preflight["early_reply"]
+                _emit_status("generating")
+                if on_token and not (cancel_check and cancel_check()):
+                    on_token(er["answer"])
+                return {
+                    "question": question,
+                    "answer": er["answer"],
+                    "citations": [],
+                    "intent": er.get("intent", "clarification"),
+                    "suggestions": er.get("suggestions", []),
+                    "effective_scope_label": effective_scope_label,
+                    "disambiguation": er if er.get("disambiguation_type") else None,
+                    "validation": {"grounded": True, "reason": er.get("validation_reason") or er.get("disambiguation_type") or "guard"},
+                    "cancelled": False,
+                }
+            if preflight["effective_q"] != cleaned_q:
+                cleaned_q = preflight["effective_q"]
+                intent, tokens, scoped_title = self._classify_query(cleaned_q)
+            allowed_ids = preflight["allowed_ids"]
+            all_meetings = preflight["all_meetings"]
+            effective_scope_label = preflight["effective_scope_label"]
+            continuity_briefing = preflight["continuity_briefing"]
+
             # If not explicitly provided, check if the user named a specific meeting
             if target_meeting_id is None and scoped_title:
                 st_lower = scoped_title.lower().strip()
@@ -1221,6 +1437,12 @@ class MeetingIntelligenceEngine:
                 entity_tokens=entity_tokens,
                 question=cleaned_q,
             )
+            if continuity_briefing and continuity_briefing.get("briefing_markdown"):
+                structured_ctx = (
+                    f"CUSTOMER CONTINUITY BRIEFING (VERIFIED CROSS-MEETING HISTORY):\n"
+                    f"{continuity_briefing['briefing_markdown']}\n\n"
+                    f"{structured_ctx}"
+                ).strip()
             full_meeting_tx = (
                 self._build_full_meeting_transcript(target_meeting_id, scoped_meeting)
                 if target_meeting_id is not None
@@ -1385,6 +1607,7 @@ class MeetingIntelligenceEngine:
                     retrieved_knowledge=local_retrieved_knowledge,
                     is_followup_turn=is_followup_turn,
                     skip_llm=True,
+                    continuity_briefing=continuity_briefing,
                 )
                 if answer_md:
                     accumulated_answer.append(answer_md)
@@ -1517,7 +1740,15 @@ class MeetingIntelligenceEngine:
                             best_score = score
                             best_early = d_ear
 
-                if best_score >= 1:
+                # Require meaningful multi-word subject overlap (>=2 non-stopword tokens or >=45% of short decision)
+                # so unrelated decisions sharing a single generic word ('color', 'data', 'system') never falsely collide!
+                min_needed = 2 if min(len(lat_words), len(ear_words) if best_early else 2) >= 3 else 1
+                overlap_ratio = (
+                    best_score / max(1, min(len(lat_words), len(set(re.findall(r"\w+", str(best_early.get("decision") or "").lower())) - STOPWORDS)))
+                    if best_early
+                    else 0.0
+                )
+                if best_early is not None and (best_score >= min_needed or overlap_ratio >= 0.5):
                     matched_early = best_early
 
             # Classify canonical evolution_relationship
@@ -1664,185 +1895,15 @@ class MeetingIntelligenceEngine:
 
     def generate_pre_meeting_briefing(self, query_or_topic: str) -> Dict[str, Any]:
         """
-        Generate an instant executive pre-meeting briefing synthesizing:
-        - Past relevant sessions and timelines
-        - Key prior agreements & decisions with anchor timestamps and session dates (ADV-28)
-        - Cross-meeting reconciled open action items with owners (ADV-29)
-        - Strategic agenda & recommended questions to ask
+        Generate an evidence-based Customer Continuity & Pre-Meeting Briefing synthesizing:
+        - Customer-isolated past sessions and timelines
+        - Real identified participants (excluding generic 'Speaker N' labels)
+        - Confirmed vs proposed/unresolved prior decisions + detected cross-meeting changes
+        - Cross-meeting reconciled open commitments & promises with owners/deadlines
+        - Unresolved risks, customer concerns & open questions
+        - Grounded suggested follow-up agenda items clearly distinguished from confirmed facts
         """
-        topic = (query_or_topic or "").strip()
-        all_meetings = self.db.list_meetings(limit=100)
-
-        # Filter relevant meetings
-        if topic:
-            tokens = [t.lower() for t in re.findall(r"\w+", topic) if t.lower() not in STOPWORDS]
-            relevant_meetings = []
-            for m in all_meetings:
-                m_title = (m.get("title") or "").lower()
-                m_summary = (m.get("summary") or "").lower()
-                m_topics = (m.get("topics") or "").lower()
-                score = 0
-                for tok in tokens:
-                    if tok in m_title:
-                        score += 5
-                    if tok in m_topics:
-                        score += 3
-                    if tok in m_summary:
-                        score += 1
-                if score > 0:
-                    relevant_meetings.append((score, m))
-            relevant_meetings.sort(key=lambda x: (x[0], x[1].get("id", 0)), reverse=True)
-            matched_meetings = [m for _, m in relevant_meetings[:5]]
-        else:
-            matched_meetings = all_meetings[:5]
-
-        # Gather relevant decisions and open actions
-        meeting_ids = [m["id"] for m in matched_meetings]
-        open_actions = []
-        prior_decisions = []
-
-        if meeting_ids:
-            for mid in meeting_ids:
-                acts = self.db.list_action_items(meeting_id=mid, status="pending", limit=20)
-                open_actions.extend(acts)
-                decs = self.db.list_decisions(meeting_id=mid, limit=10)
-                prior_decisions.extend(decs)
-        else:
-            open_actions = self.db.list_action_items(status="pending", limit=10)
-            prior_decisions = self.db.list_decisions(limit=10)
-
-        # Cross-meeting task reconciliation to avoid false carry-over (ADV-29)
-        reconciled_open_actions = []
-        completion_cues = ("completed", "done", "finished", "resolved", "delivered", "deployed", "shipped", "closed", "success")
-        for act in open_actions:
-            act_desc = act.get("description", "").strip()
-            act_mid = act.get("meeting_id")
-            act_m_date = str(act.get("meeting_date") or "")
-            if not act_m_date and act_mid:
-                m_act = self.db.get_meeting(act_mid)
-                if m_act:
-                    act_m_date = str(m_act.get("created_at") or "")
-
-            act_words = [w.lower() for w in re.findall(r"\w+", act_desc) if w.lower() not in STOPWORDS and len(w) > 2]
-
-            is_reconciled = False
-            for m in all_meetings:
-                m_date = str(m.get("created_at") or "")
-                # Only check subsequent sessions
-                if act_m_date and m_date and m_date <= act_m_date:
-                    continue
-                if m.get("id") == act_mid:
-                    continue
-
-                m_summary = (m.get("summary") or "").lower()
-                m_notes = (m.get("notes") or "").lower()
-                combined_m_text = f"{m_summary} {m_notes}"
-
-                # Check if core words and completion cue appear in summary or notes
-                if act_words and any(cue in combined_m_text for cue in completion_cues):
-                    overlap = sum(1 for w in act_words if w in combined_m_text or (len(w) > 4 and w[:4] in combined_m_text))
-                    if overlap >= max(1, int(len(act_words) * 0.5)):
-                        is_reconciled = True
-                        break
-
-                # Also check subsequent meetings' completed action items in DB
-                sub_actions = self.db.list_action_items(meeting_id=m.get("id"), status="completed")
-                for s_act in sub_actions:
-                    s_desc = s_act.get("description", "").lower()
-                    if act_words:
-                        overlap = sum(1 for w in act_words if w in s_desc)
-                        if overlap >= max(1, int(len(act_words) * 0.6)):
-                            is_reconciled = True
-                            break
-                if is_reconciled:
-                    break
-
-            if not is_reconciled:
-                reconciled_open_actions.append(act)
-
-        open_actions = reconciled_open_actions
-
-        # Synthesize executive briefing Markdown with anchor timestamps (ADV-28)
-        topic_label = topic if topic else "Upcoming Strategy & Operational Sync"
-        briefing_lines = [
-            f"### 🎯 Executive Pre-Meeting Briefing",
-            f"**Focus / Context:** {topic_label}",
-            f"**Prepared by:** VOX Local Intelligence (100% Offline & Private)",
-            f"",
-            f"#### 📅 Relevant Past Sessions ({len(matched_meetings)} Found)",
-        ]
-
-        if matched_meetings:
-            for m in matched_meetings:
-                created = m.get("created_at") or "Unknown Date"
-                dur = format_seconds_hms(float(m.get("duration_sec") or 0.0))
-                briefing_lines.append(f"- **{m.get('title', 'Meeting')}** ({created} · {dur})")
-        else:
-            briefing_lines.append("- *No prior historical meetings matched this topic.*")
-
-        briefing_lines.append(f"\n#### 🎯 Key Prior Decisions & Commitments")
-        if prior_decisions:
-            for d in prior_decisions:
-                meeting_title = d.get("meeting_title") or "Meeting"
-                meeting_date = d.get("meeting_date")
-                if not meeting_date and d.get("meeting_id"):
-                    m_obj = self.db.get_meeting(d["meeting_id"])
-                    if m_obj:
-                        meeting_title = m_obj.get("title") or meeting_title
-                        meeting_date = (m_obj.get("created_at") or "").split()[0]
-                date_str = str(meeting_date).split()[0] if meeting_date else "Unknown Date"
-                t_sec = float(d.get("timestamp_sec") or 0.0)
-                ts_str = format_seconds_hms(t_sec)
-                anchor_citation = f"[{meeting_title} · {date_str} at {ts_str}]"
-                d["anchor_citation"] = anchor_citation
-                d["meeting_title"] = meeting_title
-                d["meeting_date"] = date_str
-                cert = f" ({d.get('certainty')})" if d.get("certainty") else ""
-                if prior_decisions.index(d) < 6:
-                    briefing_lines.append(f"- **{d.get('decision', '')}** · *{anchor_citation}*{cert}")
-        else:
-            briefing_lines.append("- *No prior formal decisions tracked for this topic.*")
-
-        briefing_lines.append(f"\n#### ⚠️ Open Action Items & Carry-Over Work")
-        if open_actions:
-            for act in open_actions:
-                owner = act.get("owner") or "Unassigned"
-                due = f" · Due: {act.get('due_date')}" if act.get("due_date") else ""
-                meeting_title = act.get("meeting_title") or "Meeting"
-                meeting_date = act.get("meeting_date")
-                if not meeting_date and act.get("meeting_id"):
-                    m_obj = self.db.get_meeting(act["meeting_id"])
-                    if m_obj:
-                        meeting_title = m_obj.get("title") or meeting_title
-                        meeting_date = (m_obj.get("created_at") or "").split()[0]
-                date_str = str(meeting_date).split()[0] if meeting_date else "Unknown Date"
-                t_sec = float(act.get("timestamp_sec") or 0.0)
-                ts_str = format_seconds_hms(t_sec)
-                anchor_citation = f"[{meeting_title} · {date_str} at {ts_str}]"
-                act["anchor_citation"] = anchor_citation
-                act["meeting_title"] = meeting_title
-                act["meeting_date"] = date_str
-                if open_actions.index(act) < 8:
-                    briefing_lines.append(f"- [ ] **[{owner}]** {act.get('description', '')}{due} · *{anchor_citation}*")
-        else:
-            briefing_lines.append("- *No unresolved action items pending.*")
-
-        briefing_lines.append(f"\n#### 💡 Suggested Discussion Agenda & Questions")
-        briefing_lines.append(f"1. **Status Update:** Review outstanding deliverables assigned to {', '.join(sorted(list(set(a.get('owner', 'team') for a in open_actions[:4] if a.get('owner'))))) or 'the team'}.")
-        briefing_lines.append(f"2. **Alignment Check:** Confirm whether prior decisions on {topic_label} remain valid.")
-        briefing_lines.append(f"3. **Blockers & Dependencies:** Identify any roadblocks hindering progress.")
-        briefing_lines.append(f"4. **Next Milestones:** Agree on actionable owners and explicit deadlines before concluding.")
-
-        briefing_md = "\n".join(briefing_lines)
-
-        return {
-            "topic": topic_label,
-            "relevant_meetings": matched_meetings,
-            "open_action_items": open_actions,
-            "key_decisions": prior_decisions,
-            "prior_decisions": prior_decisions,
-            "briefing_markdown": briefing_md,
-        }
+        return build_customer_continuity_briefing(self.db, query_or_topic)
 
     def get_cross_meeting_decisions(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Retrieve cross-meeting strategic decisions ordered chronologically with meeting metadata."""
@@ -2990,12 +3051,20 @@ class MeetingIntelligenceEngine:
                 m_id = m.get("id")
                 m_title = _safe_human_meeting_title(m)
                 m_date = m.get("created_at", "")
+                m_aliases: Dict[str, str] = {}
+                if m_id is not None and hasattr(self.db, "get_speaker_aliases"):
+                    try:
+                        m_aliases = self.db.get_speaker_aliases(int(m_id)) or {}
+                    except Exception:
+                        m_aliases = {}
                 segments = list(getattr(self.db, "get_meeting_segments", lambda mid: [])(m_id) or [])
                 matched_indices: List[int] = []
                 for idx_s, s in enumerate(segments):
                     s_text = str(s.get("text") or "")
-                    s_lower = s_text.lower()
-                    score = sum(1 for t in scan_toks if _token_matches_text(t, s_lower))
+                    raw_spk = str(s.get("speaker") or "Speaker").strip()
+                    res_spk = m_aliases.get(raw_spk, raw_spk)
+                    s_hay = f"{res_spk} {s_text}".lower()
+                    score = sum(1 for t in scan_toks if _token_matches_text(t, s_hay))
                     if score > 0:
                         matched_indices.append(idx_s)
                         # Pack surrounding ±1..+3 segments as a cohesive contextual window so follow-up commitments stay intact
@@ -3007,24 +3076,26 @@ class MeetingIntelligenceEngine:
                             wt = str(ws.get("text") or "").strip()
                             if not wt:
                                 continue
-                            wsp = str(ws.get("speaker") or "Speaker").strip()
+                            wsp_raw = str(ws.get("speaker") or "Speaker").strip()
+                            wsp = m_aliases.get(wsp_raw, wsp_raw)
                             if wsp and wsp not in win_spks:
                                 win_spks.append(wsp)
                             w_sec = int(float(ws.get("start_time") or 0.0))
                             win_lines.append(f"[{w_sec // 60:02d}:{w_sec % 60:02d}|{wsp}] {wt}")
                         packed_txt = "\n".join(win_lines) if win_lines else s_text
+                        spk_hit = any(_token_matches_text(t, res_spk.lower()) for t in scan_toks)
                         raw_results.append({
                             "meeting_id": m_id,
                             "meeting_title": m_title,
                             "meeting_date": m_date,
                             "start_time": s.get("start_time", 0.0),
-                            "speaker": " / ".join(win_spks[:4]) or s.get("speaker", "Speaker"),
+                            "speaker": res_spk if spk_hit else (" / ".join(win_spks[:4]) or res_spk),
                             "speakers": win_spks[:4],
                             "text": packed_txt,
                             "quote": packed_txt,
                             "source_type": "transcript",
                             "entity_hits": score if entity_tokens else 0,
-                            "_relevance": 12.0 + float(score) * 8.0,
+                            "_relevance": (16.0 if spk_hit else 12.0) + float(score) * 8.0,
                         })
 
         # 3. If still empty and meeting was explicitly scoped on a broad/non-entity query, pull top transcript segments
@@ -3186,6 +3257,7 @@ class MeetingIntelligenceEngine:
         retrieved_knowledge: Optional[List[Dict[str, Any]]] = None,
         is_followup_turn: bool = False,
         skip_llm: bool = False,
+        continuity_briefing: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, List[str]]:
         """Synthesize rich, structured markdown answer based on intent and retrieved evidence."""
         # Find scoped meeting details if explicitly targeted
@@ -3211,6 +3283,12 @@ class MeetingIntelligenceEngine:
             entity_tokens=entity_tokens,
             question=question,
         )
+        if continuity_briefing and continuity_briefing.get("briefing_markdown"):
+            structured_ctx = (
+                f"CUSTOMER CONTINUITY BRIEFING (VERIFIED CROSS-MEETING HISTORY):\n"
+                f"{continuity_briefing['briefing_markdown']}\n\n"
+                f"{structured_ctx}"
+            ).strip()
         full_meeting_tx = (
             self._build_full_meeting_transcript(target_meeting_id, scoped_meeting)
             if target_meeting_id is not None
@@ -3307,6 +3385,14 @@ class MeetingIntelligenceEngine:
                     return llm_ans, llm_suggestions
             except Exception as exc:
                 logger.warning("Local LLM answer generation failed (%s), falling back to template synthesis", exc)
+
+        if continuity_briefing and continuity_briefing.get("briefing_markdown"):
+            cb_topic = str(continuity_briefing.get("topic") or "this customer")
+            return str(continuity_briefing["briefing_markdown"]), [
+                f"Draft a follow-up email for {cb_topic}",
+                f"What risks or blockers remain with {cb_topic}?",
+                f"Compare decisions across {cb_topic} calls",
+            ]
 
         if intent == QueryIntent.CUSTOMER_NOTES:
             return self._synthesize_customer_notes(scoped_meeting, all_meetings, target_meeting_id=target_meeting_id)
@@ -4117,6 +4203,15 @@ class MeetingMinutesPipeline:
                 stat = stat_map.get(raw_state, "confirmed")
                 evo = str(d.get("evolution_relationship", "new")).strip().lower()
                 if evo not in ("new", "repeated", "superseded", "reversed"):
+                    evo = "new"
+                # Prevent single-meeting LLM schema hallucinations from falsely tagging unrelated decisions as REVERSED/SUPERSEDED
+                if evo in ("superseded", "reversed") and not is_verified_decision_evolution({
+                    "evolution_relationship": evo,
+                    "supersedes_id": d.get("supersedes_id"),
+                    "status": stat,
+                    "decision": d_text,
+                    "evidence_quote": d.get("evidence_quote", ""),
+                }):
                     evo = "new"
                 quote = str(d.get("evidence_quote", "")).strip()
                 t_sec, spk = cls._match_timestamp(evidence_items, quote, d.get("timestamp_str", ""))

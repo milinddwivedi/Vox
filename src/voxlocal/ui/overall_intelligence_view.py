@@ -1,4 +1,4 @@
-"""VOX Overall Meeting Intelligence View — Cross-Meeting Synthesis, Discovery, Actions, Decisions & Compare."""
+"""VOX Overall Meeting Intelligence View — Google Material 3 Customer-Aware Cross-Meeting Hub."""
 
 from __future__ import annotations
 
@@ -17,15 +17,24 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
-    QTextBrowser,
 )
 
 from voxlocal.core.logger import get_logger
+from voxlocal.engine.customer_context import (
+    CustomerWorkspace,
+    build_customer_continuity_briefing,
+    build_customer_workspace_index,
+    build_participant_directory,
+    infer_customer_from_meeting,
+    is_real_person_name,
+    is_verified_decision_evolution,
+)
 from voxlocal.engine.meeting_intelligence import MeetingIntelligenceEngine
 from voxlocal.storage.exporter import format_meeting_local_datetime, format_seconds_hms
-from voxlocal.ui.components import VoxSearchField
+from voxlocal.ui.components import VoxFlowLayout, VoxSearchField
 from voxlocal.ui.meeting_studio import VoxKnowledgeBaseTab
 from voxlocal.ui.meeting_ui_helpers import (
     VoxFlatComboBox,
@@ -35,9 +44,66 @@ from voxlocal.ui.meeting_ui_helpers import (
     humanize_meeting_id_references,
     render_safe_markdown_html,
 )
-from voxlocal.ui.theme import get_html_font_family, get_scrollbar_qss, get_theme_palette, get_theme_tokens, get_ui_font
+from voxlocal.ui.theme import (
+    get_scrollbar_qss,
+    get_theme_palette,
+    get_theme_tokens,
+    get_ui_font,
+)
 
 logger = get_logger("ui.overall_intelligence")
+
+# Harmonious Google Material 3 avatar palette for Customer / Account badges
+_ACCOUNT_PALETTE_LIGHT = (
+    ("#E8F0FE", "#1967D2"),
+    ("#E6F4EA", "#137333"),
+    ("#FEF7E0", "#B06000"),
+    ("#F3E8FD", "#7627BB"),
+    ("#FCE8E6", "#C5221F"),
+    ("#E4F7FB", "#007B83"),
+)
+_ACCOUNT_PALETTE_DARK = (
+    ("#1E3A5F", "#8AB4F8"),
+    ("#133B27", "#81C995"),
+    ("#422D0C", "#FDD663"),
+    ("#321F47", "#D7AEFB"),
+    ("#471E1D", "#F28B82"),
+    ("#123840", "#78D9EC"),
+)
+
+
+def _account_colors(name: str, theme: str) -> Tuple[str, str]:
+    pal = _ACCOUNT_PALETTE_DARK if theme == "dark" else _ACCOUNT_PALETTE_LIGHT
+    h = sum(ord(ch) for ch in (name or "V"))
+    return pal[h % len(pal)]
+
+
+def _account_initials(name: str) -> str:
+    words = [w for w in str(name or "").split() if w and w[0].isalnum()]
+    if not words:
+        return "V"
+    if len(words) == 1:
+        return words[0][:2].upper()
+    return (words[0][0] + words[1][0]).upper()
+
+
+def _clear_layout_widgets(layout: QVBoxLayout, keep_trailing_stretch: bool = True) -> None:
+    min_cnt = 1 if keep_trailing_stretch else 0
+    while layout.count() > min_cnt:
+        item = layout.takeAt(0)
+        w = item.widget()
+        if w is not None:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+        elif item.layout() is not None:
+            sub = item.layout()
+            while sub.count():
+                sub_it = sub.takeAt(0)
+                if sub_it.widget() is not None:
+                    sub_it.widget().hide()
+                    sub_it.widget().setParent(None)
+                    sub_it.widget().deleteLater()
 
 
 class _ClickableKpiCard(QFrame):
@@ -62,8 +128,9 @@ class _ClickableKpiCard(QFrame):
 
 class VoxOverallIntelligenceView(QWidget):
     """
-    Overall Meeting Intelligence workspace operating strictly across the user's
-    filtered local meeting library (All Time / Date Range / Folder / Platform / Search).
+    Google Material 3 Overall Meeting Intelligence Studio operating strictly across the user's
+    filtered local meeting library with automatic Customer / Account context isolation,
+    verified cross-meeting decisions & actions, real participant discovery, and continuity briefings.
     """
 
     open_meeting_requested = pyqtSignal(int, float)
@@ -76,7 +143,7 @@ class VoxOverallIntelligenceView(QWidget):
         ("actions", "Actions"),
         ("decisions", "Decisions"),
         ("knowledge", "Knowledge"),
-        ("compare", "Compare"),
+        ("compare", "Brief && Compare"),
     )
 
     def __init__(
@@ -90,8 +157,12 @@ class VoxOverallIntelligenceView(QWidget):
         self.db = db
         self.engine = engine or (MeetingIntelligenceEngine(db) if db is not None else None)
         self.theme = (theme or "light").lower()
+        self._all_unfiltered_meetings: List[Dict[str, Any]] = []
         self._filtered_meetings: List[Dict[str, Any]] = []
         self._filtered_ids: Optional[List[int]] = None
+        self._customer_workspaces: Dict[str, CustomerWorkspace] = {}
+        self._active_customer_key: Optional[str] = None
+        self._active_customer_name: str = ""
         self._scope_label: str = "All Meetings"
         self._actions_filter: str = "open"
         self._decisions_filter: str = "all"
@@ -99,6 +170,7 @@ class VoxOverallIntelligenceView(QWidget):
         self._needs_refresh: bool = False
         self._dirty_subviews: set[int] = set()
         self._actions_render_limit: int = 40
+        self._decisions_render_limit: int = 60
         self._snap_cache: Dict[str, Any] = {}
         self._last_query: str = ""
 
@@ -113,24 +185,24 @@ class VoxOverallIntelligenceView(QWidget):
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(8)
+        root.setSpacing(10)
 
-        # 1. Scope & Filter Bar
+        # 1. Clean Google Material 3 Workspace Header & Scope Controls
         self.header_card = QFrame()
         self.header_card.setObjectName("overallHeaderCard")
         self.header_card.setMinimumWidth(0)
         hc_lay = QVBoxLayout(self.header_card)
-        hc_lay.setContentsMargins(14, 10, 14, 10)
-        hc_lay.setSpacing(8)
+        hc_lay.setContentsMargins(16, 12, 16, 12)
+        hc_lay.setSpacing(10)
 
         title_row = QHBoxLayout()
-        title_row.setSpacing(6)
+        title_row.setSpacing(8)
         self.lbl_title = QLabel("Overall Meeting Intelligence")
         title_row.addWidget(self.lbl_title)
 
         _overall_info_desc = (
-            "Cross-meeting discovery, commitments, decisions, knowledge memory, and comparisons "
-            "across your filtered local meetings."
+            "Cross-meeting discovery, customer workspaces, verified commitments, decisions, "
+            "knowledge memory, and continuity briefings across your local meetings."
         )
         self.btn_info = VoxInfoTooltipButton(
             _overall_info_desc,
@@ -141,7 +213,6 @@ class VoxOverallIntelligenceView(QWidget):
         )
         title_row.addWidget(self.btn_info)
 
-        # Hidden compatibility label preserving attribute parity without cluttering the header
         self.lbl_subtitle = QLabel(_overall_info_desc, self.header_card)
         self.lbl_subtitle.setVisible(False)
 
@@ -150,15 +221,27 @@ class VoxOverallIntelligenceView(QWidget):
         self.lbl_scope_pill = QLabel("All Recorded Meetings")
         self.lbl_scope_pill.setObjectName("overallScopePill")
         self.lbl_scope_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.lbl_scope_pill.setMaximumWidth(360)
+        self.lbl_scope_pill.setMaximumWidth(420)
         title_row.addWidget(self.lbl_scope_pill)
         hc_lay.addLayout(title_row)
 
+        # Filter Strip: Customer / Account + Time + Folder + Platform + Pill Search + Reset
         filter_row = QHBoxLayout()
-        filter_row.setSpacing(6)
-        self.combo_date = VoxFlatComboBox(self.header_card, theme=self.theme, height=30, radius=8.0)
+        filter_row.setSpacing(7)
+
+        self.combo_customer = VoxFlatComboBox(
+            self.header_card, leading_icon_name="users", theme=self.theme, height=32, radius=16.0, min_width=132
+        )
+        self.combo_customer.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_customer.setMinimumContentsLength(10)
+        self.combo_customer.addItem("All Accounts", None)
+        self.combo_customer.setToolTip("Isolate meetings, insights, and Ask VOX strictly to one customer or account")
+        self.combo_customer.currentIndexChanged.connect(self.refresh_data)
+        filter_row.addWidget(self.combo_customer)
+
+        self.combo_date = VoxFlatComboBox(self.header_card, theme=self.theme, height=32, radius=16.0, min_width=94)
         self.combo_date.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.combo_date.setMinimumContentsLength(9)
+        self.combo_date.setMinimumContentsLength(8)
         for label, val in (
             ("All Time", "Anytime"),
             ("Today", "Today"),
@@ -170,14 +253,16 @@ class VoxOverallIntelligenceView(QWidget):
         self.combo_date.currentIndexChanged.connect(self.refresh_data)
         filter_row.addWidget(self.combo_date)
 
-        self.combo_folder = VoxFlatComboBox(self.header_card, leading_icon_name="folder", theme=self.theme, height=30, radius=8.0)
+        self.combo_folder = VoxFlatComboBox(
+            self.header_card, leading_icon_name="folder", theme=self.theme, height=32, radius=16.0, min_width=116
+        )
         self.combo_folder.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_folder.setMinimumContentsLength(9)
         self.combo_folder.addItem("All Folders", None)
         self.combo_folder.currentIndexChanged.connect(self.refresh_data)
         filter_row.addWidget(self.combo_folder)
 
-        self.combo_platform = VoxFlatComboBox(self.header_card, theme=self.theme, height=30, radius=8.0)
+        self.combo_platform = VoxFlatComboBox(self.header_card, theme=self.theme, height=32, radius=16.0, min_width=112)
         self.combo_platform.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_platform.setMinimumContentsLength(9)
         for label, val in (
@@ -192,20 +277,22 @@ class VoxOverallIntelligenceView(QWidget):
         self.combo_platform.currentIndexChanged.connect(self.refresh_data)
         filter_row.addWidget(self.combo_platform)
 
-        self.search_input = VoxSearchField("Search all meetings, topics, decisions...")
-        self.search_input.setMinimumWidth(120)
+        self.search_input = VoxSearchField("Search accounts, meetings, decisions, people...")
+        self.search_input.setMinimumWidth(140)
+        self.search_input.setFixedHeight(32)
         self.search_input.textChanged.connect(lambda _t: self._search_timer.start())
         filter_row.addWidget(self.search_input, 1)
 
         self.btn_reset_filters = QPushButton("Reset")
         self.btn_reset_filters.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_reset_filters.setToolTip("Clear active date, folder, platform, and search filters")
+        self.btn_reset_filters.setFixedHeight(32)
+        self.btn_reset_filters.setToolTip("Clear active account, date, folder, platform, and search filters")
         self.btn_reset_filters.setVisible(False)
         self.btn_reset_filters.clicked.connect(self.reset_filters)
         filter_row.addWidget(self.btn_reset_filters)
         hc_lay.addLayout(filter_row)
 
-        # Sub-navigation segmented bar
+        # Sub-navigation Material 3 segmented pill bar
         nav_row = QHBoxLayout()
         nav_row.setSpacing(8)
         self.subnav = VoxSegmentedControl(list(self.SUBVIEWS), parent=self.header_card, theme=self.theme)
@@ -216,11 +303,11 @@ class VoxOverallIntelligenceView(QWidget):
 
         root.addWidget(self.header_card)
 
-        # 2. Stacked Subviews
+        # 2. Stacked Subviews (indices 0..4 preserved strictly)
         self.stack = QStackedWidget()
         self.stack.setMinimumWidth(0)
 
-        # Page 0: Overview & Trends (Single smooth outer scroll)
+        # Page 0: Overview & Native Material 3 Customer Workspaces (single smooth outer scroll — ZERO nested scrollbars!)
         self.overview_scroll = QScrollArea()
         self.overview_scroll.setWidgetResizable(True)
         self.overview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -228,19 +315,19 @@ class VoxOverallIntelligenceView(QWidget):
         ov_host = QWidget()
         ov_host.setMinimumWidth(0)
         ov_lay = QVBoxLayout(ov_host)
-        ov_lay.setContentsMargins(0, 2, 4, 8)
-        ov_lay.setSpacing(10)
+        ov_lay.setContentsMargins(0, 2, 6, 14)
+        ov_lay.setSpacing(12)
 
-        # KPI Strip (interactive cards that jump directly to matching subviews)
+        # Material 3 Tonal KPI Strip
         self.kpi_row = QHBoxLayout()
-        self.kpi_row.setSpacing(8)
+        self.kpi_row.setSpacing(10)
         self._kpi_cards: Dict[str, Tuple[QFrame, QLabel, QLabel]] = {}
         kpi_specs = (
-            ("meetings", "Meetings in Scope", "", "Total meetings matching your active filters"),
-            ("duration", "Recorded Hours", "", "Total recorded audio duration in scope"),
-            ("decisions", "Decisions Logged", "decisions", "View all logged decisions across these meetings"),
-            ("actions", "Open Commitments", "actions", "View open action items and owners"),
-            ("knowledge", "Knowledge Items", "knowledge", "Browse remembered facts, people, and systems"),
+            ("meetings", "Meetings", "", "Total meetings matching your active scope"),
+            ("duration", "Recorded Hours", "", "Total recorded duration in scope"),
+            ("decisions", "Decisions", "decisions", "Inspect decisions across these meetings"),
+            ("actions", "Open Actions", "actions", "Inspect open commitments and owners"),
+            ("knowledge", "Memory Items", "knowledge", "Browse remembered people, clients, and facts"),
         )
         for key, label, target_subview, tip in kpi_specs:
             card = _ClickableKpiCard(clickable=bool(target_subview))
@@ -249,8 +336,8 @@ class VoxOverallIntelligenceView(QWidget):
             if target_subview:
                 card.clicked.connect(lambda sv=target_subview: self.set_subview(sv))
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(12, 9, 12, 9)
-            cl.setSpacing(2)
+            cl.setContentsMargins(14, 11, 14, 11)
+            cl.setSpacing(3)
             val_lbl = QLabel("0")
             val_lbl.setObjectName("overallKpiVal")
             cap_lbl = QLabel(label)
@@ -261,22 +348,22 @@ class VoxOverallIntelligenceView(QWidget):
             self._kpi_cards[key] = (card, val_lbl, cap_lbl)
         ov_lay.addLayout(self.kpi_row)
 
-        # Quick Global Prompt Strip
+        # Quick Conversational Prompt Strip (shown when Ask VOX rail is hidden)
         prompt_card = QFrame()
         prompt_card.setObjectName("overallSectionCard")
         prompt_card.setMinimumWidth(0)
         self.prompt_strip_card = prompt_card
         pl = QHBoxLayout(prompt_card)
-        pl.setContentsMargins(12, 8, 12, 8)
-        pl.setSpacing(6)
-        self.lbl_ask_strip = QLabel("Ask Library:")
+        pl.setContentsMargins(14, 9, 14, 9)
+        pl.setSpacing(8)
+        self.lbl_ask_strip = QLabel("Ask VOX:")
         pl.addWidget(self.lbl_ask_strip)
         self._prompt_buttons: List[QPushButton] = []
         for lbl, q in (
-            ("Topics", "Across these meetings, what recurring topics or projects appear?"),
-            ("Commitments", "List open action items and owners across these meetings with timestamps."),
-            ("Decisions", "Summarize key decisions made across recent meetings and note any changes or conflicts."),
-            ("Blockers", "What blockers, risks, or unresolved issues came up across these meetings?"),
+            ("Account Status", "Give me a customer-by-customer status overview with open commitments and risks."),
+            ("Open Promises", "What commitments or promises are still pending across these meetings?"),
+            ("Decisions", "Summarize confirmed vs proposed decisions across recent meetings and note any changes."),
+            ("Prep Next Call", "Prepare me for the next meeting based on recent discussions and open issues."),
         ):
             b = QPushButton(lbl)
             b.setObjectName("overallChipBtn")
@@ -287,13 +374,19 @@ class VoxOverallIntelligenceView(QWidget):
         pl.addStretch(1)
         ov_lay.addWidget(prompt_card)
 
-        # Single dynamic HTML intelligence canvas for discovery, topics, speakers, and recent outcomes
-        self.overview_browser = QTextBrowser()
-        self.overview_browser.setObjectName("overallRichBrowser")
-        self.overview_browser.setOpenExternalLinks(False)
-        self.overview_browser.setFrameShape(QFrame.Shape.NoFrame)
-        self.overview_browser.anchorClicked.connect(self._on_anchor_clicked)
-        ov_lay.addWidget(self.overview_browser, 1)
+        # Native Material 3 Overview Sections Host (Customer Workspaces + People/Themes + Meetings)
+        self.overview_cards_host = QWidget(ov_host)
+        self.overview_cards_host.setMinimumWidth(0)
+        self.overview_cards_layout = QVBoxLayout(self.overview_cards_host)
+        self.overview_cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.overview_cards_layout.setSpacing(12)
+        self.overview_cards_layout.addStretch(1)
+        ov_lay.addWidget(self.overview_cards_host, 1)
+
+        # Hidden compatibility QTextBrowser (kept synced for any caller inspecting overview_browser)
+        self.overview_browser = QTextBrowser(ov_host)
+        self.overview_browser.setVisible(False)
+
         self.overview_scroll.setWidget(ov_host)
         self.stack.addWidget(self.overview_scroll)
 
@@ -302,7 +395,7 @@ class VoxOverallIntelligenceView(QWidget):
         act_page.setMinimumWidth(0)
         act_lay = QVBoxLayout(act_page)
         act_lay.setContentsMargins(0, 2, 0, 0)
-        act_lay.setSpacing(8)
+        act_lay.setSpacing(10)
         act_flt = QHBoxLayout()
         act_flt.setSpacing(6)
         self._action_filter_btns: Dict[str, QPushButton] = {}
@@ -332,18 +425,19 @@ class VoxOverallIntelligenceView(QWidget):
         self.actions_list_host = QWidget()
         self.actions_list_host.setMinimumWidth(0)
         self.actions_list_layout = QVBoxLayout(self.actions_list_host)
-        self.actions_list_layout.setContentsMargins(0, 0, 4, 8)
-        self.actions_list_layout.setSpacing(6)
+        self.actions_list_layout.setContentsMargins(0, 0, 6, 12)
+        self.actions_list_layout.setSpacing(8)
         self.actions_list_layout.addStretch(1)
         self.actions_scroll.setWidget(self.actions_list_host)
         act_lay.addWidget(self.actions_scroll, 1)
         self.stack.addWidget(act_page)
 
-        # Page 2: Decisions & Conflicts across meetings
+        # Page 2: Decisions & Evolution across meetings (Real Native Material 3 Cards — ZERO false REVERSED noise!)
         dec_page = QWidget()
+        dec_page.setMinimumWidth(0)
         dec_lay = QVBoxLayout(dec_page)
         dec_lay.setContentsMargins(0, 2, 0, 0)
-        dec_lay.setSpacing(8)
+        dec_lay.setSpacing(10)
         dec_flt = QHBoxLayout()
         dec_flt.setSpacing(6)
         self._decision_filter_btns: Dict[str, QPushButton] = {}
@@ -365,12 +459,22 @@ class VoxOverallIntelligenceView(QWidget):
         dec_flt.addWidget(self.lbl_decisions_count)
         dec_lay.addLayout(dec_flt)
 
-        self.decisions_browser = QTextBrowser()
-        self.decisions_browser.setObjectName("overallRichBrowser")
-        self.decisions_browser.setOpenExternalLinks(False)
-        self.decisions_browser.setFrameShape(QFrame.Shape.NoFrame)
-        self.decisions_browser.anchorClicked.connect(self._on_anchor_clicked)
-        dec_lay.addWidget(self.decisions_browser, 1)
+        self.decisions_scroll = QScrollArea()
+        self.decisions_scroll.setWidgetResizable(True)
+        self.decisions_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.decisions_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.decisions_list_host = QWidget()
+        self.decisions_list_host.setMinimumWidth(0)
+        self.decisions_list_layout = QVBoxLayout(self.decisions_list_host)
+        self.decisions_list_layout.setContentsMargins(0, 0, 6, 12)
+        self.decisions_list_layout.setSpacing(8)
+        self.decisions_list_layout.addStretch(1)
+        self.decisions_scroll.setWidget(self.decisions_list_host)
+        dec_lay.addWidget(self.decisions_scroll, 1)
+
+        # Hidden compatibility QTextBrowser synced on every decisions render
+        self.decisions_browser = QTextBrowser(dec_page)
+        self.decisions_browser.setVisible(False)
         self.stack.addWidget(dec_page)
 
         # Page 3: Global Knowledge Library
@@ -385,73 +489,99 @@ class VoxOverallIntelligenceView(QWidget):
         self.global_knowledge_tab.rebuild_with_extract_requested.connect(self.rebuild_knowledge_requested.emit)
         self.stack.addWidget(self.global_knowledge_tab)
 
-        # Page 4: Inline Compare & Pre-Meeting Briefings
+        # Page 4: Customer Continuity Briefings & Side-by-Side Meeting Comparison
         cmp_page = QWidget()
+        cmp_page.setMinimumWidth(0)
         cmp_lay = QVBoxLayout(cmp_page)
         cmp_lay.setContentsMargins(0, 2, 0, 0)
-        cmp_lay.setSpacing(8)
+        cmp_lay.setSpacing(10)
 
         cmp_bar = QFrame()
         cmp_bar.setObjectName("overallSectionCard")
         cmp_bar.setMinimumWidth(0)
         self.compare_controls_card = cmp_bar
         cb_lay = QVBoxLayout(cmp_bar)
-        cb_lay.setContentsMargins(12, 10, 12, 10)
-        cb_lay.setSpacing(8)
+        cb_lay.setContentsMargins(14, 12, 14, 12)
+        cb_lay.setSpacing(10)
+
+        row_brief = QHBoxLayout()
+        row_brief.setSpacing(8)
+        self.lbl_brief_hdr = QLabel("Continuity Briefing:")
+        row_brief.addWidget(self.lbl_brief_hdr)
+        self.combo_brief_customer = VoxFlatComboBox(cmp_bar, theme=self.theme, height=32, radius=10.0, min_width=148)
+        self.combo_brief_customer.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_brief_customer.setMinimumContentsLength(12)
+        self.combo_brief_customer.addItem("Pick customer...", "")
+        self.combo_brief_customer.currentIndexChanged.connect(self._on_brief_customer_picked)
+        row_brief.addWidget(self.combo_brief_customer)
+        self.txt_briefing_topic = VoxSearchField("Or enter customer, project, or topic (e.g. Strata, Avara)...")
+        self.txt_briefing_topic.setFixedHeight(32)
+        self.txt_briefing_topic.returnPressed.connect(self._run_briefing)
+        row_brief.addWidget(self.txt_briefing_topic, 1)
+        self.btn_run_briefing = QPushButton("Generate Briefing")
+        self.btn_run_briefing.setObjectName("overallPrimaryBtn")
+        self.btn_run_briefing.setFixedHeight(32)
+        self.btn_run_briefing.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_run_briefing.clicked.connect(self._run_briefing)
+        row_brief.addWidget(self.btn_run_briefing)
+        cb_lay.addLayout(row_brief)
 
         row_cmp = QHBoxLayout()
-        row_cmp.setSpacing(6)
-        self.lbl_cmp_hdr = QLabel("Compare Two Meetings:")
+        row_cmp.setSpacing(8)
+        self.lbl_cmp_hdr = QLabel("Compare Two Calls:")
         row_cmp.addWidget(self.lbl_cmp_hdr)
         self.btn_cmp_info = VoxInfoTooltipButton(
-            "Compare two recorded meetings side by side to review topic evolution, decision updates, and carry-over commitments.",
+            "Compare two recorded meetings side by side to review topic evolution, decision changes, and carry-over commitments.",
             theme=self.theme,
             accessible_name="About meeting comparison",
             size=20,
             parent=cmp_bar,
         )
         row_cmp.addWidget(self.btn_cmp_info)
-        self.combo_cmp_a = VoxFlatComboBox(cmp_bar, theme=self.theme, height=30, radius=8.0)
+        self.combo_cmp_a = VoxFlatComboBox(cmp_bar, theme=self.theme, height=32, radius=10.0)
         self.combo_cmp_a.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_cmp_a.setMinimumContentsLength(12)
-        self.combo_cmp_b = VoxFlatComboBox(cmp_bar, theme=self.theme, height=30, radius=8.0)
+        self.combo_cmp_b = VoxFlatComboBox(cmp_bar, theme=self.theme, height=32, radius=10.0)
         self.combo_cmp_b.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_cmp_b.setMinimumContentsLength(12)
         row_cmp.addWidget(self.combo_cmp_a, 1)
-        row_cmp.addWidget(QLabel("vs"))
+        lbl_vs = QLabel("vs")
+        lbl_vs.setObjectName("overallVsLabel")
+        row_cmp.addWidget(lbl_vs)
         row_cmp.addWidget(self.combo_cmp_b, 1)
-        self.btn_run_compare = QPushButton("Compare Selected")
-        self.btn_run_compare.setObjectName("overallPrimaryBtn")
+        self.btn_run_compare = QPushButton("Compare")
+        self.btn_run_compare.setObjectName("overallSecondaryBtn")
+        self.btn_run_compare.setFixedHeight(32)
         self.btn_run_compare.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run_compare.clicked.connect(self._run_compare)
         row_cmp.addWidget(self.btn_run_compare)
         cb_lay.addLayout(row_cmp)
 
-        row_brief = QHBoxLayout()
-        row_brief.setSpacing(6)
-        self.lbl_brief_hdr = QLabel("Pre-Meeting Briefing Topic:")
-        row_brief.addWidget(self.lbl_brief_hdr)
-        self.txt_briefing_topic = VoxSearchField("Enter project, client, or topic name (e.g. Strata Eyewear)...")
-        self.txt_briefing_topic.returnPressed.connect(self._run_briefing)
-        row_brief.addWidget(self.txt_briefing_topic, 1)
-        self.btn_run_briefing = QPushButton("Generate Briefing")
-        self.btn_run_briefing.setObjectName("overallSecondaryBtn")
-        self.btn_run_briefing.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_run_briefing.clicked.connect(self._run_briefing)
-        row_brief.addWidget(self.btn_run_briefing)
-        cb_lay.addLayout(row_brief)
-
         cmp_lay.addWidget(cmp_bar)
 
+        # Rounded Material 3 Output Card for Briefings & Comparisons
+        self.compare_output_card = QFrame()
+        self.compare_output_card.setObjectName("overallOutputCard")
+        coc_lay = QVBoxLayout(self.compare_output_card)
+        coc_lay.setContentsMargins(16, 14, 14, 14)
+        coc_lay.setSpacing(0)
+
         self.compare_browser = QTextBrowser()
-        self.compare_browser.setObjectName("overallRichBrowser")
+        self.compare_browser.setObjectName("overallOutputBrowser")
         self.compare_browser.setOpenExternalLinks(False)
         self.compare_browser.setFrameShape(QFrame.Shape.NoFrame)
         self.compare_browser.anchorClicked.connect(self._on_anchor_clicked)
-        cmp_lay.addWidget(self.compare_browser, 1)
+        coc_lay.addWidget(self.compare_browser, 1)
+        cmp_lay.addWidget(self.compare_output_card, 1)
         self.stack.addWidget(cmp_page)
 
         root.addWidget(self.stack, 1)
+
+    def _on_brief_customer_picked(self, _idx: int) -> None:
+        val = str(self.combo_brief_customer.currentData() or "").strip()
+        if val:
+            self.txt_briefing_topic.setText(val)
+            self._run_briefing()
 
     def _on_subnav_changed(self, key: str) -> None:
         idx_map = {k: i for i, (k, _) in enumerate(self.SUBVIEWS)}
@@ -496,6 +626,25 @@ class VoxOverallIntelligenceView(QWidget):
         self.refresh_folders()
         self.refresh_data()
 
+    def get_active_customer_name(self) -> str:
+        return self._active_customer_name
+
+    def focus_customer(self, customer_key: Optional[str]) -> None:
+        """Select a specific customer/account in combo_customer (or None for All Accounts)."""
+        if not hasattr(self, "combo_customer"):
+            return
+        idx = self.combo_customer.findData(customer_key)
+        if idx >= 0:
+            self.combo_customer.setCurrentIndex(idx)
+        elif customer_key is None:
+            self.combo_customer.setCurrentIndex(0)
+
+    def open_customer_briefing(self, customer_name: str) -> None:
+        """Jump straight to Brief & Compare and generate an instant continuity briefing for `customer_name`."""
+        self.set_subview("compare")
+        self.txt_briefing_topic.setText(str(customer_name or "").strip())
+        self._run_briefing()
+
     def refresh_folders(self) -> None:
         if not hasattr(self, "combo_folder") or self.db is None or not hasattr(self.db, "list_folders"):
             return
@@ -508,7 +657,7 @@ class VoxOverallIntelligenceView(QWidget):
             if isinstance(folders, (list, tuple)):
                 for f in folders:
                     if isinstance(f, dict) and "id" in f and "name" in f:
-                        self.combo_folder.addItem(f"Folder: {f['name']}", f["id"])
+                        self.combo_folder.addItem(str(f["name"]).strip(), f["id"])
         except Exception:
             pass
         matched = False
@@ -526,16 +675,39 @@ class VoxOverallIntelligenceView(QWidget):
             else:
                 self._needs_refresh = True
 
+    def _refresh_customer_combos(self, workspaces: Dict[str, CustomerWorkspace]) -> None:
+        ordered = sorted(
+            workspaces.values(),
+            key=lambda w: (0 if w.kind == "customer" else (1 if w.kind == "person_1on1" else 2), -len(w.meeting_ids), w.display_name.lower()),
+        )
+        if hasattr(self, "combo_customer"):
+            cur_key = self.combo_customer.currentData()
+            self.combo_customer.blockSignals(True)
+            self.combo_customer.clear()
+            self.combo_customer.addItem("All Accounts", None)
+            for ws in ordered:
+                cnt = len(ws.meeting_ids)
+                self.combo_customer.addItem(f"{ws.display_name} ({cnt})", ws.key)
+            idx = self.combo_customer.findData(cur_key)
+            self.combo_customer.setCurrentIndex(idx if idx >= 0 else 0)
+            self.combo_customer.blockSignals(False)
+
+        if hasattr(self, "combo_brief_customer"):
+            cur_b = self.combo_brief_customer.currentData()
+            self.combo_brief_customer.blockSignals(True)
+            self.combo_brief_customer.clear()
+            self.combo_brief_customer.addItem("Pick customer...", "")
+            for ws in ordered:
+                self.combo_brief_customer.addItem(ws.display_name, ws.display_name)
+            idx_b = self.combo_brief_customer.findData(cur_b)
+            self.combo_brief_customer.setCurrentIndex(idx_b if idx_b >= 0 else 0)
+            self.combo_brief_customer.blockSignals(False)
+
     def reset_filters(self) -> None:
-        self.combo_date.blockSignals(True)
-        self.combo_date.setCurrentIndex(0)
-        self.combo_date.blockSignals(False)
-        self.combo_folder.blockSignals(True)
-        self.combo_folder.setCurrentIndex(0)
-        self.combo_folder.blockSignals(False)
-        self.combo_platform.blockSignals(True)
-        self.combo_platform.setCurrentIndex(0)
-        self.combo_platform.blockSignals(False)
+        for cb in (self.combo_customer, self.combo_date, self.combo_folder, self.combo_platform):
+            cb.blockSignals(True)
+            cb.setCurrentIndex(0)
+            cb.blockSignals(False)
         self.search_input.blockSignals(True)
         self.search_input.setText("")
         self.search_input.blockSignals(False)
@@ -566,22 +738,47 @@ class VoxOverallIntelligenceView(QWidget):
             timeframe=date_val,
             limit=400,
         )
-        meetings = [m for m in raw_meetings if isinstance(m, dict)] if isinstance(raw_meetings, (list, tuple)) else []
+        base_meetings = [m for m in raw_meetings if isinstance(m, dict)] if isinstance(raw_meetings, (list, tuple)) else []
+        self._all_unfiltered_meetings = list(base_meetings)
+
+        all_ws = build_customer_workspace_index(self.db, meetings=base_meetings)
+        self._refresh_customer_combos(all_ws)
+
+        cust_key = self.combo_customer.currentData() if hasattr(self, "combo_customer") else None
+        self._active_customer_key = str(cust_key) if cust_key else None
+        active_ws = all_ws.get(self._active_customer_key) if self._active_customer_key else None
+        self._active_customer_name = active_ws.display_name if active_ws is not None else ""
+
+        if active_ws is not None:
+            cust_mid_set = set(active_ws.meeting_ids)
+            meetings = [m for m in base_meetings if m.get("id") in cust_mid_set]
+            self._customer_workspaces = {active_ws.key: active_ws}
+        else:
+            meetings = base_meetings
+            self._customer_workspaces = all_ws
+
         self._filtered_meetings = list(meetings)
 
         is_filtered = bool(
-            date_val != "Anytime" or folder_id is not None or plat_val != "All Sources" or query
+            active_ws is not None
+            or date_val != "Anytime"
+            or folder_id is not None
+            or plat_val != "All Sources"
+            or query
         )
         self._filtered_ids = [int(m["id"]) for m in meetings] if is_filtered else None
         if hasattr(self, "btn_reset_filters"):
             self.btn_reset_filters.setVisible(is_filtered)
 
         done_cnt = sum(1 for m in meetings if str(m.get("status") or "").lower() == "completed")
-        short_parts = [f"{len(meetings)} meeting{'s' if len(meetings) != 1 else ''}"]
+        short_parts: List[str] = []
+        if active_ws is not None:
+            short_parts.append(active_ws.display_name)
+        short_parts.append(f"{len(meetings)} meeting{'s' if len(meetings) != 1 else ''}")
         if date_val != "Anytime":
             short_parts.append(date_lbl)
         if folder_id is not None:
-            short_parts.append(folder_lbl.replace("Folder: ", "", 1))
+            short_parts.append(folder_lbl)
         if plat_val != "All Sources":
             short_parts.append(plat_lbl)
         if query:
@@ -603,6 +800,7 @@ class VoxOverallIntelligenceView(QWidget):
         self._last_query = query
         self._needs_refresh = False
         self._actions_render_limit = 40
+        self._decisions_render_limit = 60
         self._update_kpis(snap)
         self._populate_compare_combos(meetings)
         self._dirty_subviews = {0, 1, 2, 3}
@@ -632,93 +830,316 @@ class VoxOverallIntelligenceView(QWidget):
             if key in self._kpi_cards:
                 self._kpi_cards[key][1].setText(txt)
 
-    def _render_overview(self, snap: Dict[str, Any], query: str = "") -> None:
+    def _make_section_card(self, title: str, right_widget: Optional[QWidget] = None) -> Tuple[QFrame, QVBoxLayout]:
         t = get_theme_tokens(self.theme)
-        accent = t["accent_fathom"]
-        border = t["border"]
-        surf = t["surface"]
-        surf_alt = t["surface_alt"]
-        fg = t["text_primary"]
-        sec = t["text_secondary"]
-        chip_bg = t["chip_bg"]
-        chip_bdr = t["chip_border"]
+        card = QFrame()
+        card.setObjectName("overallNativeSection")
+        card.setStyleSheet(
+            f"QFrame#overallNativeSection {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 14px; }}"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 13, 16, 14)
+        lay.setSpacing(10)
 
-        blocks: List[str] = [
-            f'<div style="font-family:{get_html_font_family()};color:{fg};font-size:13px;line-height:1.58;">'
-        ]
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        lbl = QLabel(title)
+        lbl.setStyleSheet(f"font-size: 14px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
+        hdr.addWidget(lbl)
+        hdr.addStretch(1)
+        if right_widget is not None:
+            hdr.addWidget(right_widget)
+        lay.addLayout(hdr)
+        return card, lay
 
-        # Instant Cross-Meeting Search Hits when user searched
-        if query and hasattr(self.db, "search_meeting_memory"):
-            hits = self.db.search_meeting_memory(query, limit=18, meeting_ids=self._filtered_ids)
-            blocks.append(
-                f'<div style="background:{surf};border:1px solid {border};border-radius:10px;padding:12px 14px;margin-bottom:10px;">'
-                f'<div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">Search Matches Across Filtered Library ({len(hits)})</div>'
+    def _make_pill_label(self, text: str, bg: str, fg: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet(
+            f"background: {bg}; color: {fg}; border: none; border-radius: 9px; "
+            f"padding: 2px 9px; font-size: 11px; font-weight: 600;"
+        )
+        return lbl
+
+    def _make_action_pill_btn(self, text: str, *, primary: bool = False) -> QPushButton:
+        t = get_theme_tokens(self.theme)
+        btn = QPushButton(text.replace("&", "&&"))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedHeight(26)
+        if primary:
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; border: none; "
+                f"border-radius: 13px; padding: 2px 11px; font-size: 11.5px; font-weight: 600; }} "
+                f"QPushButton:hover {{ background: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; }}"
             )
+        else:
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {t['surface_container']}; color: {t['text_secondary']}; "
+                f"border: 1px solid {t['outline_variant']}; border-radius: 13px; padding: 2px 10px; "
+                f"font-size: 11.5px; font-weight: 600; }} "
+                f"QPushButton:hover {{ background: {t['surface_hover']}; color: {t['text_primary']}; border-color: {t['border']}; }}"
+            )
+        return btn
+
+    def _render_overview(self, snap: Dict[str, Any], query: str = "") -> None:
+        _clear_layout_widgets(self.overview_cards_layout, keep_trailing_stretch=True)
+        t = get_theme_tokens(self.theme)
+        insert_idx = 0
+
+        # 1. Instant Cross-Meeting Search Matches when user searched
+        if query and hasattr(self.db, "search_meeting_memory"):
+            hits = self.db.search_meeting_memory(query, limit=14, meeting_ids=self._filtered_ids)
+            scard, slay = self._make_section_card(f"Search Matches ({len(hits)})")
             if hits:
-                for h in hits[:12]:
+                for h in hits[:8]:
                     mid = int(h.get("meeting_id") or 0)
                     st = max(0.0, float(h.get("start_time") or 0.0))
-                    mtitle = html.escape(str(h.get("meeting_title") or "Untitled Meeting"))
-                    spk = html.escape(str(h.get("speaker") or "Meeting"))
-                    ts_lbl = format_seconds_hms(st)
-                    snip = html.escape(str(h.get("text") or "").replace("\n", " ")[:220])
-                    blocks.append(
-                        f'<div style="padding:7px 9px;margin-bottom:6px;background:{surf_alt};border:1px solid {border};border-radius:8px;">'
-                        f'<a href="meeting:{mid}:{st:.1f}" style="color:{accent};font-weight:700;text-decoration:none;">'
-                        f'{mtitle} [{ts_lbl}]</a> &nbsp;·&nbsp; '
-                        f'<span style="color:{sec};font-weight:600;">{spk}</span><br>'
-                        f'<span style="color:{fg};font-size:12.5px;">{snip}</span></div>'
-                    )
-            else:
-                blocks.append(f'<div style="color:{sec};font-style:italic;">No excerpts matched "{html.escape(query)}" in the active filter scope.</div>')
-            blocks.append("</div>")
+                    mtitle = str(h.get("meeting_title") or "Untitled Meeting")
+                    spk_raw = str(h.get("speaker") or "").strip()
+                    snip = " ".join(str(h.get("text") or "").split())[:210]
 
-        # Clean recurring themes (skip boilerplate placeholder titles)
+                    row_f = QFrame()
+                    row_f.setObjectName("overallSearchRow")
+                    row_f.setStyleSheet(
+                        f"QFrame#overallSearchRow {{ background: {t['surface_container_low']}; border: 1px solid {t['outline_variant']}; border-radius: 11px; }}"
+                    )
+                    rl = QVBoxLayout(row_f)
+                    rl.setContentsMargins(12, 9, 12, 9)
+                    rl.setSpacing(4)
+                    top_r = QHBoxLayout()
+                    btn_jump = self._make_action_pill_btn(f"{mtitle[:32]} · {format_seconds_hms(st)} →", primary=True)
+                    btn_jump.clicked.connect(lambda _=False, m_id=mid, sec=st: self.open_meeting_requested.emit(m_id, sec))
+                    top_r.addWidget(btn_jump)
+                    if is_real_person_name(spk_raw):
+                        spk_lbl = QLabel(spk_raw)
+                        spk_lbl.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t['text_secondary']}; background: transparent;")
+                        top_r.addWidget(spk_lbl)
+                    top_r.addStretch(1)
+                    rl.addLayout(top_r)
+
+                    lbl_s = QLabel(snip)
+                    lbl_s.setWordWrap(True)
+                    lbl_s.setStyleSheet(f"font-size: 12.5px; color: {t['text_primary']}; background: transparent;")
+                    rl.addWidget(lbl_s)
+                    slay.addWidget(row_f)
+            else:
+                empty_lbl = QLabel(f'No excerpts matched "{query}" in the active scope.')
+                empty_lbl.setStyleSheet(f"color: {t['text_muted']}; font-style: italic; background: transparent;")
+                slay.addWidget(empty_lbl)
+            self.overview_cards_layout.insertWidget(insert_idx, scard)
+            insert_idx += 1
+
+        # 2. Customer & Account Workspaces (Native Google Material 3 Rounded Cards!)
+        ordered_ws = sorted(
+            self._customer_workspaces.values(),
+            key=lambda w: (
+                0 if w.kind == "customer" else (1 if w.kind == "person_1on1" else 2),
+                -(len(w.meeting_ids)),
+                w.display_name.lower(),
+            ),
+        )
+        if ordered_ws:
+            clear_btn = None
+            if self._active_customer_name:
+                clear_btn = self._make_action_pill_btn("Show all accounts")
+                clear_btn.clicked.connect(lambda: self.focus_customer(None))
+            hdr_title = (
+                f"Focused Account — {self._active_customer_name}"
+                if self._active_customer_name
+                else f"Customers & Accounts ({len(ordered_ws)})"
+            )
+            c_card, c_lay = self._make_section_card(hdr_title, right_widget=clear_btn)
+
+            for ws in ordered_ws[:10]:
+                av_bg, av_fg = _account_colors(ws.display_name, self.theme)
+                initials = _account_initials(ws.display_name)
+                m_cnt = len(ws.meeting_ids)
+                last_dt = format_short_human_date(ws.last_meeting_date, include_year=False) or ""
+                kind_lbl = (
+                    "Customer Account"
+                    if ws.kind == "customer"
+                    else ("1:1 Contact" if ws.kind == "person_1on1" else "Internal Multi-Account")
+                )
+                dur_h = format_seconds_hms(ws.total_duration_sec)
+                meta_txt = f"{kind_lbl} · {m_cnt} call{'s' if m_cnt != 1 else ''}" + (f" · Last {last_dt}" if last_dt else "") + f" · {dur_h}"
+
+                row_card = QFrame()
+                row_card.setObjectName("overallCustomerRow")
+                row_card.setStyleSheet(
+                    f"QFrame#overallCustomerRow {{ background: {t['surface_container_low']}; "
+                    f"border: 1px solid {t['outline_variant']}; border-radius: 12px; }}"
+                )
+                rl = QHBoxLayout(row_card)
+                rl.setContentsMargins(12, 11, 12, 11)
+                rl.setSpacing(12)
+
+                # Crisp 36x36 rounded avatar badge (never stretches vertically!)
+                av_lbl = QLabel(initials)
+                av_lbl.setFixedSize(36, 36)
+                av_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                av_lbl.setStyleSheet(
+                    f"background: {av_bg}; color: {av_fg}; border: none; border-radius: 10px; "
+                    f"font-size: 13px; font-weight: 700;"
+                )
+                rl.addWidget(av_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
+                info_col = QVBoxLayout()
+                info_col.setSpacing(4)
+
+                # Title + Metric Pills Row
+                top_line = QHBoxLayout()
+                top_line.setSpacing(6)
+                lbl_name = QLabel(ws.display_name)
+                lbl_name.setStyleSheet(f"font-size: 13.5px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
+                top_line.addWidget(lbl_name)
+                if ws.open_actions_count > 0:
+                    top_line.addWidget(
+                        self._make_pill_label(f"{ws.open_actions_count} open", t["status_warning_bg"], t["status_warning_text"])
+                    )
+                else:
+                    top_line.addWidget(
+                        self._make_pill_label("All clear", t["status_success_bg"], t["status_success_text"])
+                    )
+                if ws.decisions_count > 0:
+                    top_line.addWidget(
+                        self._make_pill_label(
+                            f"{ws.decisions_count} decision{'s' if ws.decisions_count != 1 else ''}",
+                            t["surface_container"],
+                            t["text_secondary"],
+                        )
+                    )
+                top_line.addStretch(1)
+                info_col.addLayout(top_line)
+
+                lbl_meta = QLabel(meta_txt)
+                lbl_meta.setStyleSheet(f"font-size: 11.5px; color: {t['text_muted']}; background: transparent;")
+                info_col.addWidget(lbl_meta)
+
+                real_people = [p for p in ws.participants if is_real_person_name(p)][:5]
+                if real_people:
+                    lbl_ppl = QLabel("People: " + ", ".join(real_people))
+                    lbl_ppl.setWordWrap(True)
+                    lbl_ppl.setStyleSheet(f"font-size: 11.5px; color: {t['text_secondary']}; background: transparent;")
+                    info_col.addWidget(lbl_ppl)
+
+                # Tactile Google Material 3 Action Buttons Row
+                act_row = QHBoxLayout()
+                act_row.setSpacing(6)
+                act_row.setContentsMargins(0, 3, 0, 0)
+                if self._active_customer_key != ws.key:
+                    btn_focus = self._make_action_pill_btn("Filter scope")
+                    btn_focus.clicked.connect(lambda _=False, ck=ws.key: self.focus_customer(ck))
+                    act_row.addWidget(btn_focus)
+
+                btn_brief = self._make_action_pill_btn("Prep briefing")
+                btn_brief.clicked.connect(lambda _=False, cn=ws.display_name: self.open_customer_briefing(cn))
+                act_row.addWidget(btn_brief)
+
+                btn_ask = self._make_action_pill_btn(f"Ask VOX →", primary=True)
+                btn_ask.setToolTip(f"Ask VOX about {ws.display_name}'s history, promises, and next-call prep")
+                btn_ask.clicked.connect(
+                    lambda _=False, ck=ws.key, cn=ws.display_name: (
+                        self.focus_customer(ck),
+                        self.ask_overall_requested.emit(
+                            f"Prepare me for the next {cn} meeting: what did we last discuss, what is still pending, and what decisions or risks remain?"
+                        ),
+                    )
+                )
+                act_row.addWidget(btn_ask)
+                act_row.addStretch(1)
+                info_col.addLayout(act_row)
+
+                rl.addLayout(info_col, 1)
+                c_lay.addWidget(row_card)
+
+            self.overview_cards_layout.insertWidget(insert_idx, c_card)
+            insert_idx += 1
+
+        # 3. Key People & Discussion Themes Card (ZERO 'Speaker 1 / Speaker 2' noise, wrapping FlowLayout!)
+        participants = build_participant_directory(self.db, self._filtered_meetings, self._customer_workspaces)
+        real_people_dir = [p for p in participants if is_real_person_name(p.canonical_name)][:12]
         raw_topics = snap.get("recurring_topics") or []
         topics = [
             tp for tp in raw_topics
-            if str(tp.get("topic") or "").strip().lower() not in ("empty meeting", "untitled", "untitled meeting")
+            if str(tp.get("topic") or "").strip().lower() not in ("empty meeting", "untitled", "untitled meeting", "general discussion")
         ]
-        speakers = snap.get("top_speakers") or []
         platforms = snap.get("platforms") or []
 
-        blocks.append(
-            f'<div style="background:{surf};border:1px solid {border};border-radius:10px;padding:12px 14px;margin-bottom:10px;">'
-            f'<div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">Recurring Topics, Speakers &amp; Channels</div>'
-        )
-        if topics:
-            t_pills = " &nbsp;".join(
-                f'<span style="background:{chip_bg};color:{fg};border:1px solid {chip_bdr};border-radius:6px;padding:2px 8px;font-size:11.5px;">'
-                f'{html.escape(str(tp["topic"])[:44])} <strong>({tp["count"]})</strong></span>'
-                for tp in topics[:10]
-            )
-            blocks.append(f'<div style="margin-bottom:8px;"><strong style="font-size:12px;color:{sec};">Recurring Themes:</strong><div style="margin-top:4px;line-height:2.0;">{t_pills}</div></div>')
-        if speakers:
-            s_pills = " &nbsp;".join(
-                f'<span style="background:{surf_alt};color:{fg};border:1px solid {border};border-radius:10px;padding:2px 9px;font-size:11.5px;">'
-                f'{html.escape(str(sp["speaker"]))} · {sp["meeting_count"]} meeting{"s" if sp["meeting_count"] != 1 else ""}</span>'
-                for sp in speakers[:8]
-            )
-            blocks.append(f'<div style="margin-bottom:8px;"><strong style="font-size:12px;color:{sec};">Top Participants:</strong><div style="margin-top:4px;line-height:2.0;">{s_pills}</div></div>')
-        if platforms:
-            p_txt = " &nbsp;·&nbsp; ".join(f"{html.escape(str(p['platform']))}: <strong>{p['count']}</strong>" for p in platforms)
-            blocks.append(f'<div style="font-size:12px;color:{sec};"><strong>Platforms:</strong> {p_txt}</div>')
-        blocks.append("</div>")
+        if real_people_dir or topics:
+            pt_card, pt_lay = self._make_section_card("Key People & Discussion Themes")
 
-        # Recent Meetings Directory Cards (click any to open Individual Meeting Context)
-        blocks.append(
-            f'<div style="background:{surf};border:1px solid {border};border-radius:10px;padding:12px 14px;">'
-            f'<div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">Meetings Included in Analysis ({len(self._filtered_meetings)})</div>'
-        )
+            if real_people_dir:
+                lbl_p = QLabel("IDENTIFIED PARTICIPANTS")
+                lbl_p.setStyleSheet(f"font-size: 10.5px; font-weight: 700; color: {t['text_muted']}; letter-spacing: 0.4px; background: transparent;")
+                pt_lay.addWidget(lbl_p)
+
+                p_host = QWidget()
+                p_host.setStyleSheet("background: transparent;")
+                p_flow = VoxFlowLayout(p_host, margin=0, h_spacing=6, v_spacing=6)
+                for p in real_people_dir:
+                    cust_tag = f" · {p.customer_names[0]}" if p.customer_names else ""
+                    p_btn = QPushButton(f"{p.canonical_name}{cust_tag}".replace("&", "&&"))
+                    p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    p_btn.setFixedHeight(26)
+                    p_btn.setToolTip(f"Ask VOX what {p.canonical_name} discussed or committed to")
+                    p_btn.setStyleSheet(
+                        f"QPushButton {{ background: {t['surface_container']}; color: {t['text_primary']}; "
+                        f"border: 1px solid {t['outline_variant']}; border-radius: 13px; padding: 2px 10px; "
+                        f"font-size: 11.5px; font-weight: 500; }} "
+                        f"QPushButton:hover {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; border-color: {t['accent']}; }}"
+                    )
+                    q_person = (
+                        f"What did {p.canonical_name} ({p.customer_names[0]}) say, decide, or commit to?"
+                        if p.customer_names
+                        else f"What did {p.canonical_name} say, decide, or commit to?"
+                    )
+                    p_btn.clicked.connect(lambda _=False, qq=q_person: self.ask_overall_requested.emit(qq))
+                    p_flow.addWidget(p_btn)
+                pt_lay.addWidget(p_host)
+
+            if topics:
+                lbl_t = QLabel("KEY THEMES")
+                lbl_t.setStyleSheet(f"font-size: 10.5px; font-weight: 700; color: {t['text_muted']}; letter-spacing: 0.4px; margin-top: 4px; background: transparent;")
+                pt_lay.addWidget(lbl_t)
+
+                t_host = QWidget()
+                t_host.setStyleSheet("background: transparent;")
+                t_flow = VoxFlowLayout(t_host, margin=0, h_spacing=6, v_spacing=6)
+                for tp in topics[:10]:
+                    t_txt = str(tp["topic"])[:44]
+                    cnt = int(tp.get("count") or 1)
+                    disp = f"{t_txt} ({cnt})" if cnt > 1 else t_txt
+                    t_btn = self._make_action_pill_btn(disp, primary=True)
+                    t_btn.clicked.connect(
+                        lambda _=False, tn=t_txt: self.ask_overall_requested.emit(
+                            f"Summarize what was discussed and decided about {tn} across these meetings."
+                        )
+                    )
+                    t_flow.addWidget(t_btn)
+                pt_lay.addWidget(t_host)
+
+            if platforms:
+                p_txt = "  ·  ".join(f"{p['platform']} ({p['count']})" for p in platforms)
+                lbl_ch = QLabel(f"Channels: {p_txt}")
+                lbl_ch.setStyleSheet(f"font-size: 11.5px; color: {t['text_muted']}; margin-top: 2px; background: transparent;")
+                pt_lay.addWidget(lbl_ch)
+
+            self.overview_cards_layout.insertWidget(insert_idx, pt_card)
+            insert_idx += 1
+
+        # 4. Meetings in Scope Directory (Native Material 3 Cards)
+        m_card, m_lay = self._make_section_card(f"Meetings in Scope ({len(self._filtered_meetings)})")
         if not self._filtered_meetings:
-            blocks.append(f'<div style="color:{sec};font-style:italic;">No meetings match the current filters.</div>')
+            empty_m = QLabel("No meetings match the current filters.")
+            empty_m.setStyleSheet(f"color: {t['text_muted']}; font-style: italic; background: transparent;")
+            m_lay.addWidget(empty_m)
         else:
             for m in self._filtered_meetings[:25]:
                 mid = int(m["id"])
-                title = html.escape(str(m.get("title") or "Untitled Meeting"))
-                dt = html.escape(format_meeting_local_datetime(m.get("created_at") or m.get("started_at"), str(m.get("timezone") or "")))
+                title = str(m.get("title") or "Untitled Meeting")
+                _, cust_disp, _ = infer_customer_from_meeting(m)
+                dt = format_meeting_local_datetime(m.get("created_at") or m.get("started_at"), str(m.get("timezone") or ""))
                 dur = format_seconds_hms(float(m.get("duration_sec") or 0.0))
-                plat = html.escape(str(m.get("source_platform") or "Call"))
+                plat = str(m.get("source_platform") or "Call")
                 raw_sum = str(m.get("brief_summary") or m.get("summary") or "").strip()
                 clean_lines = [
                     ln.strip()
@@ -729,17 +1150,47 @@ class VoxOverallIntelligenceView(QWidget):
                     and not ln.strip().upper().startswith("1. MEETING DETAILS")
                 ]
                 raw_sum = " ".join(clean_lines).strip()
-                if len(raw_sum) > 190:
-                    raw_sum = raw_sum[:187] + "..."
-                sum_line = f'<div style="color:{sec};font-size:12px;margin-top:3px;">{html.escape(raw_sum)}</div>' if raw_sum else ""
-                blocks.append(
-                    f'<div style="padding:8px 10px;margin-bottom:6px;background:{surf_alt};border:1px solid {border};border-radius:8px;">'
-                    f'<a href="meeting:{mid}:0.0" style="color:{accent};font-weight:700;font-size:13px;text-decoration:none;">{title}</a>'
-                    f' &nbsp;<span style="color:{sec};font-size:11.5px;">{dt} · {dur} · {plat}</span>'
-                    f'{sum_line}</div>'
+                if len(raw_sum) > 200:
+                    raw_sum = raw_sum[:200].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
+                mrow = QFrame()
+                mrow.setObjectName("overallMeetingRow")
+                mrow.setStyleSheet(
+                    f"QFrame#overallMeetingRow {{ background: {t['surface_container_low']}; border: 1px solid {t['outline_variant']}; border-radius: 11px; }}"
                 )
-        blocks.append("</div></div>")
-        self.overview_browser.setHtml("".join(blocks))
+                ml = QVBoxLayout(mrow)
+                ml.setContentsMargins(12, 9, 12, 10)
+                ml.setSpacing(3)
+
+                mtop = QHBoxLayout()
+                mtop.setSpacing(6)
+                btn_open = QPushButton(title.replace("&", "&&"))
+                btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_open.setStyleSheet(
+                    f"QPushButton {{ background: transparent; color: {t['accent']}; border: none; padding: 0px; "
+                    f"font-size: 13px; font-weight: 600; text-align: left; }} "
+                    f"QPushButton:hover {{ text-decoration: underline; }}"
+                )
+                btn_open.clicked.connect(lambda _=False, m_id=mid: self.open_meeting_requested.emit(m_id, 0.0))
+                mtop.addWidget(btn_open)
+                if cust_disp and cust_disp.lower() != title.strip().lower():
+                    mtop.addWidget(self._make_pill_label(cust_disp, t["surface_container"], t["text_secondary"]))
+                mtop.addStretch(1)
+                ml.addLayout(mtop)
+
+                lbl_mdt = QLabel(f"{dt} · {dur} · {plat}")
+                lbl_mdt.setStyleSheet(f"font-size: 11.5px; color: {t['text_muted']}; background: transparent;")
+                ml.addWidget(lbl_mdt)
+
+                if raw_sum:
+                    lbl_msum = QLabel(raw_sum)
+                    lbl_msum.setWordWrap(True)
+                    lbl_msum.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']}; background: transparent;")
+                    ml.addWidget(lbl_msum)
+
+                m_lay.addWidget(mrow)
+
+        self.overview_cards_layout.insertWidget(insert_idx, m_card)
 
     def _set_action_filter(self, key: str) -> None:
         self._actions_filter = key
@@ -750,13 +1201,7 @@ class VoxOverallIntelligenceView(QWidget):
         self._render_actions()
 
     def _render_actions(self) -> None:
-        while self.actions_list_layout.count() > 1:
-            item = self.actions_list_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
+        _clear_layout_widgets(self.actions_list_layout, keep_trailing_stretch=True)
 
         if self.db is None or not hasattr(self.db, "list_action_items"):
             return
@@ -778,8 +1223,8 @@ class VoxOverallIntelligenceView(QWidget):
         t = get_theme_tokens(self.theme)
 
         if not rows:
-            empty = QLabel("No action items match the selected filter and meeting scope.")
-            empty.setStyleSheet(f"color: {t['text_muted']}; font-style: italic; padding: 14px;")
+            empty = QLabel("No action items match the selected filter and scope.")
+            empty.setStyleSheet(f"color: {t['text_muted']}; font-style: italic; padding: 18px;")
             self.actions_list_layout.insertWidget(0, empty)
             return
 
@@ -790,53 +1235,60 @@ class VoxOverallIntelligenceView(QWidget):
             card.setObjectName("overallActionRow")
             card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
             card.setStyleSheet(
-                f"QFrame#overallActionRow {{ background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 8px; }}"
+                f"QFrame#overallActionRow {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 12px; }}"
             )
             rl = QHBoxLayout(card)
-            rl.setContentsMargins(10, 7, 10, 7)
-            rl.setSpacing(8)
+            rl.setContentsMargins(14, 10, 12, 10)
+            rl.setSpacing(10)
 
             chk = QCheckBox()
             chk.setChecked(str(a.get("status") or "").lower() == "completed")
             aid = int(a["id"])
             chk.toggled.connect(lambda checked, item_id=aid: self._toggle_action(item_id, checked))
-            rl.addWidget(chk)
+            rl.addWidget(chk, 0, Qt.AlignmentFlag.AlignTop)
 
             txt_col = QVBoxLayout()
-            txt_col.setSpacing(2)
+            txt_col.setSpacing(4)
             clean_desc = " ".join(str(a.get("description") or "").split())
-            est_lines = max(1, (len(clean_desc) + 84) // 85)
-            card.setMinimumHeight(52 + (est_lines - 1) * 18)
+            est_lines = max(1, (len(clean_desc) + 78) // 80)
+            card.setMinimumHeight(56 + (est_lines - 1) * 18)
             desc = QLabel(clean_desc)
             desc.setWordWrap(True)
             desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
             desc.setMinimumWidth(0)
-            desc.setStyleSheet(f"font-size: 12.5px; font-weight: 600; color: {t['text_primary']};")
+            desc.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
             txt_col.addWidget(desc)
 
-            owner = str(a.get("owner") or "").strip() or "—"
-            due = str(a.get("due_date") or "").strip() or "—"
-            pri = str(a.get("priority") or "medium").title()
-            st = str(a.get("status") or "pending").title()
-            meta = QLabel(f"Owner: {owner} · Due: {due} · Priority: {pri} · Status: {st}")
+            raw_owner = str(a.get("owner") or "").strip()
+            owner_lbl = raw_owner if raw_owner else "Unassigned"
+            raw_due = str(a.get("due_date") or "").strip()
+            has_real_due = bool(raw_due and raw_due.lower() not in ("—", "-", "none", "pending", "tbd", "n/a"))
+            pri = str(a.get("priority") or "").strip().title()
+            st = str(a.get("status") or "pending").strip().title()
+
+            meta_bits = [f"Owner: {owner_lbl}"]
+            if has_real_due:
+                meta_bits.append(f"Due: {raw_due}")
+            if pri in ("High", "Medium", "Low"):
+                meta_bits.append(f"{pri} priority")
+            if st.lower() not in ("pending",):
+                meta_bits.append(st)
+            meta = QLabel("  ·  ".join(meta_bits))
             meta.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             meta.setMinimumWidth(0)
-            meta.setStyleSheet(f"font-size: 11px; color: {t['text_secondary']};")
+            pri_color = t["status_danger_text"] if pri == "High" else t["text_secondary"]
+            meta.setStyleSheet(f"font-size: 11.5px; color: {pri_color}; background: transparent;")
             txt_col.addWidget(meta)
             rl.addLayout(txt_col, 1)
 
             mid = int(a.get("meeting_id") or 0)
             ts = float(a.get("timestamp_sec") or 0.0)
             m_title = str(a.get("meeting_title") or "Untitled Meeting")
-            btn_src = QPushButton(f"{m_title[:24]} · {format_seconds_hms(ts)} →".replace("&", "&&"))
-            btn_src.setCursor(Qt.CursorShape.PointingHandCursor)
+            short_title = m_title if len(m_title) <= 26 else m_title[:25].rstrip() + "…"
+            btn_src = self._make_action_pill_btn(f"{short_title} · {format_seconds_hms(ts)} →", primary=True)
             btn_src.setToolTip(f"Open {m_title} at {format_seconds_hms(ts)}")
-            btn_src.setStyleSheet(
-                f"QPushButton {{ background: {t['chip_bg']}; color: {t['accent_fathom']}; border: 1px solid {t['chip_border']}; "
-                f"min-height: 24px; border-radius: 12px; padding: 2px 10px; font-size: 11px; font-weight: 600; }}"
-            )
             btn_src.clicked.connect(lambda _=False, m_id=mid, sec=ts: self.open_meeting_requested.emit(m_id, sec))
-            rl.addWidget(btn_src)
+            rl.addWidget(btn_src, 0, Qt.AlignmentFlag.AlignVCenter)
 
             self.actions_list_layout.insertWidget(idx, card)
 
@@ -845,8 +1297,8 @@ class VoxOverallIntelligenceView(QWidget):
             btn_more = QPushButton(f"Show more actions ({rem} remaining)")
             btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_more.setStyleSheet(
-                f"QPushButton {{ background: {t['secondary_btn_bg']}; color: {t['text_primary']}; border: 1px solid {t['border']}; "
-                f"border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; }}"
+                f"QPushButton {{ background: {t['secondary_btn_bg']}; color: {t['text_primary']}; border: 1px solid {t['outline_variant']}; "
+                f"border-radius: 10px; padding: 7px 14px; font-size: 12px; font-weight: 600; }}"
             )
 
             def _load_more_actions() -> None:
@@ -873,6 +1325,8 @@ class VoxOverallIntelligenceView(QWidget):
         self._render_decisions()
 
     def _render_decisions(self) -> None:
+        _clear_layout_widgets(self.decisions_list_layout, keep_trailing_stretch=True)
+
         if self.db is None or not hasattr(self.db, "list_decisions"):
             return
         st_arg = self._decisions_filter if self._decisions_filter != "all" else None
@@ -887,47 +1341,112 @@ class VoxOverallIntelligenceView(QWidget):
 
         self.lbl_decisions_count.setText(f"{len(rows)} decision{'s' if len(rows) != 1 else ''}")
         t = get_theme_tokens(self.theme)
-        blocks = [f'<div style="font-family:{get_html_font_family()};color:{t["text_primary"]};font-size:13px;line-height:1.58;">']
+        compat_lines: List[str] = []
+
         if not rows:
-            blocks.append(f'<div style="color:{t["text_muted"]};font-style:italic;padding:12px;">No decisions match the active filter and meeting scope.</div>')
-        else:
-            for d in rows[:150]:
-                mid = int(d.get("meeting_id") or 0)
-                ts = float(d.get("timestamp_sec") or 0.0)
-                mtitle = html.escape(str(d.get("meeting_title") or "Untitled Meeting"))
-                dec = html.escape(str(d.get("decision") or "").strip())
-                raw_st_low = str(d.get("status") or "confirmed").strip().lower()
-                st = html.escape(raw_st_low.title())
-                if raw_st_low in ("confirmed", "agreed", "approved", "final"):
-                    st_bg, st_fg = t["status_success_bg"], t["status_success_text"]
-                elif raw_st_low in ("proposed", "exploring", "tentative"):
-                    st_bg, st_fg = t["accent_dawn"], t["accent_dawn_text"]
-                elif raw_st_low in ("unresolved", "pending", "deferred", "open"):
-                    st_bg, st_fg = t["status_warning_bg"], t["status_warning_text"]
-                else:
-                    st_bg, st_fg = t["chip_bg"], t["chip_text"]
-                cat = html.escape(str(d.get("category") or "General"))
-                spk = html.escape(str(d.get("speaker") or "Speaker"))
-                rat = html.escape(str(d.get("rationale") or "").strip())
-                ev = html.escape(str(d.get("evidence_quote") or "").strip())
-                evo = str(d.get("evolution_relationship") or "new").lower()
-                conflict_badge = (
-                    f' &nbsp;<span style="background:{t["status_warning_bg"]};color:{t["status_warning_text"]};padding:1px 7px;border-radius:8px;font-size:10.5px;font-weight:700;">{html.escape(evo.upper())}</span>'
-                    if evo in ("superseded", "reversed", "modified") else ""
+            empty = QLabel("No decisions match the active filter and scope.")
+            empty.setStyleSheet(f"color: {t['text_muted']}; font-style: italic; padding: 18px;")
+            self.decisions_list_layout.insertWidget(0, empty)
+            self.decisions_browser.setPlainText("")
+            return
+
+        render_cap = max(60, int(getattr(self, "_decisions_render_limit", 60) or 60))
+        visible_rows = rows[:render_cap]
+        for idx, d in enumerate(visible_rows):
+            mid = int(d.get("meeting_id") or 0)
+            ts = float(d.get("timestamp_sec") or 0.0)
+            mtitle = str(d.get("meeting_title") or "Untitled Meeting")
+            dec = str(d.get("decision") or "").strip()
+            raw_st_low = str(d.get("status") or "confirmed").strip().lower()
+            st_lbl = raw_st_low.title()
+            if raw_st_low in ("confirmed", "agreed", "approved", "final"):
+                st_bg, st_fg = t["status_success_bg"], t["status_success_text"]
+            elif raw_st_low in ("proposed", "exploring", "tentative"):
+                st_bg, st_fg = t["accent_dawn"], t["accent_dawn_text"]
+            elif raw_st_low in ("unresolved", "pending", "deferred", "open"):
+                st_bg, st_fg = t["status_warning_bg"], t["status_warning_text"]
+            else:
+                st_bg, st_fg = t["chip_bg"], t["chip_text"]
+            cat = str(d.get("category") or "General")
+            raw_spk = str(d.get("speaker") or "").strip()
+            evo = str(d.get("evolution_relationship") or "new").lower()
+            is_verified_evo = is_verified_decision_evolution(d)
+
+            compat_lines.append(f"{dec} [{st_lbl}]" + (f" {evo.upper()}" if is_verified_evo else ""))
+
+            card = QFrame()
+            card.setObjectName("overallDecisionCard")
+            card.setStyleSheet(
+                f"QFrame#overallDecisionCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 12px; }}"
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(15, 12, 14, 12)
+            cl.setSpacing(6)
+
+            lbl_dec = QLabel(dec)
+            lbl_dec.setWordWrap(True)
+            lbl_dec.setStyleSheet(f"font-size: 13.5px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
+            cl.addWidget(lbl_dec)
+
+            meta_row = QHBoxLayout()
+            meta_row.setSpacing(7)
+            meta_row.addWidget(self._make_pill_label(f"{st_lbl} · {cat}", st_bg, st_fg))
+            if is_verified_evo:
+                meta_row.addWidget(self._make_pill_label(evo.upper(), t["status_warning_bg"], t["status_warning_text"]))
+            if is_real_person_name(raw_spk):
+                lbl_sp = QLabel(f"By {raw_spk}")
+                lbl_sp.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t['text_secondary']}; background: transparent;")
+                meta_row.addWidget(lbl_sp)
+            meta_row.addStretch(1)
+
+            short_mt = mtitle if len(mtitle) <= 30 else mtitle[:29].rstrip() + "…"
+            btn_src = self._make_action_pill_btn(f"{short_mt} · {format_seconds_hms(ts)} →", primary=True)
+            btn_src.setToolTip(f"Open {mtitle} at {format_seconds_hms(ts)}")
+            btn_src.clicked.connect(lambda _=False, m_id=mid, sec=ts: self.open_meeting_requested.emit(m_id, sec))
+            meta_row.addWidget(btn_src)
+            cl.addLayout(meta_row)
+
+            rat = str(d.get("rationale") or "").strip()
+            if rat and rat.lower() != dec.lower():
+                lbl_rat = QLabel(f"Context: {rat}")
+                lbl_rat.setWordWrap(True)
+                lbl_rat.setStyleSheet(f"font-size: 12px; color: {t['text_secondary']}; background: transparent;")
+                cl.addWidget(lbl_rat)
+
+            ev = str(d.get("evidence_quote") or "").strip()
+            if ev:
+                quote_box = QFrame()
+                quote_box.setObjectName("decisionQuoteBar")
+                quote_box.setStyleSheet(
+                    f"QFrame#decisionQuoteBar {{ background: transparent; border: none; border-left: 2px solid {t['outline_variant']}; }}"
                 )
-                rat_line = f'<div style="color:{t["text_secondary"]};font-size:12px;margin-top:4px;"><strong>Rationale:</strong> {rat}</div>' if rat else ""
-                ev_line = f'<div style="color:{t["text_muted"]};font-size:11.5px;font-style:italic;margin-top:2px;">"{ev}"</div>' if ev else ""
-                blocks.append(
-                    f'<div style="background:{t["surface"]};border:1px solid {t["outline_variant"]};border-radius:10px;padding:11px 14px;margin-bottom:8px;">'
-                    f'<div style="font-weight:600;font-size:13.5px;">{dec}</div>'
-                    f'<div style="margin-top:5px;font-size:11.5px;">'
-                    f'<span style="background:{st_bg};color:{st_fg};padding:1px 8px;border-radius:8px;font-weight:600;">{st} · {cat}</span>'
-                    f'{conflict_badge} &nbsp;·&nbsp; By <strong>{spk}</strong> &nbsp;·&nbsp; '
-                    f'<a href="meeting:{mid}:{ts:.1f}" style="color:{t["accent_fathom"]};font-weight:600;text-decoration:none;">{mtitle} [{format_seconds_hms(ts)}] →</a>'
-                    f'</div>{rat_line}{ev_line}</div>'
-                )
-        blocks.append("</div>")
-        self.decisions_browser.setHtml("".join(blocks))
+                ql = QVBoxLayout(quote_box)
+                ql.setContentsMargins(9, 1, 2, 1)
+                lbl_ev = QLabel(f'"{ev}"')
+                lbl_ev.setWordWrap(True)
+                lbl_ev.setStyleSheet(f"font-size: 11.5px; font-style: italic; color: {t['text_muted']}; background: transparent;")
+                ql.addWidget(lbl_ev)
+                cl.addWidget(quote_box)
+
+            self.decisions_list_layout.insertWidget(idx, card)
+
+        if len(rows) > len(visible_rows):
+            rem = len(rows) - len(visible_rows)
+            btn_more = QPushButton(f"Show more decisions ({rem} remaining)")
+            btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_more.setStyleSheet(
+                f"QPushButton {{ background: {t['secondary_btn_bg']}; color: {t['text_primary']}; border: 1px solid {t['outline_variant']}; "
+                f"border-radius: 10px; padding: 7px 14px; font-size: 12px; font-weight: 600; }}"
+            )
+
+            def _load_more_decisions() -> None:
+                self._decisions_render_limit += 60
+                self._render_decisions()
+
+            btn_more.clicked.connect(_load_more_decisions)
+            self.decisions_list_layout.insertWidget(len(visible_rows), btn_more)
+
+        self.decisions_browser.setPlainText("\n".join(compat_lines))
 
     def _populate_compare_combos(self, meetings: List[Dict[str, Any]]) -> None:
         if not hasattr(self, "combo_cmp_a"):
@@ -974,10 +1493,10 @@ class VoxOverallIntelligenceView(QWidget):
             lbl_a = html.escape(title_a)
             lbl_b = html.escape(title_b)
             hdr = (
-                f'<div style="margin-bottom:8px;">'
-                f'<a href="meeting:{int(id_a)}:0.0" style="color:{t["accent_fathom"]};font-weight:700;text-decoration:none;">Open {lbl_a} →</a>'
-                f' &nbsp;&nbsp;|&nbsp;&nbsp; '
-                f'<a href="meeting:{int(id_b)}:0.0" style="color:{t["accent_fathom"]};font-weight:700;text-decoration:none;">Open {lbl_b} →</a>'
+                f'<div style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid {t["outline_variant"]};">'
+                f'<a href="meeting:{int(id_a)}:0.0" style="color:{t["accent"]};font-weight:600;text-decoration:none;">Open {lbl_a} →</a>'
+                f' &nbsp;&nbsp;·&nbsp;&nbsp; '
+                f'<a href="meeting:{int(id_b)}:0.0" style="color:{t["accent"]};font-weight:600;text-decoration:none;">Open {lbl_b} →</a>'
                 f'</div>'
             )
             self.compare_browser.setHtml(hdr + render_safe_markdown_html(md, theme=self.theme))
@@ -986,15 +1505,19 @@ class VoxOverallIntelligenceView(QWidget):
 
     def _run_briefing(self) -> None:
         topic = self.txt_briefing_topic.text().strip()
-        if not topic or self.engine is None:
+        if not topic:
+            topic = str(self.combo_brief_customer.currentData() or "").strip()
+        if not topic:
             return
-        if hasattr(self.engine, "generate_pre_meeting_briefing"):
-            try:
+        try:
+            if self.engine is not None and hasattr(self.engine, "generate_pre_meeting_briefing"):
                 res = self.engine.generate_pre_meeting_briefing(topic)
-                md = str(res.get("briefing_markdown") or "No historical context found for this topic.")
-                self.compare_browser.setHtml(render_safe_markdown_html(md, theme=self.theme))
-            except Exception as exc:
-                self.compare_browser.setPlainText(f"Could not generate briefing: {exc}")
+            else:
+                res = build_customer_continuity_briefing(self.db, topic)
+            md = str(res.get("briefing_markdown") or "No historical context found for this customer or topic.")
+            self.compare_browser.setHtml(render_safe_markdown_html(md, theme=self.theme))
+        except Exception as exc:
+            self.compare_browser.setPlainText(f"Could not generate briefing: {exc}")
 
     def _on_anchor_clicked(self, url: QUrl) -> None:
         raw = url.toString().strip()
@@ -1012,7 +1535,7 @@ class VoxOverallIntelligenceView(QWidget):
         self.theme = "dark" if (theme_name or "").lower() == "dark" else "light"
         t = get_theme_tokens(self.theme)
         self.header_card.setStyleSheet(
-            f"QFrame#overallHeaderCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 12px; }}"
+            f"QFrame#overallHeaderCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 14px; }}"
         )
         self.lbl_title.setStyleSheet(f"font-size: 16.5px; font-weight: 600; color: {t['text_primary']};")
         self.lbl_subtitle.setStyleSheet(f"font-size: 11.5px; color: {t['text_secondary']};")
@@ -1022,50 +1545,67 @@ class VoxOverallIntelligenceView(QWidget):
             self.btn_cmp_info.set_theme(self.theme)
         self.lbl_scope_pill.setStyleSheet(
             f"QLabel#overallScopePill {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; "
-            f"border: none; min-height: 24px; border-radius: 12px; padding: 2px 11px; font-size: 11.5px; font-weight: 600; }}"
+            f"border: none; min-height: 26px; border-radius: 13px; padding: 2px 12px; font-size: 11.5px; font-weight: 600; }}"
         )
-        for cb in (self.combo_date, self.combo_folder, self.combo_platform, self.combo_cmp_a, self.combo_cmp_b):
+        for cb in (
+            self.combo_customer,
+            self.combo_date,
+            self.combo_folder,
+            self.combo_platform,
+            self.combo_brief_customer,
+            self.combo_cmp_a,
+            self.combo_cmp_b,
+        ):
             if hasattr(cb, "set_theme"):
                 cb.set_theme(self.theme)
         for sf in (self.search_input, self.txt_briefing_topic):
             sf.setStyleSheet(
                 f"QLineEdit#voxSearchField {{ background: {t['surface_container']}; color: {t['text_primary']}; "
-                f"border: 1px solid {t['outline_variant']}; border-radius: 8px; padding: 5px 10px; font-size: 12px; }} "
+                f"border: 1px solid {t['outline_variant']}; border-radius: 16px; padding: 4px 12px; font-size: 12px; }} "
                 f"QLineEdit#voxSearchField:focus {{ background: {t['surface']}; border: 1.5px solid {t['input_focus_border']}; }}"
             )
         sec_btn = (
             f"QPushButton {{ background: {t['secondary_btn_bg']}; color: {t['text_primary']}; "
-            f"border: 1px solid {t['outline_variant']}; border-radius: 8px; padding: 5px 11px; font-size: 11.5px; font-weight: 600; }} "
+            f"border: 1px solid {t['outline_variant']}; border-radius: 16px; padding: 4px 14px; font-size: 11.5px; font-weight: 600; }} "
             f"QPushButton:hover {{ background: {t['surface_hover']}; border-color: {t['border']}; }}"
         )
-        self.btn_reset_filters.setStyleSheet(sec_btn)
-        self.btn_run_briefing.setStyleSheet(sec_btn)
-        self.btn_run_compare.setStyleSheet(
+        pri_btn = (
             f"QPushButton {{ background: {t['primary_btn_bg']}; color: {t['primary_btn_text']}; "
-            f"border: none; border-radius: 8px; padding: 6px 13px; font-size: 12px; font-weight: 600; }} "
+            f"border: none; border-radius: 16px; padding: 4px 16px; font-size: 12px; font-weight: 600; }} "
             f"QPushButton:hover {{ background: {t['primary_btn_hover']}; }}"
         )
+        self.btn_reset_filters.setStyleSheet(sec_btn)
+        self.btn_run_compare.setStyleSheet(sec_btn)
+        self.btn_run_briefing.setStyleSheet(pri_btn)
         self.subnav.set_theme(self.theme)
 
         for card, val_lbl, cap_lbl in self._kpi_cards.values():
             card.setStyleSheet(
-                f"QFrame#overallKpiCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 12px; }} "
+                f"QFrame#overallKpiCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 14px; }} "
                 f"QFrame#overallKpiCard[clickable='true']:hover {{ background: {t['surface_hover']}; border-color: {t['accent']}; }}"
             )
-            val_lbl.setFont(get_ui_font(19, 600))
-            val_lbl.setStyleSheet(f"font-size: 19px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
-            cap_lbl.setStyleSheet(f"font-size: 11px; font-weight: 500; color: {t['text_secondary']}; background: transparent;")
+            val_lbl.setFont(get_ui_font(20, 600))
+            val_lbl.setStyleSheet(f"font-size: 20px; font-weight: 600; color: {t['text_primary']}; background: transparent;")
+            cap_lbl.setStyleSheet(f"font-size: 11.5px; font-weight: 500; color: {t['text_secondary']}; background: transparent;")
 
         for sc in (self.prompt_strip_card, self.compare_controls_card):
             sc.setStyleSheet(
-                f"QFrame#overallSectionCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 11px; }}"
+                f"QFrame#overallSectionCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 14px; }}"
             )
-        self.lbl_ask_strip.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t['text_secondary']};")
+        self.compare_output_card.setStyleSheet(
+            f"QFrame#overallOutputCard {{ background: {t['surface']}; border: 1px solid {t['outline_variant']}; border-radius: 14px; }}"
+        )
+        self.compare_browser.setStyleSheet(
+            f"QTextBrowser#overallOutputBrowser {{ background: {t['surface']}; color: {t['text_primary']}; border: none; }} "
+            f"{get_scrollbar_qss(self.theme)}"
+        )
+
+        self.lbl_ask_strip.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {t['text_secondary']};")
         self.lbl_cmp_hdr.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {t['text_primary']};")
         self.lbl_brief_hdr.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {t['text_primary']};")
         chip_css = (
             f"QPushButton {{ background: {t['surface_container']}; color: {t['text_secondary']}; border: 1px solid {t['outline_variant']}; "
-            f"min-height: 26px; border-radius: 13px; padding: 2px 11px; font-size: 11.5px; font-weight: 600; }} "
+            f"min-height: 28px; border-radius: 14px; padding: 2px 13px; font-size: 11.5px; font-weight: 600; }} "
             f"QPushButton:checked {{ background: {t['accent_dawn']}; color: {t['accent_dawn_text']}; border-color: {t['accent']}; font-weight: 600; }} "
             f"QPushButton:hover {{ background: {t['surface_hover']}; color: {t['text_primary']}; }}"
         )
@@ -1074,12 +1614,9 @@ class VoxOverallIntelligenceView(QWidget):
 
         self.lbl_actions_count.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t['text_secondary']};")
         self.lbl_decisions_count.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t['text_secondary']};")
-        for br in (self.overview_browser, self.decisions_browser, self.compare_browser):
-            br.setStyleSheet(
-                f"QTextBrowser#overallRichBrowser {{ background: {t['bg']}; color: {t['text_primary']}; border: none; }}"
-            )
+
         scroll_qss = get_scrollbar_qss(self.theme)
-        for sa in (self.overview_scroll, self.actions_scroll):
+        for sa in (self.overview_scroll, self.actions_scroll, self.decisions_scroll):
             sa.setPalette(get_theme_palette(self.theme))
             sa.setStyleSheet(
                 f"QScrollArea {{ background: {t['bg']}; border: none; }} "

@@ -12,8 +12,8 @@ module.exports = async function handler(req, res) {
 
   const manifest = {
     "product_id": "vox-desktop-win64",
-    "version": "2.13.1",
-    "build_number": 2131,
+    "version": "2.14.0",
+    "build_number": 2140,
     "min_supported_version": "1.0.0",
     "channel": "stable",
     "platform": "win32",
@@ -21,8 +21,8 @@ module.exports = async function handler(req, res) {
     "product_name": "VOX \u2014 Local AI Voice Assistant",
     "release_date": "2026-12-06",
     "installer_url": "https://vox-voice-assistant.vercel.app/api/download/file",
-    "installer_size_bytes": 229584753,
-    "sha256": "49f6333cd606c8ae7e70e40a86c733b0da66d0ba595b2a06b7338960c3001bc3",
+    "installer_size_bytes": 229648160,
+    "sha256": "85f9d8694a08e2f4e74ea51dfb99511164de27fc96cc640c9f9346978e52667a",
     "signature_algorithm": "Ed25519",
     "model_manifest_version": "2.1.0",
     "required_model_changes": [],
@@ -35,6 +35,7 @@ module.exports = async function handler(req, res) {
     "min_os_version": "Windows 10 Build 19041 (64-bit)",
     "mandatory": false,
     "release_notes": [
+      "Customer-Aware Cross-Meeting Intelligence, Participant Disambiguation & Google Material 3 Overall Hub (v2.14.0): Automatically groups recurring calls per customer/account (e.g., Strata, JS Group, La Ligne, Avara) while separating internal multi-account syncs (Acct Mgmt) so commitments, decisions, and pricing never mix across customers; never guesses on duplicate names (e.g., Suzie Lee - Avara vs Suzie Mills - ABC vs Suzie Kelt - Everlane) or ambiguous prompts ('What did we promise them?', 'Prepare me for the next meeting'), asking concise clarifications with 1-click chips and seamless follow-up resolution; rejects gibberish, unrelated world trivia, and unsupported live external actions honestly without fabricating answers; fixes speaker-attributed transcript retrieval ('What did Suzie Mills say?'); adds 8-section evidence-based customer continuity briefings reconciling carry-over commitments, chronological decision changes, and Confirmed Facts vs Suggested Agendas; eliminates false red REVERSED decision badges from single-meeting LLM hallucinations and tightened 1-word compare_meetings conflicts; fixes elided folder dropdowns across VoxFlatComboBox popups; auto-hides the confusing single-meeting left sidebar when switching to Overall Intelligence (opening a clean 2-pane Material 3 Overall Hub side-by-side with the full-height Ask VOX conversational brain); and replaces Speaker 1 / Speaker 2 clutter with real identified participants.",
       "Responsive Auto-Growing Ask VOX Composer & Material 3 Input UX Optimization (v2.13.1): Fixed Ask VOX input bar clipping and hidden first lines during continuous typing without Shift+Enter by eliminating global theme QPlainTextEdit padding/focus-border bleed (fixing the ghost empty-state scrollbar too), wiring documentLayout().documentSizeChanged, post-layout sync, resizeEvent, and exact QTextLayout/blockBoundingRect visual-line metrics so the bar smoothly expands line-by-line up to 7 visible lines while locking vertical scroll to top so line 1 stays 100% visible; added WrapAtWordBoundaryOrAnywhere for long unbroken URLs/SKUs, responsive rail/window resize re-wrapping, zero-dead-zone click-to-focus padding, crisp Material 3 hover/focus border elevation, subtle 4px transparent-track overflow scrolling beyond 7 lines, instant 1-line collapse on submit/clear, and upgraded the collapsed Summary-tab Ask VOX bar to the same auto-growing multiline editor.",
       "2027 Google-Philosophy VOX Brand Logo & Modern Material 3 Sidebar Header (v2.13.0): Replaced the legacy dark-box neon logo everywhere across desktop, titlebar, system tray (idle/listening/processing/recording), Setup Wizard, Windows executable/shortcut icons, and website with a sculpted Google Material Blue -> Gemini Indigo squircle featuring a layered folded acoustic ribbon V and a radiant 4-point Gemini-inspired Voice-AI spark; redesigned the outdated top-left sidebar header with a clean 30x30 brand lockup, bold VOX wordmark, whisper-quiet circular 30x30 Material 3 Moon/Sun theme toggle (replacing the bulky Light pill), a structured Material 3 tonal Search VOX capsule with an elevated right-aligned Ctrl K keycap badge, and smooth full-pill rounded active navigation items.",
       "Floating Bar Upcoming Meeting Dominant Dismiss & Smart Snooze (v2.12.1): Eliminated the 15-minute upcoming meeting re-pop loop where closing/dismissing the floating notification kept popping back up every 60 seconds on calendar sync or at the 5-minute alert; closing/dismissing (X, Dismiss, Join without Notetaker, or 5s auto-dismiss) is now dominant per meeting occurrence—cancelling any active snooze and permanently preventing automatic re-pops for that occurrence (resilient even when ICS sync changes event IDs, without silencing tomorrow's recurring occurrence or the manual Upcoming Meetings popover); added a direct circular Material 3 clock Snooze button right beside Join and X on the floating card (plus synced options in the caret menu: Snooze 5 minutes, Snooze 10 minutes, Remind 2 min before start, Remind at start time, and Dismiss permanently) with exact-time wakeup that stays completely quiet during the snooze window, survives unrelated calls ending, defers politely during active voice dictation, skips cancelled/ended meetings, and consumes the calendar reminder cleanly when clicking Join.",

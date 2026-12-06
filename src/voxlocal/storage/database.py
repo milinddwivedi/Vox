@@ -3625,17 +3625,45 @@ class LocalDatabase:
                     d_params,
                 ).fetchone()[0]
 
-            spk_rows = conn.execute(
+            # Resolve speaker aliases per meeting so real names replace 'Speaker 1' / 'Speaker 2'
+            alias_map_by_mid: Dict[int, Dict[str, str]] = {}
+            try:
+                al_rows = conn.execute(
+                    f"SELECT meeting_id, raw_label, display_name FROM speaker_aliases WHERE {d_where}",
+                    d_params,
+                ).fetchall()
+                for ar in al_rows:
+                    alias_map_by_mid.setdefault(int(ar["meeting_id"]), {})[str(ar["raw_label"] or "").strip()] = str(
+                        ar["display_name"] or ""
+                    ).strip()
+            except Exception:
+                pass
+
+            raw_spk_rows = conn.execute(
                 f"""
-                SELECT speaker, COUNT(DISTINCT meeting_id) AS meeting_count, COUNT(*) AS segment_count
+                SELECT meeting_id, speaker, COUNT(*) AS segment_count
                 FROM transcript_segments
                 WHERE {d_where} AND speaker IS NOT NULL AND TRIM(speaker) != ''
-                GROUP BY speaker
-                ORDER BY meeting_count DESC, segment_count DESC
-                LIMIT 12
+                GROUP BY meeting_id, speaker
                 """,
                 d_params,
             ).fetchall()
+
+            spk_meetings: Dict[str, set[int]] = {}
+            spk_segs: Dict[str, int] = {}
+            for r in raw_spk_rows:
+                mid_i = int(r["meeting_id"])
+                raw_sp = str(r["speaker"] or "").strip()
+                resolved_sp = alias_map_by_mid.get(mid_i, {}).get(raw_sp, raw_sp) or raw_sp
+                spk_meetings.setdefault(resolved_sp, set()).add(mid_i)
+                spk_segs[resolved_sp] = spk_segs.get(resolved_sp, 0) + int(r["segment_count"] or 0)
+
+            top_speakers = [
+                {"speaker": sp, "meeting_count": len(mids), "segment_count": spk_segs.get(sp, 0)}
+                for sp, mids in spk_meetings.items()
+            ]
+            top_speakers.sort(key=lambda x: (-x["meeting_count"], -x["segment_count"], x["speaker"].lower()))
+            top_speakers = top_speakers[:12]
 
             recurring = [
                 {"topic": k, "count": len(mids), "meeting_ids": mids}
@@ -3644,7 +3672,6 @@ class LocalDatabase:
             recurring.sort(key=lambda x: (-x["count"], x["topic"].lower()))
 
             platforms = [{"platform": k, "count": v} for k, v in sorted(plat_counts.items(), key=lambda kv: -kv[1])]
-            top_speakers = [dict(r) for r in spk_rows]
             return {
                 "total_meetings": total_meetings,
                 "completed_meetings": completed_meetings,

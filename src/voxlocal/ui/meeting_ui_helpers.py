@@ -849,13 +849,28 @@ class VoxFlatComboBox(QComboBox):
         w = max(sh.width(), cur_w, self.minimumWidth(), 86)
         return QSize(min(w, 420), self.height())
 
+    def showPopup(self) -> None:
+        # Ensure dropdown popup expands to fit the widest item label cleanly (zero '...& Design' elision!)
+        view = self.view()
+        if view is not None:
+            fm = QFontMetrics(get_ui_font(12, 500))
+            max_w = 0
+            for idx in range(self.count()):
+                txt = self.itemText(idx) or ""
+                max_w = max(max_w, fm.horizontalAdvance(txt))
+            target_w = min(440, max(self.width(), max_w + 42))
+            view.setMinimumWidth(target_w)
+            view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        super().showPopup()
+
     def set_theme(self, theme: str) -> None:
         self._theme = (theme or "light").lower()
         t = get_theme_tokens(self._theme)
         self.setStyleSheet(
             f"QComboBox QAbstractItemView {{ background-color: {t['surface']}; color: {t['text_primary']}; "
-            f"border: 1px solid {t['border']}; border-radius: 8px; padding: 4px; outline: none; "
-            f"selection-background-color: {t['accent_dawn']}; selection-color: {t['accent_dawn_text']}; }}"
+            f"border: 1px solid {t['border']}; border-radius: 10px; padding: 4px; outline: none; "
+            f"selection-background-color: {t['accent_dawn']}; selection-color: {t['accent_dawn_text']}; }} "
+            f"QComboBox QAbstractItemView::item {{ min-height: 28px; padding: 4px 10px; border-radius: 6px; }}"
         )
         self.update()
 

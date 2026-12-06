@@ -527,7 +527,7 @@ class VoxAssistantMessageWidget(QFrame):
         if citations is not None:
             self.message.citations = list(citations)
         if suggestions is not None:
-            self.message.suggestions = [str(s).strip() for s in suggestions if str(s).strip()][:3]
+            self.message.suggestions = [str(s).strip() for s in suggestions if str(s).strip()][:4]
         self.message.state = state
         self.message.error_message = str(error_message or "")
         self.sync_from_message()

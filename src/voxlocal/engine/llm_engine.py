@@ -1120,10 +1120,13 @@ class LocalLLMEngine:
             "from the meeting and clearly distinguish recommendations from what was explicitly decided.\n"
             "4. CRITICAL SPEAKER ATTRIBUTION: Transcript lines are tagged `[MM:SS|ExactSpeaker]`. Attribute statements strictly to the "
             "ExactSpeaker tag on that line. Never merge two different speakers or pretend a generic `Speaker N` label is a named person.\n"
-            "5. NEVER EXPOSE DATABASE IDs: NEVER write internal IDs like 'Meeting #300', '#299', or 'ID 295'. Always refer to meetings "
+            "5. STRICT CUSTOMER BOUNDARIES & EVOLUTION: Never mix statements, decisions, or commitments from one customer into another. "
+            "When tracking a customer across multiple meetings, explicitly highlight how decisions evolved or conflicted over time "
+            "(e.g. 'Earlier on Dec 1..., later updated on Dec 3...'). Separate **Confirmed Facts** from **Suggested Next Steps** and **Missing / Incomplete Information**.\n"
+            "6. NEVER EXPOSE DATABASE IDs: NEVER write internal IDs like 'Meeting #300', '#299', or 'ID 295'. Always refer to meetings "
             "by their human title and readable date (e.g., 'Strata - WFX Meeting (Dec 3)').\n"
-            "6. HONESTY WHEN ABSENT: If a specific person, client, number, or topic truly was NOT discussed in the meeting context, "
-            "say so plainly and warmly without fabricating anything, and briefly offer relevant context if helpful."
+            "7. HONESTY WHEN ABSENT, AMBIGUOUS, OR INCOMPLETE: If a specific person, client, number, or topic truly was NOT discussed in the meeting context, "
+            "or if the transcript is incomplete/ambiguous or multiple different people share a name, explicitly state the limitation or ask for clarification without fabricating anything."
         )
 
         # Build native multi-turn conversation history messages (up to 6 prior turns, generous length for real ChatGPT flow!)
@@ -1436,7 +1439,11 @@ class LocalLLMEngine:
                     )
                     d["status"] = stat if stat in valid_dec_statuses else "confirmed"
                     evo = str(d.get("evolution_relationship") or "new").strip().lower()
-                    d["evolution_relationship"] = evo if evo in ("new", "repeated", "superseded", "reversed") else "new"
+                    if evo not in ("new", "repeated", "superseded", "reversed"):
+                        evo = "new"
+                    if evo in ("superseded", "reversed") and d.get("supersedes_id") is None and d.get("status") != "rejected":
+                        evo = "new"
+                    d["evolution_relationship"] = evo
                     cleaned_decisions.append(d)
             data["decisions"] = cleaned_decisions
 
