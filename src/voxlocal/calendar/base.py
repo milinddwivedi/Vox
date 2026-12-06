@@ -517,3 +517,77 @@ class BaseCalendarProvider(ABC):
         except Exception:
             pass
         return "unknown"
+
+
+def _coerce_utc_datetime(val: Any) -> Optional[datetime]:
+    """Safely coerce a datetime or ISO-8601 string into an aware UTC datetime."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        if val.tzinfo is None:
+            return val.replace(tzinfo=timezone.utc)
+        return val.astimezone(timezone.utc)
+    if isinstance(val, str) and val.strip():
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            return None
+    return None
+
+
+def calendar_meeting_start_utc(meeting: Any) -> Optional[datetime]:
+    if meeting is None:
+        return None
+    raw = meeting.get("start_time") if isinstance(meeting, dict) else getattr(meeting, "start_time", None)
+    return _coerce_utc_datetime(raw)
+
+
+def calendar_meeting_end_utc(meeting: Any) -> Optional[datetime]:
+    if meeting is None:
+        return None
+    raw = meeting.get("end_time") if isinstance(meeting, dict) else getattr(meeting, "end_time", None)
+    return _coerce_utc_datetime(raw)
+
+
+def build_calendar_reminder_keys(meeting: Any) -> List[str]:
+    """
+    Build occurrence-unique, sync-resilient suppression keys for a calendar meeting.
+
+    - Binds recurring events strictly to THIS occurrence's UTC start minute so dismissing
+      today's standup never silences tomorrow's occurrence, while surviving 60s ICS syncs
+      and multi-provider ID changes cleanly.
+    """
+    if meeting is None:
+        return []
+    if isinstance(meeting, dict):
+        cid = str(meeting.get("id") or "").strip()
+        uid = str(meeting.get("ical_uid") or "").strip()
+        title = str(meeting.get("title") or "").strip()
+    else:
+        cid = str(getattr(meeting, "id", "") or "").strip()
+        uid = str(getattr(meeting, "ical_uid", "") or "").strip()
+        title = str(getattr(meeting, "title", "") or "").strip()
+
+    st_utc = calendar_meeting_start_utc(meeting)
+    start_min: Optional[int] = int(st_utc.timestamp() // 60) if st_utc is not None else None
+    norm_title = " ".join(title.lower().split())
+
+    keys: List[str] = []
+    if start_min is not None:
+        if cid:
+            keys.append(f"cal_occ:{cid}:{start_min}")
+        if uid:
+            keys.append(f"cal_uid:{uid}:{start_min}")
+        if norm_title:
+            keys.append(f"cal_slot:{norm_title}:{start_min}")
+    elif cid:
+        keys.append(f"cal:{cid}")
+    elif norm_title:
+        keys.append(f"cal_title:{norm_title}")
+    return keys

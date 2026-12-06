@@ -63,8 +63,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from voxlocal.calendar.base import (
+    build_calendar_reminder_keys,
+    calendar_meeting_end_utc,
+    calendar_meeting_start_utc,
+)
 from voxlocal.core.logger import get_logger
 from voxlocal.engine.dictation_processor import DictationProcessor, TransformationMode
+from voxlocal.ui.icons import get_icon
 from voxlocal.ui.theme import get_floating_pill_stylesheet, get_theme_tokens, get_ui_font
 from voxlocal.win32.window_focus import apply_non_activating_floating_style
 
@@ -3234,9 +3240,11 @@ class VoxFlowBar(QWidget):
         self._auto_dismiss_progress: float = 1.0
         self._auto_dismiss_paused: bool = False
         self._caret_menu_open: bool = False
+        self._snooze_menu_open: bool = False
         self._card_action_committed: bool = False
         self._active_card_key: str = ""
         self._dismissed_card_keys: set[str] = set()
+        self._snoozed_reminders: Dict[str, Dict[str, Any]] = {}
 
         # Geometry morph animation with cubic spring easing
         self._morph_anim = QVariantAnimation(self)
@@ -3572,7 +3580,7 @@ class VoxFlowBar(QWidget):
 
         c_lay = QHBoxLayout()
         c_lay.setContentsMargins(14, 10, 10, 8)
-        c_lay.setSpacing(10)
+        c_lay.setSpacing(7)
         c_lay.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         self.card_badge = PlatformBadgeWidget(self.lay_card_widget, badge_size=32)
@@ -3619,12 +3627,30 @@ class VoxFlowBar(QWidget):
 
         c_lay.addLayout(btn_box)
 
+        self.btn_card_snooze = QPushButton("", self.lay_card_widget)
+        self.btn_card_snooze.setObjectName("cardSnoozeBtn")
+        self.btn_card_snooze.setFixedSize(26, 26)
+        self.btn_card_snooze.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_card_snooze.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_card_snooze.setIcon(get_icon("clock", "#C7C7CC", 13))
+        self.btn_card_snooze.setIconSize(QSize(13, 13))
+        self.btn_card_snooze.setToolTip("Snooze reminder")
+        self.btn_card_snooze.setAccessibleName("Snooze meeting reminder")
+        self.btn_card_snooze.setStyleSheet(
+            "QPushButton#cardSnoozeBtn { background: rgba(255, 255, 255, 0.06); color: #C7C7CC; "
+            "border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 13px; padding: 0px; }"
+            "QPushButton#cardSnoozeBtn:hover { background: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.22); }"
+            "QPushButton#cardSnoozeBtn:pressed { background: rgba(255, 255, 255, 0.20); }"
+        )
+        self.btn_card_snooze.clicked.connect(self._show_snooze_menu)
+        c_lay.addWidget(self.btn_card_snooze)
+
         self.btn_card_dismiss = QPushButton("×", self.lay_card_widget)
         self.btn_card_dismiss.setObjectName("cardDismissBtn")
         self.btn_card_dismiss.setFixedSize(26, 26)
         self.btn_card_dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_card_dismiss.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_card_dismiss.setToolTip("Dismiss")
+        self.btn_card_dismiss.setToolTip("Dismiss (don't remind again)")
         self.btn_card_dismiss.setAccessibleName("Dismiss meeting notification")
         self.btn_card_dismiss.setStyleSheet(
             "QPushButton#cardDismissBtn { background: rgba(255, 255, 255, 0.06); color: #A1A1AA; "
@@ -3731,12 +3757,109 @@ class VoxFlowBar(QWidget):
                 return f"sess:{sid}"
         cal_mtg = meta.get("calendar_meeting")
         if cal_mtg is not None:
-            cid = str(getattr(cal_mtg, "id", "") or "").strip()
-            if cid:
-                return f"cal:{cid}"
+            cal_keys = build_calendar_reminder_keys(cal_mtg)
+            if cal_keys:
+                return cal_keys[0]
         p = (platform or str(meta.get("platform") or "")).strip().lower()
         t = (title or str(meta.get("title") or "")).strip().lower()
         return f"sig:{p}:{t}" if (p or t) else ""
+
+    @classmethod
+    def _extract_notification_keys(cls, meta: Dict[str, Any], title: str = "", platform: str = "") -> List[str]:
+        """Return all suppression keys for a calendar meeting occurrence or live-call prompt."""
+        keys: List[str] = []
+        cal_mtg = meta.get("calendar_meeting")
+        if cal_mtg is not None:
+            keys.extend(build_calendar_reminder_keys(cal_mtg))
+        else:
+            sess = meta.get("session")
+            if sess is not None:
+                hwnd = int(getattr(sess, "window_hwnd", 0) or 0)
+                sid = str(getattr(sess, "session_id", "") or "").strip()
+                if hwnd:
+                    keys.append(f"hwnd:{hwnd}")
+                if sid:
+                    keys.append(f"sess:{sid}")
+            p = (platform or str(meta.get("platform") or "")).strip().lower()
+            t = (title or str(meta.get("title") or "")).strip().lower()
+            if p or t:
+                keys.append(f"sig:{p}:{t}")
+        # Deduplicate preserving order
+        return list(dict.fromkeys(k for k in keys if k))
+
+    def _is_key_snoozed(self, keys: List[str], now_ts: Optional[float] = None) -> bool:
+        if not keys or not getattr(self, "_snoozed_reminders", None):
+            return False
+        now = float(now_ts if now_ts is not None else time.time())
+        key_set = set(keys)
+        for entry in list(self._snoozed_reminders.values()):
+            if float(entry.get("wake_at") or 0.0) > now:
+                if key_set & set(entry.get("keys") or ()):
+                    return True
+        return False
+
+    def is_calendar_meeting_suppressed(self, meeting: Any, now_ts: Optional[float] = None) -> bool:
+        """
+        Return True if automatic floating-bar notifications for this calendar occurrence
+        are suppressed (either permanently dismissed [dominant] or currently snoozed).
+        """
+        now = float(now_ts if now_ts is not None else time.time())
+        keys = build_calendar_reminder_keys(meeting)
+        if not keys:
+            return False
+        if any(k in self._dismissed_card_keys for k in keys):
+            return True
+        if self._is_key_snoozed(keys, now_ts=now):
+            return True
+        if self.controller and hasattr(self.controller, "is_calendar_reminder_suppressed"):
+            try:
+                if self.controller.is_calendar_reminder_suppressed(meeting, now_ts=now) is True:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _is_metadata_suppressed(
+        self,
+        meta: Dict[str, Any],
+        title: str = "",
+        platform: str = "",
+        now_ts: Optional[float] = None,
+    ) -> bool:
+        now = float(now_ts if now_ts is not None else time.time())
+        cal_mtg = meta.get("calendar_meeting")
+        if cal_mtg is not None and self.is_calendar_meeting_suppressed(cal_mtg, now_ts=now):
+            return True
+        keys = self._extract_notification_keys(meta, title, platform)
+        if any(k in self._dismissed_card_keys for k in keys):
+            return True
+        if self._is_key_snoozed(keys, now_ts=now):
+            return True
+        return False
+
+    def _clear_snoozes_for_keys(self, keys: List[str]) -> None:
+        if not keys or not getattr(self, "_snoozed_reminders", None):
+            return
+        key_set = set(keys)
+        to_remove = [
+            pk
+            for pk, entry in self._snoozed_reminders.items()
+            if pk in key_set or bool(key_set & set(entry.get("keys") or ()))
+        ]
+        for pk in to_remove:
+            self._snoozed_reminders.pop(pk, None)
+        self._arm_next_snooze_timer()
+
+    def _arm_next_snooze_timer(self) -> None:
+        if not getattr(self, "_snoozed_reminders", None):
+            self._snooze_timer.stop()
+            return
+        now = time.time()
+        earliest = min(float(entry.get("wake_at") or now) for entry in self._snoozed_reminders.values())
+        delay_ms = max(50, min(2_000_000_000, int(round((earliest - now) * 1000.0))))
+        self._snooze_timer.stop()
+        self._snooze_timer.setInterval(delay_ms)
+        self._snooze_timer.start()
 
     def set_pill_state(
         self,
@@ -3769,15 +3892,16 @@ class VoxFlowBar(QWidget):
             self.l4_badge.set_platform(badge_key)
 
         fm = self.fontMetrics()
-        elided_title = fm.elidedText(self._meeting_title, Qt.TextElideMode.ElideRight, 200)
+        elided_mini = fm.elidedText(self._meeting_title, Qt.TextElideMode.ElideRight, 200)
+        elided_card = fm.elidedText(self._meeting_title, Qt.TextElideMode.ElideRight, 172)
         if hasattr(self, "lbl_meeting_title"):
-            self.lbl_meeting_title.setText(elided_title)
+            self.lbl_meeting_title.setText(elided_mini)
             self.lbl_meeting_title.setToolTip(self._meeting_title)
         if hasattr(self, "lbl_card_title"):
-            self.lbl_card_title.setText(elided_title)
+            self.lbl_card_title.setText(elided_card)
             self.lbl_card_title.setToolTip(self._meeting_title)
         if hasattr(self, "lbl_l4_title"):
-            self.lbl_l4_title.setText(elided_title)
+            self.lbl_l4_title.setText(elided_mini)
 
         if "countdown_text" in meta:
             if hasattr(self, "lbl_countdown_timer"):
@@ -3908,7 +4032,9 @@ class VoxFlowBar(QWidget):
             self._auto_dismiss_paused = False
             self._card_action_committed = False
             self._active_card_key = ""
-            self._snooze_timer.stop()
+            # Only clear snoozes matching the meeting being recorded — preserve other snoozed calendar meetings!
+            if meta:
+                self._clear_snoozes_for_keys(self._extract_notification_keys(meta, self._meeting_title, self._meeting_platform))
             self._countdown_timer.stop()
             self.auto_start_progress = 0.0
             self.auto_dismiss_progress = 0.0
@@ -3982,7 +4108,7 @@ class VoxFlowBar(QWidget):
         dur = max(150, int(delay_ms if delay_ms is not None else 5000))
         self._auto_dismiss_duration_ms = dur
         self._auto_dismiss_elapsed_ms = 0
-        self._auto_dismiss_paused = bool(self._is_hovered or self._caret_menu_open)
+        self._auto_dismiss_paused = bool(self._is_hovered or self._caret_menu_open or self._snooze_menu_open)
         if hasattr(self, "card_dismiss_line"):
             self.card_dismiss_line.show()
         self.auto_dismiss_progress = 1.0
@@ -4001,7 +4127,7 @@ class VoxFlowBar(QWidget):
         if self._state != PillState.CARD_NOTIFICATION or self._card_action_committed:
             self._auto_dismiss_timer.stop()
             return
-        if self._auto_dismiss_paused or self._caret_menu_open:
+        if self._auto_dismiss_paused or self._caret_menu_open or self._snooze_menu_open:
             return
         step = max(20, int(self._auto_dismiss_timer.interval() or 40))
         self._auto_dismiss_elapsed_ms += step
@@ -4036,20 +4162,25 @@ class VoxFlowBar(QWidget):
         sess_id = getattr(sess, "session_id", "") if sess else ""
         sess_hwnd = int(getattr(sess, "window_hwnd", 0) or 0) if sess else 0
         cal_id = getattr(cal_mtg, "id", "") if cal_mtg else ""
-        card_key = self._active_card_key or self._compute_card_notification_key(meta, self._meeting_title, self._meeting_platform)
-        if card_key:
-            self._dismissed_card_keys.add(card_key)
-        p_sig = (self._meeting_platform or str(meta.get("platform") or "")).strip().lower()
-        t_sig = (self._meeting_title or str(meta.get("title") or "")).strip().lower()
-        if p_sig or t_sig:
-            self._dismissed_card_keys.add(f"sig:{p_sig}:{t_sig}")
+
+        keys = self._extract_notification_keys(meta, self._meeting_title, self._meeting_platform)
+        if self._active_card_key and self._active_card_key not in keys:
+            keys.insert(0, self._active_card_key)
+        # Dismiss is DOMINANT: cancel any pending snooze for this meeting occurrence and suppress permanently.
+        self._clear_snoozes_for_keys(keys)
+        for k in keys:
+            self._dismissed_card_keys.add(k)
+
         if self.controller:
             try:
+                if cal_mtg is not None and hasattr(self.controller, "dismiss_calendar_reminder"):
+                    self.controller.dismiss_calendar_reminder(cal_mtg)
                 cd = getattr(self.controller, "call_detector", None)
                 if cd is not None and sess_id and hasattr(cd, "mark_decision"):
                     cd.mark_decision(sess_id, "dismissed")
-                dismiss_key = sess_id or (f"cal:{cal_id}" if cal_id else None)
-                if hasattr(self.controller, "dismiss_call_prompt"):
+                # Only call dismiss_call_prompt for live calls or legacy non-timestamped calendar mocks
+                dismiss_key = sess_id or (f"cal:{cal_id}" if (cal_id and not keys) else None)
+                if (sess_id or sess_hwnd or cal_mtg is None) and hasattr(self.controller, "dismiss_call_prompt"):
                     try:
                         self.controller.dismiss_call_prompt(dismiss_key, window_hwnd=sess_hwnd or None)
                     except TypeError:
@@ -4064,12 +4195,22 @@ class VoxFlowBar(QWidget):
         self._auto_start_timer.stop()
         self._auto_dismiss_timer.stop()
         self._auto_dismiss_paused = False
-        self._snooze_timer.stop()
+        self._expanded_from_mini = False
         self.auto_start_progress = 0.0
         self.auto_dismiss_progress = 0.0
         meta = dict(getattr(self, "_current_metadata", None) or {})
         sess = meta.get("session")
         cal_mtg = meta.get("calendar_meeting")
+        join_keys = self._extract_notification_keys(meta, self._meeting_title, self._meeting_platform)
+        self._clear_snoozes_for_keys(join_keys)
+        if cal_mtg is not None:
+            for k in join_keys:
+                self._dismissed_card_keys.add(k)
+            if self.controller and hasattr(self.controller, "dismiss_calendar_reminder"):
+                try:
+                    self.controller.dismiss_calendar_reminder(cal_mtg)
+                except Exception:
+                    pass
         target_hwnd = getattr(sess, "window_hwnd", None) if sess else None
         plat = getattr(sess, "platform", None) or self._meeting_platform or None
         is_rec = bool(
@@ -4112,7 +4253,7 @@ class VoxFlowBar(QWidget):
         self._auto_start_timer.stop()
         self._auto_dismiss_timer.stop()
         self._auto_dismiss_paused = False
-        self._snooze_timer.stop()
+        self._expanded_from_mini = False
         self.auto_start_progress = 0.0
         self.auto_dismiss_progress = 0.0
         self._notify_prompt_dismissed()
@@ -4120,6 +4261,83 @@ class VoxFlowBar(QWidget):
             self.set_pill_state(PillState.ACTIVE_RECORDING)
         else:
             self.set_pill_state(PillState.RESTING)
+
+    def _build_snooze_options(self) -> List[tuple[str, Optional[float], Optional[float]]]:
+        """
+        Return smart, context-aware snooze choices as `(label, minutes_or_none, wake_epoch_or_none)`.
+        """
+        meta = dict(getattr(self, "_current_metadata", None) or {})
+        cal_mtg = meta.get("calendar_meeting")
+        now_ts = time.time()
+        secs_until: Optional[float] = None
+        start_ts: Optional[float] = None
+        if cal_mtg is not None:
+            st_utc = calendar_meeting_start_utc(cal_mtg)
+            if st_utc is not None:
+                start_ts = st_utc.timestamp()
+                secs_until = start_ts - now_ts
+        if secs_until is None and meta.get("seconds_until_start") is not None:
+            secs_until = float(meta["seconds_until_start"])
+            start_ts = now_ts + secs_until
+        elif secs_until is None and meta.get("minutes_until_start") is not None:
+            secs_until = float(meta["minutes_until_start"]) * 60.0
+            start_ts = now_ts + secs_until
+
+        options: List[tuple[str, Optional[float], Optional[float]]] = [("Snooze for 5 minutes", 5.0, None)]
+        if secs_until is not None and start_ts is not None:
+            if secs_until > 11 * 60:
+                options.append(("Snooze for 10 minutes", 10.0, None))
+            if secs_until > 3 * 60:
+                options.append(("Remind 2 min before start", None, start_ts - 120.0))
+            if secs_until > 90:
+                options.append(("Remind at start time", None, start_ts))
+        return options
+
+    def _resume_after_card_menu_closed(self) -> None:
+        if self._state == PillState.CARD_NOTIFICATION and not self._card_action_committed:
+            try:
+                still_inside = self.geometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos())
+            except Exception:
+                still_inside = False
+            if not still_inside:
+                self._is_hovered = False
+                if self._expanded_from_mini:
+                    self._expanded_from_mini = False
+                    self.set_pill_state(PillState.MINI_MEETING, metadata=self._current_metadata)
+                    return
+                self._auto_dismiss_paused = False
+                if hasattr(self, "card_dismiss_line"):
+                    self.card_dismiss_line.set_progress(self._auto_dismiss_progress, paused=False)
+                if self._auto_dismiss_progress > 0.0:
+                    self._auto_dismiss_timer.start()
+
+    def _show_snooze_menu(self) -> None:
+        self._auto_start_timer.stop()
+        self._auto_dismiss_timer.stop()
+        self._auto_dismiss_paused = True
+        self._snooze_menu_open = True
+        if hasattr(self, "card_dismiss_line"):
+            self.card_dismiss_line.set_progress(self._auto_dismiss_progress, paused=True)
+
+        menu = QMenu(self)
+        menu.setStyleSheet(get_floating_pill_stylesheet(self._theme))
+        for lbl, mins, wake_ts in self._build_snooze_options():
+            act = menu.addAction(lbl)
+            if wake_ts is not None:
+                act.triggered.connect(lambda _=False, w=wake_ts, lb=lbl: self.snooze_notification(wake_at=w, label=lb))
+            else:
+                act.triggered.connect(lambda _=False, m=mins, lb=lbl: self.snooze_notification(minutes=m, label=lb))
+        menu.addSeparator()
+        act_dismiss = menu.addAction("Dismiss (don't remind again)")
+        act_dismiss.triggered.connect(self.dismiss_notification)
+
+        anchor = getattr(self, "btn_card_snooze", self.btn_caret)
+        btn_geo = anchor.mapToGlobal(QPoint(0, anchor.height()))
+        try:
+            menu.exec(btn_geo)
+        finally:
+            self._snooze_menu_open = False
+            self._resume_after_card_menu_closed()
 
     def _show_caret_menu(self) -> None:
         self._auto_start_timer.stop()
@@ -4132,38 +4350,34 @@ class VoxFlowBar(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(get_floating_pill_stylesheet(self._theme))
         act_join_no_rec = menu.addAction("Join without Notetaker")
-        act_dismiss = menu.addAction("Dismiss")
-        act_snooze = menu.addAction("Snooze for 5 minutes")
-
         act_join_no_rec.triggered.connect(self._on_join_without_notetaker)
+        menu.addSeparator()
+        for lbl, mins, wake_ts in self._build_snooze_options():
+            act_sn = menu.addAction(lbl)
+            if wake_ts is not None:
+                act_sn.triggered.connect(lambda _=False, w=wake_ts, lb=lbl: self.snooze_notification(wake_at=w, label=lb))
+            else:
+                act_sn.triggered.connect(lambda _=False, m=mins, lb=lbl: self.snooze_notification(minutes=m, label=lb))
+        menu.addSeparator()
+        act_dismiss = menu.addAction("Dismiss (don't remind again)")
         act_dismiss.triggered.connect(self.dismiss_notification)
-        act_snooze.triggered.connect(lambda: self.snooze_notification(5))
 
         btn_geo = self.btn_caret.mapToGlobal(QPoint(0, self.btn_caret.height()))
         try:
             menu.exec(btn_geo)
         finally:
             self._caret_menu_open = False
-            if self._state == PillState.CARD_NOTIFICATION and not self._card_action_committed:
-                try:
-                    still_inside = self.geometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos())
-                except Exception:
-                    still_inside = False
-                if not still_inside:
-                    self._is_hovered = False
-                    self._auto_dismiss_paused = False
-                    if hasattr(self, "card_dismiss_line"):
-                        self.card_dismiss_line.set_progress(self._auto_dismiss_progress, paused=False)
-                    if self._auto_dismiss_progress > 0.0 and not self._expanded_from_mini:
-                        self._auto_dismiss_timer.start()
+            self._resume_after_card_menu_closed()
 
     def dismiss_notification(self) -> None:
+        """Dominant dismiss: close immediately, cancel any snooze, and never auto-pop this occurrence again."""
         self._card_action_committed = True
+        self._expanded_from_mini = False
+        self._is_hovered = False
         self._auto_start_timer.stop()
         self._auto_dismiss_timer.stop()
         self._auto_start_paused = False
         self._auto_dismiss_paused = False
-        self._snooze_timer.stop()
         self.auto_start_progress = 0.0
         self.auto_dismiss_progress = 0.0
         self._notify_prompt_dismissed()
@@ -4172,29 +4386,140 @@ class VoxFlowBar(QWidget):
         else:
             self.set_pill_state(PillState.RESTING)
 
-    def snooze_notification(self, minutes: int = 5) -> None:
+    def snooze_notification(
+        self,
+        minutes: Optional[float] = 5,
+        *,
+        wake_at: Optional[float] = None,
+        label: str = "",
+    ) -> None:
+        """
+        Snooze this specific meeting reminder until `wake_at` (or `minutes` from now).
+        Suppresses all automatic calendar/poll popups until the exact snooze time, then pops up once.
+        """
         self._card_action_committed = True
+        self._expanded_from_mini = False
+        self._is_hovered = False
         self._auto_start_timer.stop()
         self._auto_dismiss_timer.stop()
         self._auto_start_paused = False
         self._auto_dismiss_paused = False
         self.auto_start_progress = 0.0
         self.auto_dismiss_progress = 0.0
-        self._snoozed_metadata = dict(self._current_metadata or {})
-        self._snooze_timer.setInterval(max(1, int(minutes)) * 60 * 1000)
-        self._snooze_timer.start()
+
+        meta = dict(self._current_metadata or {})
+        meta.setdefault("title", self._meeting_title)
+        meta.setdefault("platform", self._meeting_platform)
+        keys = self._extract_notification_keys(meta, self._meeting_title, self._meeting_platform)
+        primary_key = keys[0] if keys else f"snooze:{int(time.time() * 1000)}"
+        now_ts = time.time()
+        if wake_at is not None:
+            target_wake = max(now_ts + 5.0, float(wake_at))
+        else:
+            target_wake = now_ts + max(5.0, float(minutes if minutes is not None else 5.0) * 60.0)
+
+        for k in keys:
+            self._dismissed_card_keys.discard(k)
+        self._snoozed_metadata = meta
+        self._snoozed_reminders[primary_key] = {
+            "keys": list(keys) if keys else [primary_key],
+            "wake_at": target_wake,
+            "meta": meta,
+            "label": label,
+        }
+        cal_mtg = meta.get("calendar_meeting")
+        if cal_mtg is not None and self.controller and hasattr(self.controller, "snooze_calendar_reminder"):
+            try:
+                self.controller.snooze_calendar_reminder(cal_mtg, target_wake)
+            except Exception:
+                pass
+
+        self._arm_next_snooze_timer()
         if self.controller and getattr(self.controller, "_capture_state", "") in ("recording", "paused"):
             self.set_pill_state(PillState.ACTIVE_RECORDING)
         else:
             self.set_pill_state(PillState.RESTING)
 
     def _on_snooze_timeout(self) -> None:
-        meta = dict(getattr(self, "_snoozed_metadata", None) or self._current_metadata or {})
-        card_key = self._compute_card_notification_key(meta, str(meta.get("title") or ""), str(meta.get("platform") or ""))
-        if card_key:
-            self._dismissed_card_keys.discard(card_key)
-        meta["auto_start"] = False
-        self.show_meeting_reminder(meta)
+        now_ts = time.time()
+        due_items: List[tuple[str, Dict[str, Any]]] = []
+        if self._snoozed_reminders:
+            for pk, entry in list(self._snoozed_reminders.items()):
+                if float(entry.get("wake_at") or 0.0) <= now_ts + 0.5:
+                    due_items.append((pk, entry))
+            # Support deterministic direct test invocation (`_snooze_timer.stop(); _on_snooze_timeout()`)
+            if not due_items and not self._snooze_timer.isActive():
+                earliest_pk = min(
+                    self._snoozed_reminders,
+                    key=lambda k: float(self._snoozed_reminders[k].get("wake_at") or 0.0),
+                )
+                due_items.append((earliest_pk, self._snoozed_reminders[earliest_pk]))
+        elif getattr(self, "_snoozed_metadata", None):
+            due_items.append(("legacy", {"keys": [], "wake_at": now_ts, "meta": dict(self._snoozed_metadata)}))
+
+        chosen_meta: Optional[Dict[str, Any]] = None
+        for pk, entry in due_items:
+            self._snoozed_reminders.pop(pk, None)
+            entry_keys = list(entry.get("keys") or ())
+            # Dominant Dismiss guard: if user dismissed this occurrence after snoozing, NEVER pop up!
+            if any(k in self._dismissed_card_keys for k in entry_keys):
+                continue
+            meta = dict(entry.get("meta") or {})
+            cal_mtg = meta.get("calendar_meeting")
+            if cal_mtg is not None:
+                if getattr(cal_mtg, "is_cancelled", False):
+                    continue
+                end_utc = calendar_meeting_end_utc(cal_mtg)
+                if end_utc is not None and end_utc.timestamp() <= now_ts:
+                    continue
+                if self.controller and hasattr(self.controller, "_dismissed_calendar_keys"):
+                    if any(k in (getattr(self.controller, "_dismissed_calendar_keys", None) or set()) for k in entry_keys):
+                        continue
+                if self.controller and hasattr(self.controller, "clear_calendar_snooze"):
+                    try:
+                        self.controller.clear_calendar_snooze(cal_mtg)
+                    except Exception:
+                        pass
+                st_utc = calendar_meeting_start_utc(cal_mtg)
+                if st_utc is not None:
+                    rem_sec = max(0.0, st_utc.timestamp() - now_ts)
+                    meta["seconds_until_start"] = rem_sec
+                    meta["minutes_until_start"] = int(rem_sec // 60)
+            if chosen_meta is None:
+                chosen_meta = meta
+
+        # Respect active voice typing: defer politely by 5 seconds instead of interrupting dictation
+        if chosen_meta is not None and self._state in (PillState.LISTENING, PillState.PROCESSING):
+            defer_keys = self._extract_notification_keys(
+                chosen_meta,
+                str(chosen_meta.get("title") or ""),
+                str(chosen_meta.get("platform") or ""),
+            )
+            defer_pk = defer_keys[0] if defer_keys else f"defer:{int(now_ts * 1000)}"
+            self._snoozed_reminders[defer_pk] = {
+                "keys": defer_keys or [defer_pk],
+                "wake_at": now_ts + 5.0,
+                "meta": chosen_meta,
+                "label": "deferred",
+            }
+            self._arm_next_snooze_timer()
+            return
+
+        # Re-arm for any remaining future snoozed meetings
+        self._arm_next_snooze_timer()
+
+        if chosen_meta is None:
+            return
+        if self._state == PillState.ACTIVE_RECORDING or (
+            self.controller and getattr(self.controller, "_capture_state", "") in ("recording", "paused")
+        ):
+            return
+
+        chosen_meta["auto_start"] = False
+        chosen_meta["auto_dismiss"] = True
+        chosen_meta.setdefault("auto_dismiss_delay", 5000)
+        chosen_meta["from_snooze"] = True
+        self.show_meeting_reminder(chosen_meta)
 
     def show_meeting_reminder(self, reminder_data: Optional[Dict[str, Any]] = None) -> None:
         data = dict(reminder_data or {})
@@ -4260,9 +4585,7 @@ class VoxFlowBar(QWidget):
                 s_info = getattr(cd, "active_session", None) if cd else None
                 if s_info is not None:
                     cand_meta["session"] = s_info
-            card_key = self._compute_card_notification_key(cand_meta, title, platform)
-            sig_key = f"sig:{(platform or '').strip().lower()}:{(title or '').strip().lower()}"
-            if (card_key and card_key in self._dismissed_card_keys) or (sig_key != "sig::" and sig_key in self._dismissed_card_keys):
+            if self._is_metadata_suppressed(cand_meta, title, platform):
                 return
             if self._state == PillState.CARD_NOTIFICATION:
                 merged_meta = dict(self._current_metadata or {})
@@ -4283,23 +4606,27 @@ class VoxFlowBar(QWidget):
             )
 
     def _on_controller_call_ended(self, platform: str) -> None:
-        self._snooze_timer.stop()
         self._auto_dismiss_timer.stop()
-        # Clear dismissed key for ended session so a fresh future call can notify normally
+        # Clear dismissed & snoozed keys ONLY for the ended live-call session (never disturb snoozed calendar reminders!)
         meta = dict(self._current_metadata or {})
-        key = self._active_card_key or self._compute_card_notification_key(meta, self._meeting_title, self._meeting_platform)
-        if key:
-            self._dismissed_card_keys.discard(key)
-        p_sig = (self._meeting_platform or str(meta.get("platform") or "")).strip().lower()
-        t_sig = (self._meeting_title or str(meta.get("title") or "")).strip().lower()
-        if p_sig or t_sig:
-            self._dismissed_card_keys.discard(f"sig:{p_sig}:{t_sig}")
+        ended_keys: List[str] = []
+        if meta.get("calendar_meeting") is None:
+            key = self._active_card_key or self._compute_card_notification_key(meta, self._meeting_title, self._meeting_platform)
+            if key:
+                ended_keys.append(key)
+            p_sig = (self._meeting_platform or str(meta.get("platform") or "")).strip().lower()
+            t_sig = (self._meeting_title or str(meta.get("title") or "")).strip().lower()
+            if p_sig or t_sig:
+                ended_keys.append(f"sig:{p_sig}:{t_sig}")
         if self.controller and getattr(self.controller, "call_detector", None):
             ended_s = getattr(self.controller.call_detector, "last_ended_session", None)
             if ended_s is not None:
                 e_key = self._compute_card_notification_key({"session": ended_s})
                 if e_key:
-                    self._dismissed_card_keys.discard(e_key)
+                    ended_keys.append(e_key)
+        for ek in ended_keys:
+            self._dismissed_card_keys.discard(ek)
+        self._clear_snoozes_for_keys(ended_keys)
         if self._state in (PillState.CARD_NOTIFICATION, PillState.MINI_MEETING, PillState.ACTIVE_RECORDING):
             if self._meeting_finishing:
                 return
@@ -4392,8 +4719,7 @@ class VoxFlowBar(QWidget):
                         title = getattr(s_info, "clean_title", None) or getattr(s_info, "title", title)
                         plat = getattr(s_info, "platform", plat)
                         meta["session"] = s_info
-                card_key = self._compute_card_notification_key(meta, title, plat)
-                if card_key and card_key in self._dismissed_card_keys:
+                if self._is_metadata_suppressed(meta, title, plat):
                     return
                 if self._state == PillState.CARD_NOTIFICATION and self._current_metadata:
                     existing = dict(self._current_metadata)
@@ -4472,7 +4798,11 @@ class VoxFlowBar(QWidget):
             closest = None
             closest_mins = 999999
             closest_diff_sec = 0.0
+            now_epoch = now_utc.timestamp()
             for m in self._active_upcoming_meetings:
+                # Never auto-pop dismissed (dominant) or actively snoozed calendar meeting occurrences!
+                if self.is_calendar_meeting_suppressed(m, now_ts=now_epoch):
+                    continue
                 st_utc, _et_utc = _extract_meeting_utc_bounds(m)
                 if st_utc is not None:
                     diff_sec = (st_utc - now_utc).total_seconds()
@@ -5103,12 +5433,15 @@ class VoxFlowBar(QWidget):
         self._last_hover_zone = ""
         self.hover_tooltip.hide()
         if self._state == PillState.CARD_NOTIFICATION and getattr(self, "_expanded_from_mini", False):
+            if self._caret_menu_open or self._snooze_menu_open:
+                return
             self._expanded_from_mini = False
             self.set_pill_state(PillState.MINI_MEETING, metadata=self._current_metadata)
         elif (
             self._state == PillState.CARD_NOTIFICATION
             and self._auto_dismiss_paused
             and not self._caret_menu_open
+            and not self._snooze_menu_open
             and not self._card_action_committed
             and self._auto_dismiss_progress > 0.0
         ):

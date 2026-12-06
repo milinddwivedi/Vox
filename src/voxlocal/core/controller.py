@@ -343,6 +343,8 @@ class AppController(QObject):
         self.call_detector = CallDetector()
         self._dismissed_call_keys = set()
         self._dismissed_call_hwnds: set[int] = set()
+        self._dismissed_calendar_keys: set[str] = set()
+        self._snoozed_calendar_until: Dict[str, float] = {}
         self._meeting_prompt_popup: Optional[Any] = None
 
         # Dedicated PC Screen Recording Subsystem (Core Feature 2)
@@ -1769,28 +1771,97 @@ class AppController(QObject):
             self.calendar_engine = None
             self.calendar_manager = None
 
+    def dismiss_calendar_reminder(self, meeting: Any) -> None:
+        """Dominant dismiss: permanently suppress all automatic reminders for this meeting occurrence."""
+        from voxlocal.calendar.base import build_calendar_reminder_keys
+
+        keys = build_calendar_reminder_keys(meeting)
+        if not hasattr(self, "_dismissed_calendar_keys"):
+            self._dismissed_calendar_keys = set()
+        if not hasattr(self, "_snoozed_calendar_until"):
+            self._snoozed_calendar_until = {}
+        for k in keys:
+            self._dismissed_calendar_keys.add(k)
+            self._snoozed_calendar_until.pop(k, None)
+        cid = str(getattr(meeting, "id", "") if not isinstance(meeting, dict) else meeting.get("id", "") or "").strip()
+        if cid and not keys:
+            self._dismissed_call_keys.add(f"cal:{cid}")
+
+    def snooze_calendar_reminder(self, meeting: Any, wake_epoch: float) -> None:
+        """Suppress automatic reminders for this meeting occurrence until `wake_epoch`."""
+        from voxlocal.calendar.base import build_calendar_reminder_keys
+
+        keys = build_calendar_reminder_keys(meeting)
+        if not hasattr(self, "_dismissed_calendar_keys"):
+            self._dismissed_calendar_keys = set()
+        if not hasattr(self, "_snoozed_calendar_until"):
+            self._snoozed_calendar_until = {}
+        wake = float(wake_epoch)
+        for k in keys:
+            self._dismissed_calendar_keys.discard(k)
+            self._snoozed_calendar_until[k] = wake
+
+    def clear_calendar_snooze(self, meeting: Any) -> None:
+        """Clear any active snooze timestamp for this calendar meeting occurrence."""
+        from voxlocal.calendar.base import build_calendar_reminder_keys
+
+        if not hasattr(self, "_snoozed_calendar_until"):
+            return
+        for k in build_calendar_reminder_keys(meeting):
+            self._snoozed_calendar_until.pop(k, None)
+
+    def is_calendar_reminder_suppressed(self, meeting: Any, now_ts: Optional[float] = None) -> bool:
+        """Return True if this meeting occurrence was dismissed (dominant) or is currently snoozed."""
+        from voxlocal.calendar.base import build_calendar_reminder_keys
+
+        now = float(now_ts if now_ts is not None else time.time())
+        dismissed_cal = getattr(self, "_dismissed_calendar_keys", None) or set()
+        dismissed_legacy = getattr(self, "_dismissed_call_keys", None) or set()
+        snoozed_map = getattr(self, "_snoozed_calendar_until", None) or {}
+
+        keys = build_calendar_reminder_keys(meeting)
+        for k in keys:
+            if k in dismissed_cal:
+                return True
+        cid = str(getattr(meeting, "id", "") if not isinstance(meeting, dict) else meeting.get("id", "") or "").strip()
+        if cid and f"cal:{cid}" in dismissed_legacy:
+            return True
+        for k in keys:
+            wake = snoozed_map.get(k)
+            if wake is not None:
+                if wake > now:
+                    return True
+                snoozed_map.pop(k, None)
+        return False
+
     def _on_calendar_meeting_alert(self, meeting: Any, mins_until: int, alert_type: str) -> None:
-        """Handle calendar alerts and route directly to unified FlowBar."""
+        """Handle calendar alerts and route directly to unified FlowBar (respecting dominant dismiss & snooze)."""
+        from voxlocal.calendar.base import calendar_meeting_start_utc
+
         muted_until = float(getattr(self.config, "reminder_muted_until", 0.0) or 0.0)
         if time.time() < muted_until or self._capture_state in ("recording", "paused"):
+            return
+        if self.is_calendar_reminder_suppressed(meeting):
             return
         title = getattr(meeting, "title", "Upcoming Meeting")
         plat = getattr(meeting, "platform", "generic_meeting")
         fp = getattr(self, "floating_pill", None)
         if fp is not None and hasattr(fp, "set_pill_state"):
+            if hasattr(fp, "is_calendar_meeting_suppressed") and fp.is_calendar_meeting_suppressed(meeting) is True:
+                return
             cur_st = getattr(getattr(fp, "pill_state", None), "name", str(getattr(fp, "_state", "")))
             if "LISTENING" in str(cur_st).upper() or "ACTIVE_RECORDING" in str(cur_st).upper():
                 return
+            st_utc = calendar_meeting_start_utc(meeting)
+            secs_until = max(0.0, (st_utc.timestamp() - time.time())) if st_utc is not None else max(0.0, float(mins_until) * 60.0)
             if mins_until <= 5:
-                cal_key = f"cal:{getattr(meeting, 'id', '')}"
-                if cal_key != "cal:" and cal_key in getattr(self, "_dismissed_call_keys", set()):
-                    return
                 fp.set_pill_state(
                     "CARD_NOTIFICATION",
                     metadata={
                         "title": title,
                         "platform": plat,
                         "minutes_until_start": mins_until,
+                        "seconds_until_start": secs_until,
                         "alert_type": alert_type,
                         "source": "calendar",
                         "auto_start": False,
@@ -1806,6 +1877,7 @@ class AppController(QObject):
                         "platform": plat,
                         "countdown_text": f"in {mins_until}m",
                         "minutes_until_start": mins_until,
+                        "seconds_until_start": secs_until,
                         "source": "calendar",
                         "calendar_meeting": meeting,
                     },
