@@ -267,9 +267,9 @@ def classify_decision_bucket(dec: Dict[str, Any]) -> Tuple[str, str, str]:
     raw_state = str(dec.get("decision_state") or dec.get("status") or "proposed").strip().lower()
     modality = str(dec.get("speaker_modality") or "").strip().lower()
     stmt = str(dec.get("decision") or "").strip()
-    rationale = str(dec.get("rationale") or "").strip()
     quote = str(dec.get("evidence_quote") or "").strip()
-    probe = f"{stmt} {rationale} {quote}"
+    # Scope provisional-hedging check strictly to the statement & evidence quote (never let neutral rationale wording erase a verified agreement!)
+    probe = f"{stmt} {quote}"
 
     if raw_state == "rejected" or modality == "rejected":
         return "rejected", "rejected", "Rejected"
@@ -333,6 +333,8 @@ _REQ_STATUS_LABELS = {
 _OPT_STATUS_LABELS = {
     "selected": "Selected",
     "proposed": "Proposed",
+    "complementary": "Complementary",
+    "not_selected": "Alternative",
     "exploring": "Exploring",
     "rejected": "Rejected",
 }
@@ -523,39 +525,192 @@ def deduplicate_follow_ups(
     return cleaned
 
 
-def _extract_participants(meeting: Dict[str, Any], mom: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Build a clean, deduplicated participant list combining identified speakers & calendar roster."""
+_VERIFIED_SOURCES = {
+    "user_confirmed", "local_mic", "voiceprint", "uia_active", "uia_1on1",
+    "calendar_1on1", "title_1on1", "platform_native",
+}
+_INFERRED_SOURCES = {
+    "transcript_intro", "transcript_address", "calendar_elimination", "uia_roster", "inferred",
+}
+
+
+def classify_speaker_identity_tier(
+    name: str,
+    *,
+    resolution_source: str = "",
+    confidence: float = 0.0,
+    source_track: str = "",
+) -> str:
+    """
+    Strictly classify an observed speaker into:
+      - 'verified': local mic, user-confirmed alias, high-confidence voiceprint/UIA/1:1
+      - 'inferred': transcript clue or elimination inference (explicitly distinct from verified)
+      - 'unknown': generic cluster label (Speaker 1, Unidentified Speaker) or unassigned
+    """
+    clean = " ".join(str(name or "").strip().split())
+    low = clean.lower()
+    src = str(resolution_source or "").strip().lower()
+    if not clean or _GENERIC_SPEAKER_RE.match(clean) or "unidentified" in low or src == "unassigned":
+        return "unknown"
+    if "you (mic)" in low or str(source_track or "").strip().lower() == "mic" or src == "user_confirmed":
+        return "verified"
+    if src in _INFERRED_SOURCES:
+        return "inferred"
+    if src in _VERIFIED_SOURCES:
+        return "verified" if (confidence <= 0.0 or confidence >= 0.72) else "inferred"
+    if confidence > 0.0:
+        return "verified" if confidence >= 0.80 else "inferred"
+    # Non-generic external/platform speaker name with no conflicting low confidence
+    return "verified"
+
+
+def _extract_scheduled_attendees(meeting: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Extract clean scheduled calendar invitees (strictly distinct from observed speakers)."""
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    raw_json = _safe_json_loads(meeting.get("calendar_attendees_json"), [])
+    if raw_json:
+        for it in raw_json:
+            if not isinstance(it, dict):
+                continue
+            resp = str(it.get("response") or it.get("response_status") or "").strip().lower()
+            att_type = str(it.get("type") or "").strip().lower()
+            if it.get("is_resource") or att_type == "resource" or resp == "declined":
+                continue
+            name = str(it.get("name") or it.get("displayName") or it.get("email") or "").strip()
+            email = str(it.get("email") or "").strip()
+            if not name:
+                continue
+            key = name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "name": name,
+                "email": email,
+                "response_status": resp or "unknown",
+                "source": "calendar_invite",
+            })
+        return out
+
+    raw_str = str(meeting.get("calendar_attendees") or "").strip()
+    if raw_str:
+        for tok in raw_str.split(","):
+            nm = re.sub(r"\([^)]*@[^)]*\)", "", tok).strip()
+            if not nm or nm.lower() in seen:
+                continue
+            seen.add(nm.lower())
+            out.append({"name": nm, "email": "", "response_status": "unknown", "source": "calendar_invite"})
+    return out
+
+
+def _extract_participants(
+    meeting: Dict[str, Any],
+    mom: Dict[str, Any],
+    db: Any = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Build clean observed speaker records plus full attribution provenance separating:
+      - scheduled_attendees (calendar invitees)
+      - observed_speakers (clusters heard in recording, preserving stable raw_speaker + confidence)
+      - verified_speakers / inferred_speakers / unknown_speakers
+    """
     participants: List[Dict[str, Any]] = []
     seen_low: set[str] = set()
 
-    def _add(name: str, *, talk_pct: Optional[float] = None, words: Optional[int] = None, role: str = "") -> None:
+    # Optional speaker profile provenance from DB or meeting payload
+    profiles_by_raw: Dict[str, Dict[str, Any]] = {}
+    profiles_by_res: Dict[str, Dict[str, Any]] = {}
+    raw_profs = meeting.get("speaker_profiles") or []
+    if not raw_profs and db is not None and meeting.get("id") and hasattr(db, "list_meeting_speaker_profiles"):
+        try:
+            raw_profs = db.list_meeting_speaker_profiles(int(meeting["id"])) or []
+        except Exception:
+            raw_profs = []
+    for pr in (raw_profs or []):
+        if not isinstance(pr, dict):
+            continue
+        rl = str(pr.get("raw_label") or "").strip()
+        rn = str(pr.get("resolved_name") or "").strip()
+        if rl:
+            profiles_by_raw[rl.lower()] = pr
+        if rn:
+            profiles_by_res[rn.lower()] = pr
+
+    def _add(
+        name: str,
+        *,
+        raw_speaker: str = "",
+        talk_pct: Optional[float] = None,
+        words: Optional[int] = None,
+        role: str = "",
+        resolution_source: str = "",
+        confidence: float = 0.0,
+        source_track: str = "",
+        suggested_name: str = "",
+    ) -> None:
         clean = " ".join(str(name or "").strip().split())
         if not clean or clean.lower() in ("unknown", "none", "n/a"):
             return
         if clean.lower() in seen_low:
             return
         seen_low.add(clean.lower())
-        is_generic = bool(_GENERIC_SPEAKER_RE.match(clean))
+        pr = profiles_by_res.get(clean.lower()) or profiles_by_raw.get((raw_speaker or clean).lower()) or {}
+        eff_src = str(resolution_source or pr.get("resolution_source") or "").strip()
+        eff_conf = float(confidence or pr.get("confidence") or 0.0)
+        eff_raw = str(raw_speaker or pr.get("raw_label") or clean).strip()
+        eff_sugg = str(suggested_name or pr.get("suggested_name") or "").strip()
+        if "you (mic)" in clean.lower() or str(source_track or "").lower() == "mic":
+            eff_src = eff_src or "local_mic"
+            eff_conf = eff_conf or 1.0
+        tier = classify_speaker_identity_tier(
+            clean,
+            resolution_source=eff_src,
+            confidence=eff_conf,
+            source_track=source_track,
+        )
         participants.append({
             "name": clean,
-            "is_identified": not is_generic,
+            "raw_speaker": eff_raw,
+            "is_identified": tier in ("verified", "inferred"),
+            "identity_tier": tier,
+            "resolution_source": eff_src or ("unassigned" if tier == "unknown" else "platform_native"),
+            "confidence": round(eff_conf, 3),
+            "suggested_name": eff_sugg,
             "talk_time_pct": round(float(talk_pct), 1) if talk_pct is not None else None,
             "words": int(words) if words is not None else None,
             "role": role,
         })
 
-    # 1. From segments (ground truth speakers present in recording, ordered by speaking volume)
+    # 1. From segments (ground truth speakers observed in recording, ordered by speaking volume)
     segs = meeting.get("segments") or []
     if segs:
         word_by_spk: Dict[str, int] = {}
+        meta_by_spk: Dict[str, Dict[str, Any]] = {}
         for s in segs:
             spk = str(s.get("speaker") or "").strip()
             if not spk:
                 continue
             word_by_spk[spk] = word_by_spk.get(spk, 0) + len(str(s.get("text") or "").split())
+            if spk not in meta_by_spk:
+                meta_by_spk[spk] = {
+                    "raw_speaker": str(s.get("raw_speaker") or s.get("speaker_cluster") or spk).strip(),
+                    "resolution_source": str(s.get("speaker_resolution_source") or "").strip(),
+                    "confidence": float(s.get("speaker_confidence") or 0.0),
+                    "source_track": str(s.get("source_track") or "").strip(),
+                }
         total_w = max(1, sum(word_by_spk.values()))
         for spk, w_cnt in sorted(word_by_spk.items(), key=lambda kv: -kv[1]):
-            _add(spk, talk_pct=(100.0 * w_cnt / total_w), words=w_cnt)
+            sm = meta_by_spk.get(spk) or {}
+            _add(
+                spk,
+                raw_speaker=sm.get("raw_speaker", spk),
+                talk_pct=(100.0 * w_cnt / total_w),
+                words=w_cnt,
+                resolution_source=sm.get("resolution_source", ""),
+                confidence=float(sm.get("confidence", 0.0)),
+                source_track=sm.get("source_track", ""),
+            )
 
     # 2. Fallback from mom participants registry
     if not participants:
@@ -571,7 +726,15 @@ def _extract_participants(meeting: Dict[str, Any], mom: Dict[str, Any]) -> List[
                 elif isinstance(p, dict):
                     _add(str(p.get("name") or p.get("display_name") or ""))
 
-    return participants
+    scheduled_attendees = _extract_scheduled_attendees(meeting)
+    attribution = {
+        "scheduled_attendees": scheduled_attendees,
+        "observed_speakers": list(participants),
+        "verified_speakers": [p for p in participants if p["identity_tier"] == "verified"],
+        "inferred_speakers": [p for p in participants if p["identity_tier"] == "inferred"],
+        "unknown_speakers": [p for p in participants if p["identity_tier"] == "unknown"],
+    }
+    return participants, attribution
 
 
 def _resolve_coverage(meeting: Dict[str, Any], db: Any = None) -> Dict[str, Any]:
@@ -704,7 +867,7 @@ def build_meeting_report_model(
     sched_start_raw = str(coverage.get("scheduled_start_at") or m.get("scheduled_start_at") or "").strip()
     sched_end_raw = str(coverage.get("scheduled_end_at") or m.get("scheduled_end_at") or "").strip()
 
-    participants = _extract_participants(m, mom)
+    participants, speaker_attribution = _extract_participants(m, mom, db=db)
 
     # 1. Decisions — strictly bucketed into Confirmed vs Proposed/Pending vs Rejected
     raw_decs = m.get("decisions_list") or m.get("decisions") or mom.get("decisions") or []
@@ -1061,6 +1224,7 @@ def build_meeting_report_model(
         "recording_start_str": _fmt_human_dt(rec_start_raw),
         "recording_end_str": _fmt_human_time_only(rec_end_raw),
         "participants": participants,
+        "speaker_attribution": speaker_attribution,
         "coverage": coverage,
         "llm_model": llm_model,
         "is_fallback": is_fallback,

@@ -4116,6 +4116,7 @@ class MeetingMinutesPipeline:
             for it in evidence_items
         ]
         llm_analysis = None
+        progress_cb = kwargs.get("progress_cb")
         if llm_engine and getattr(llm_engine, "is_available", lambda: False)():
             try:
                 try:
@@ -4129,6 +4130,7 @@ class MeetingMinutesPipeline:
                         calendar_attendees=calendar_attendees,
                         calendar_organizer=calendar_organizer,
                         recording_coverage_note=recording_coverage_note,
+                        progress_cb=progress_cb,
                     )
                 except TypeError:
                     try:
@@ -4141,6 +4143,7 @@ class MeetingMinutesPipeline:
                             local_user_name=local_user_name,
                             calendar_attendees=calendar_attendees,
                             calendar_organizer=calendar_organizer,
+                            recording_coverage_note=recording_coverage_note,
                         )
                     except TypeError:
                         try:
@@ -4151,14 +4154,26 @@ class MeetingMinutesPipeline:
                                 duration_sec=calc_duration,
                                 meeting_timestamp=meeting_timestamp,
                                 local_user_name=local_user_name,
+                                calendar_attendees=calendar_attendees,
+                                calendar_organizer=calendar_organizer,
                             )
                         except TypeError:
-                            llm_analysis = llm_engine.generate_meeting_analysis(
-                                segments=llm_segments,
-                                title=title,
-                                platform=platform,
-                                duration_sec=calc_duration,
-                            )
+                            try:
+                                llm_analysis = llm_engine.generate_meeting_analysis(
+                                    segments=llm_segments,
+                                    title=title,
+                                    platform=platform,
+                                    duration_sec=calc_duration,
+                                    meeting_timestamp=meeting_timestamp,
+                                    local_user_name=local_user_name,
+                                )
+                            except TypeError:
+                                llm_analysis = llm_engine.generate_meeting_analysis(
+                                    segments=llm_segments,
+                                    title=title,
+                                    platform=platform,
+                                    duration_sec=calc_duration,
+                                )
             except Exception as exc:
                 logger.warning("Local LLM meeting analysis failed (%s), falling back to rule-based extraction.", exc)
 

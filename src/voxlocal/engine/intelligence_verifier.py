@@ -128,6 +128,33 @@ _UNCLEAR_RISK_TO_QUESTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EXPLICIT_REJECTION_RE = re.compile(
+    r"\b(?:reject(?:ed|ing)?|won'?t\s+(?:use|do|adopt|work|go\s+with)|"
+    r"will\s+not\s+(?:use|do|adopt|work)|don'?t\s+want|do\s+not\s+want|"
+    r"rule(?:d)?\s+out|not\s+using|not\s+doing|not\s+adopting|not\s+going\s+with|"
+    r"advise\s+against|against\s+(?:putting|using|adding)|drop(?:ped|ping)?|"
+    r"discard(?:ed)?|never\s+use|exclude|remove\s+it|can'?t\s+do\s+that|no\s+longer\s+us(?:e|ing))\b",
+    re.IGNORECASE,
+)
+
+_COMPLEMENTARY_CAPABILITY_RE = re.compile(
+    r"\b(?:as\s+well|also\s+(?:end\s+up|do|use|have|allow|support|work)|"
+    r"can\s+also|could\s+also|in\s+conjunction|both\s+(?:levels|options|ways)?|"
+    r"totally\s+fine|useful|available|alternate\s+fields?|coming\s+up|"
+    r"alongside|complementary|in\s+addition|custom\s+fields?\s+(?:on|for|that\s+you\s+want)|"
+    r"lab\s+dip\s+approval|product\s+level\s+as\s+well)\b",
+    re.IGNORECASE,
+)
+
+_DEFERRAL_PUSHBACK_RE = re.compile(
+    r"\b(?:talk\s+(?:with|to)\s+(?:the\s+)?(?:team|them|management|internally)|"
+    r"check\s+(?:with|how|if|whether)|come\s+back\s+to\s+you|get\s+back\s+to\s+you|"
+    r"depends\s+on|possible\s+alternative|reversing\s+myself|leave\s+that\s+flag|"
+    r"pending\s+(?:validation|approval|review|confirmation)|still\s+open|"
+    r"not\s+(?:yet\s+)?final(?:ized)?|to\s+be\s+(?:decided|validated|confirmed))\b",
+    re.IGNORECASE,
+)
+
 _GENERIC_SPEAKER_RE = re.compile(r"^(?:speaker\s*\d+|participant\s*\d+|unknown\s*speaker)$", re.IGNORECASE)
 
 _PUBLIC_EMAIL_DOMAINS = {
@@ -288,7 +315,7 @@ MAP_CHUNK_SCHEMA: Dict[str, Any] = {
                     "considerations": {"type": "string"},
                     "status": {
                         "type": "string",
-                        "enum": ["proposed", "exploring", "selected", "rejected"],
+                        "enum": ["proposed", "exploring", "selected", "complementary", "not_selected", "rejected"],
                     },
                     "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "evidence_quote": {"type": "string"},
@@ -504,7 +531,7 @@ CALL1B_RISKS_QUESTIONS_SCHEMA: Dict[str, Any] = {
                     "considerations": {"type": "string"},
                     "status": {
                         "type": "string",
-                        "enum": ["proposed", "exploring", "selected", "rejected"],
+                        "enum": ["proposed", "exploring", "selected", "complementary", "not_selected", "rejected"],
                     },
                     "timestamp_str": {"type": "string", "pattern": "^[0-9]{2,3}:[0-9]{2}$"},
                     "evidence_quote": {"type": "string"},
@@ -1425,11 +1452,11 @@ def verify_and_normalize_intelligence(
         report["verified_claims"] += 1
     out["requirements_specs"] = clean_reqs
 
-    # 2C. Verify Options & Trade-offs
+    # 2C. Verify Options & Trade-offs (strict explicit-rejection guard: never falsely reject valid/complementary capabilities!)
     raw_opts = list(out.get("options_discussed") or [])
     clean_opts: List[Dict[str, Any]] = []
     seen_opt: set[str] = set()
-    valid_opt_statuses = ("proposed", "exploring", "selected", "rejected")
+    valid_opt_statuses = ("proposed", "exploring", "selected", "complementary", "not_selected", "rejected")
     for op in raw_opts:
         if not isinstance(op, dict):
             continue
@@ -1443,13 +1470,28 @@ def verify_and_normalize_intelligence(
             continue
         seen_opt.add(norm_op)
         ev_op = str(op.get("evidence_quote") or opt_desc or opt_name).strip()
-        _, seg_sec, _, seg_txt = _match_segment(segs, ev_op, str(op.get("timestamp_str") or ""))
+        op_idx, seg_sec, _, seg_txt = _match_segment(segs, ev_op, str(op.get("timestamp_str") or ""))
         ts_clean = _fmt_mmss(seg_sec) if segs else str(op.get("timestamp_str") or "00:00")
         op_stat = str(op.get("status") or "exploring").strip().lower()
         if op_stat not in valid_opt_statuses:
             op_stat = "exploring"
+        op_win_parts = [opt_name, opt_desc, opt_cons, ev_op, seg_txt]
+        if op_idx >= 0 and (op_idx + 1) < len(segs):
+            if abs(float(segs[op_idx + 1].get("start_time") or seg_sec) - float(segs[op_idx].get("end_time") or seg_sec)) <= 15.0:
+                op_win_parts.append(str(segs[op_idx + 1].get("text") or ""))
+        op_probe = " ".join(p for p in op_win_parts if p)
         if op_stat == "selected" and _PROVISIONAL_DECISION_RE.search(f"{opt_desc} {ev_op} {seg_txt}"):
             op_stat = "exploring"
+        elif op_stat == "rejected":
+            # NEVER stamp an approach/capability as Rejected without explicit rejection evidence!
+            has_explicit_rej = bool(_EXPLICIT_REJECTION_RE.search(f"{ev_op} {seg_txt}"))
+            has_complementary = bool(_COMPLEMENTARY_CAPABILITY_RE.search(op_probe))
+            if not has_explicit_rej:
+                op_stat = "complementary" if has_complementary else "not_selected"
+                report["decision_downgrades"] += 1
+            elif has_complementary and not _EXPLICIT_REJECTION_RE.search(seg_txt):
+                op_stat = "complementary"
+                report["decision_downgrades"] += 1
         clean_opts.append({
             "option": opt_name or "Option",
             "description": opt_desc,
@@ -1715,7 +1757,13 @@ def verify_and_normalize_intelligence(
                 dec_txt = rest_d[0].upper() + rest_d[1:]
 
         # Chain-of-Fields modality enforcement: non-agreed modalities cannot remain 'confirmed'
-        if stat == "confirmed" and modality in ("proposed_option", "exploring", "customer_request", "conditional"):
+        # AND rejected decisions require explicit rejection evidence in the transcript!
+        if stat == "rejected" and segs and not _EXPLICIT_REJECTION_RE.search(f"{ev_d} {seg_txt}"):
+            stat = "under_discussion" if _COMPLEMENTARY_CAPABILITY_RE.search(full_dec_probe) else "proposed"
+            if modality == "rejected":
+                modality = "proposed_option"
+            report["decision_downgrades"] += 1
+        elif stat == "confirmed" and modality in ("proposed_option", "exploring", "customer_request", "conditional"):
             if modality == "conditional":
                 stat = "pending_confirmation"
             elif modality == "exploring":
@@ -1723,15 +1771,19 @@ def verify_and_normalize_intelligence(
             else:
                 stat = "proposed"
             report["decision_downgrades"] += 1
-        elif stat == "confirmed" and _PROVISIONAL_DECISION_RE.search(full_dec_probe):
-            low_p = full_dec_probe.lower()
-            if any(k in low_p for k in ("until", "confirm", "validate", "approval", "depends on", "if we decide", "check with", "talk with", "talk to", "come back")):
-                stat = "pending_confirmation"
-            elif any(k in low_p for k in ("explore", "exploring", "thinking of", "considering", "look into", "evaluate", "revisit")):
-                stat = "under_discussion"
-            else:
-                stat = "proposed"
-            report["decision_downgrades"] += 1
+        elif stat == "confirmed":
+            # Distinguish genuine deferral/hedging from natural affirmative phrasing like "Yeah, we do want..." or "I think just children is fine — okay great"
+            has_deferral = bool(_DEFERRAL_PUSHBACK_RE.search(full_dec_probe))
+            has_provisional = bool(_PROVISIONAL_DECISION_RE.search(f"{dec_txt} {ev_d} {seg_txt}"))
+            if has_deferral or has_provisional:
+                low_p = full_dec_probe.lower()
+                if any(k in low_p for k in ("until", "confirm", "validate", "approval", "depends on", "if we decide", "check with", "talk with", "talk to", "come back", "leave that flag", "pending")):
+                    stat = "pending_confirmation"
+                elif any(k in low_p for k in ("explore", "exploring", "thinking of", "considering", "look into", "evaluate", "revisit")):
+                    stat = "under_discussion"
+                else:
+                    stat = "proposed"
+                report["decision_downgrades"] += 1
 
         cat = str(d.get("category") or "General").strip().capitalize()
         if cat not in valid_cats:

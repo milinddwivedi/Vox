@@ -251,9 +251,9 @@ _TIER2_RULES: List[Tuple[str, re.Pattern[str], Any, re.Pattern[str], Optional[re
         "t2_hex_upper",
         re.compile(r"(?<!\w)hex(?!\w)"),
         "HEX",
-        re.compile(r"\b(?:colou?r|colou?rs|code|codes|value|values|rgb|pantone|swatch|palette|cmyk|library|chip|field)\b", re.I),
-        None,
-        "local_only",
+        re.compile(r"\b(?:colou?r|colou?rs|code|codes|rgb|pantone|swatch|palette|cmyk|library|chip|field)\b", re.I),
+        re.compile(r"\b(?:css|stylesheet|html|javascript|unicode|memory|address|byte|bytes|binary|opcode|dump)\b", re.I),
+        "domain",
         90,
     ),
     (

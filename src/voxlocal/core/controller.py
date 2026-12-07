@@ -5738,6 +5738,15 @@ class AppController(QObject):
                                 cov_obj = json.loads(cov_raw)
                         except Exception:
                             cov_obj = {}
+                        def _stage4_progress(sub_msg: str) -> None:
+                            self._safe_emit_finalization_progress(
+                                "transcribing",
+                                f"Stage 4/5: {sub_msg}",
+                                meeting_id=meeting_id,
+                                meeting_title=m_title or worker_title,
+                                stage_num=4,
+                            )
+
                         analysis = LocalMeetingSummarizer.analyze_full(
                             segments,
                             full_txt,
@@ -5752,6 +5761,7 @@ class AppController(QObject):
                             calendar_organizer=str(meeting_obj.get("calendar_organizer") or "") if meeting_obj else "",
                             recording_coverage=cov_obj or None,
                             recording_coverage_note=str(cov_obj.get("coverage_note") or ""),
+                            progress_cb=_stage4_progress,
                         )
                         summary = analysis.get("mom_markdown", analysis.get("summary", ""))
                         brief_summary = str(analysis.get("brief_summary") or "").strip()
@@ -7144,6 +7154,15 @@ class AppController(QObject):
                         )
                     except Exception:
                         re_cov_obj = {}
+                def _re_stage4_progress(sub_msg: str) -> None:
+                    self._safe_emit_finalization_progress(
+                        "transcribing",
+                        f"Stage 4/5: {sub_msg}",
+                        meeting_id=mid,
+                        meeting_title=m_title_re,
+                        stage_num=4,
+                    )
+
                 analysis = LocalMeetingSummarizer.analyze_full(
                     segs,
                     full_txt,
@@ -7158,6 +7177,7 @@ class AppController(QObject):
                     calendar_organizer=str(m_obj.get("calendar_organizer") or ""),
                     recording_coverage=re_cov_obj or None,
                     recording_coverage_note=str(re_cov_obj.get("coverage_note") or ""),
+                    progress_cb=_re_stage4_progress,
                 )
                 self.db.clear_meeting_outcomes(mid, preserve_completed=True)
                 for act in analysis.get("action_items", []):

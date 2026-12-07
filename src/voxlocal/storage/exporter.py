@@ -1872,8 +1872,10 @@ class TranscriptExporter:
 
         def _status_color_hex(status_val: str) -> str:
             sl = str(status_val or "").strip().lower()
-            if sl in ("confirmed", "selected", "completed"):
+            if sl in ("confirmed", "selected", "completed", "complementary"):
                 return "#047857"
+            if sl in ("not_selected",):
+                return "#475569"
             if sl in ("proposed", "requested"):
                 return "#1967D2"
             if sl in ("under_investigation",):
@@ -1897,11 +1899,38 @@ class TranscriptExporter:
                 Paragraph(f"<b>Duration:</b> {cls._rl_escape(dur_str)}  ·  <b>Platform:</b> {cls._rl_escape(plat)}", st_meta),
             ]
         ]
-        if participants:
+        spk_attr = meta.get("speaker_attribution") or {}
+        sched_invitees = [
+            str(a.get("name") or "").strip()
+            for a in (spk_attr.get("scheduled_attendees") or [])
+            if str(a.get("name") or "").strip()
+        ]
+        unknown_cnt = len(spk_attr.get("unknown_speakers") or [])
+        obs_labels: List[str] = []
+        for p in (meta.get("participants") or []):
+            nm = str(p.get("name") or "").strip()
+            if not nm:
+                continue
+            tier = str(p.get("identity_tier") or "")
+            if tier == "inferred":
+                obs_labels.append(f"{nm} (inferred)")
+            else:
+                obs_labels.append(nm)
+        obs_str = ", ".join(obs_labels) if obs_labels else participants
+        span_rows = 0
+        if obs_str:
+            lbl_p = "Observed Speakers:" if unknown_cnt > 0 else "Participants:"
             meta_rows.append([
-                Paragraph(f"<b>Participants:</b> {cls._rl_escape(participants)}", st_meta),
+                Paragraph(f"<b>{lbl_p}</b> {cls._rl_escape(obs_str)}", st_meta),
                 Paragraph("", st_meta),
             ])
+            span_rows += 1
+        if sched_invitees and unknown_cnt > 0:
+            meta_rows.append([
+                Paragraph(f"<b>Calendar Invitees:</b> {cls._rl_escape(', '.join(sched_invitees[:12]))}", st_meta),
+                Paragraph("", st_meta),
+            ])
+            span_rows += 1
         meta_tbl = Table(meta_rows, colWidths=[usable_w * 0.62, usable_w * 0.38])
         meta_style_cmds = [
             ("BACKGROUND", (0, 0), (-1, -1), BG_CALLOUT),
@@ -1913,8 +1942,8 @@ class TranscriptExporter:
             ("RIGHTPADDING", (0, 0), (-1, -1), 9),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ]
-        if participants:
-            meta_style_cmds.append(("SPAN", (0, 1), (1, 1)))
+        for r_i in range(1, 1 + span_rows):
+            meta_style_cmds.append(("SPAN", (0, r_i), (1, r_i)))
         meta_tbl.setStyle(TableStyle(meta_style_cmds))
         story.append(meta_tbl)
 
@@ -2042,7 +2071,7 @@ class TranscriptExporter:
                         Paragraph(body_html, st_td),
                         Paragraph(f"<font color='{ohex}'><b>{cls._rl_escape(op['status_label'])}</b></font>", st_td),
                     ])
-                opt_tbl = Table(opt_data, colWidths=[usable_w * 0.24, usable_w * 0.60, usable_w * 0.16], repeatRows=1)
+                opt_tbl = Table(opt_data, colWidths=[usable_w * 0.24, usable_w * 0.57, usable_w * 0.19], repeatRows=1)
                 opt_tbl.setStyle(_m3_table_style())
                 story.append(CondPageBreak(115))
                 story.extend(_add_section_header("Options & Trade-Offs Evaluated"))
@@ -2092,7 +2121,13 @@ class TranscriptExporter:
                 ts_str = str(a.get("timestamp_str") or "").strip()
                 ts_tag = f" <font color='#64748B' size='7.8'>[{cls._rl_escape(ts_str)}]</font>" if (ts_str and ts_str != "00:00") else ""
                 ctx_note = a.get("context") or ""
-                ctx_sub = f"<br/><font color='#64748B' size='7.8'>{cls._rl_inline_markdown(ctx_note)}</font>" if (ctx_note and len(ctx_note) > 12) else ""
+                cond_note = a.get("condition") or ""
+                sub_lines: List[str] = []
+                if ctx_note and len(ctx_note) > 12:
+                    sub_lines.append(f"<font color='#64748B' size='7.8'>{cls._rl_inline_markdown(ctx_note)}</font>")
+                if cond_note:
+                    sub_lines.append(f"<font color='#475569' size='7.8'><i>Condition: {cls._rl_inline_markdown(cond_note)}</i></font>")
+                ctx_sub = ("<br/>" + "<br/>".join(sub_lines)) if sub_lines else ""
                 if a["owner_assigned"]:
                     own_html = f"<b>{cls._rl_escape(a['owner_display'])}</b>" + (
                         "<br/><font color='#64748B' size='7.6'>Team</font>" if a.get("owner_type") == "team" else ""
@@ -2100,9 +2135,7 @@ class TranscriptExporter:
                 else:
                     own_html = "<font color='#64748B'><i>Owner Not Assigned</i></font>"
                 due_disp = a["due_display"]
-                if a.get("condition"):
-                    due_disp = f"{due_disp} (If: {a['condition']})" if a["due_specified"] else f"If: {a['condition']}"
-                due_html = cls._rl_escape(due_disp) if (a["due_specified"] or a.get("condition")) else "<font color='#64748B'><i>Not Specified</i></font>"
+                due_html = cls._rl_escape(due_disp) if a["due_specified"] else "<font color='#64748B'><i>Not Specified</i></font>"
                 tp_parts = [f"<b>{cls._rl_escape(a['commitment_kind_label'])}</b>"] + ([cls._rl_escape(a["priority"])] if a.get("priority") else [])
                 act_data.append([
                     Paragraph(f"{cls._rl_inline_markdown(prefix + a['description'])}{ts_tag}{ctx_sub}", st_td),

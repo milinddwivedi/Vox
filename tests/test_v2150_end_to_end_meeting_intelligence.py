@@ -542,3 +542,147 @@ def test_08_material3_summary_ui_dark_mode_and_unified_exports(qtbot, tmp_path: 
     txt_out = TranscriptExporter.to_txt(meeting, detail_mode="brief")
     assert "Recording Coverage Notice" in txt_out
     assert "Owner Not Assigned" in txt_out
+
+
+def test_09_complementary_options_explicit_rejection_guard_and_genuine_agreements() -> None:
+    from voxlocal.engine.intelligence_verifier import verify_and_normalize_intelligence
+    from voxlocal.engine.report_model import build_meeting_report_model
+
+    segs = [
+        {"start_time": 441.0, "end_time": 465.0, "speaker": "Speaker 1", "text": "We know we can have a custom field on the color area where we could add the lens color and other custom fields on colors."},
+        {"start_time": 497.0, "end_time": 506.0, "speaker": "Speaker 6", "text": "Yeah, so we do want the dash in between just so it's easier to read. Okay, perfect. Yeah."},
+        {"start_time": 1648.0, "end_time": 1662.0, "speaker": "Speaker 1", "text": "I could also end up doing a lab dip approval or color approval at the product level as well when I move forward with it."},
+        {"start_time": 2018.0, "end_time": 2024.0, "speaker": "Speaker 6", "text": "I think just children is fine."},
+        {"start_time": 2025.0, "end_time": 2028.0, "speaker": "Speaker 1", "text": "Okay great."},
+        {"start_time": 2251.0, "end_time": 2265.0, "speaker": "Speaker 1", "text": "I will check and see how other headwear companies do it. Let's leave that flag for right now."},
+        {"start_time": 2838.0, "end_time": 2852.0, "speaker": "Speaker 1", "text": "We really advise against putting the season code in any of your style numbers."},
+    ]
+    raw_llm = {
+        "options_discussed": [
+            {
+                "option": "Custom Color Fields",
+                "description": "Use custom fields on the color area for Pantone or lens metadata",
+                "considerations": "Available in WFX for additional searching and attributes",
+                "status": "rejected",  # WRONG LLM stamp — MUST become complementary!
+                "timestamp_str": "07:21",
+                "evidence_quote": "We know we can have a custom field on the color area",
+            },
+            {
+                "option": "Product-Level Lab-Dip Approval",
+                "description": "Log lab-dip approval at product level alongside fabric-level approval",
+                "considerations": "Complementary workflow step when moving to finished goods",
+                "status": "rejected",  # WRONG LLM stamp — MUST become complementary!
+                "timestamp_str": "27:28",
+                "evidence_quote": "I could also end up doing a lab dip approval or color approval at the product level as well",
+            },
+            {
+                "option": "Embed Season Code in Style Number",
+                "description": "Include season code inside style number",
+                "considerations": "Advised against by WFX",
+                "status": "rejected",  # TRUE explicit rejection — MUST stay rejected!
+                "timestamp_str": "47:18",
+                "evidence_quote": "We really advise against putting the season code in any of your style numbers.",
+            },
+        ],
+        "decisions": [
+            {
+                "decision": "Use a dash separator between combined eyewear frame and lens colors",
+                "status": "confirmed",
+                "speaker_modality": "explicitly_agreed",
+                "rationale": "Recommended for readability",  # Neutral rationale word must NOT erase confirmed!
+                "timestamp_str": "08:17",
+                "evidence_quote": "Yeah, so we do want the dash in between just so it's easier to read. Okay, perfect.",
+            },
+            {
+                "decision": "Label the children's wear size card simply as Children",
+                "status": "confirmed",
+                "speaker_modality": "explicitly_agreed",
+                "rationale": "Shortens size card naming",
+                "timestamp_str": "33:38",
+                "evidence_quote": "I think just children is fine.",
+            },
+            {
+                "decision": "Use a dash separator for fitted headwear sizes",
+                "status": "confirmed",  # Over-stamped — MUST downgrade to pending_confirmation!
+                "speaker_modality": "explicitly_agreed",
+                "rationale": "Pending review of other headwear customers",
+                "timestamp_str": "37:31",
+                "evidence_quote": "I will check and see how other headwear companies do it. Let's leave that flag for right now.",
+            },
+        ],
+        "action_items": [],
+        "risks": [],
+        "open_questions": [],
+        "follow_ups": [],
+    }
+    verified, _ = verify_and_normalize_intelligence(raw_llm, segs, title="Strata - WFX Meeting")
+    opts_by_name = {o["option"]: o["status"] for o in verified["options_discussed"]}
+    assert opts_by_name["Custom Color Fields"] == "complementary"
+    assert opts_by_name["Product-Level Lab-Dip Approval"] == "complementary"
+    assert opts_by_name["Embed Season Code in Style Number"] == "rejected"
+
+    rep = build_meeting_report_model({"title": "Strata - WFX Meeting", **verified, "segments": segs}, detail_mode="detailed")
+    conf_texts = [d["decision"] for d in rep["detailed"]["confirmed_decisions"]]
+    prop_texts = [d["decision"] for d in rep["detailed"]["proposed_validations"]]
+    assert any("dash separator between combined eyewear" in x.lower() for x in conf_texts)
+    assert any("children" in x.lower() for x in conf_texts)
+    assert any("fitted headwear" in x.lower() for x in prop_texts)
+    assert not any("fitted headwear" in x.lower() for x in conf_texts)
+
+
+def test_10_speaker_attribution_provenance_taxonomy_and_vulkan_wddm_offload(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock, patch
+    from voxlocal.engine.llama_server_engine import LlamaServerManager
+    from voxlocal.engine.report_model import build_meeting_report_model
+
+    meeting = {
+        "id": 99,
+        "title": "STRATA x WFX",
+        "calendar_attendees_json": json.dumps([
+            {"name": "Mike Emanuel", "email": "mike@wfx.com", "response_status": "accepted"},
+            {"name": "Diana Maravilla", "email": "diana@strata.com", "response_status": "accepted"},
+            {"name": "Boardroom 2", "email": "room@strata.com", "type": "resource"},
+            {"name": "Absent User", "email": "no@strata.com", "response_status": "declined"},
+        ]),
+        "segments": [
+            {"start_time": 0.0, "end_time": 10.0, "speaker": "You (Mic)", "raw_speaker": "You (Mic)", "source_track": "mic", "text": "Hello everyone."},
+            {"start_time": 12.0, "end_time": 25.0, "speaker": "Diana Maravilla", "raw_speaker": "Speaker 2", "speaker_resolution_source": "transcript_intro", "speaker_confidence": 0.74, "text": "Hi, this is Diana."},
+            {"start_time": 26.0, "end_time": 45.0, "speaker": "Speaker 1", "raw_speaker": "Speaker 1", "speaker_resolution_source": "unassigned", "speaker_confidence": 0.0, "text": "Let's review the color cards."},
+        ],
+    }
+    rep = build_meeting_report_model(meeting, detail_mode="detailed")
+    attr = rep["meta"]["speaker_attribution"]
+    # Scheduled attendees exclude resource & declined and stay separate from observed speakers
+    assert [a["name"] for a in attr["scheduled_attendees"]] == ["Mike Emanuel", "Diana Maravilla"]
+    assert [p["name"] for p in attr["verified_speakers"]] == ["You (Mic)"]
+    assert [p["name"] for p in attr["inferred_speakers"]] == ["Diana Maravilla"]
+    assert attr["inferred_speakers"][0]["raw_speaker"] == "Speaker 2"
+    assert [p["name"] for p in attr["unknown_speakers"]] == ["Speaker 1"]
+
+    # Vulkan WDDM conservative partial offload (1350 MB nvidia-smi + 3555 MiB Vulkan budget -> Vulkan ngl 10..16!)
+    fake_gguf = tmp_path / "Qwen3.5-4B-Q4_K_M.gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 512)
+    fake_vk = tmp_path / "llama-server.exe"
+    fake_vk.write_bytes(b"MZ")
+    mgr = LlamaServerManager(model_path=fake_gguf, device="auto")
+    launched = []
+
+    def _fake_launch(bp, var):
+        launched.append((var, mgr._pending_ngl, mgr._pending_ctx))
+        mgr._active_device = "vulkan_gpu" if var == "vulkan" else "cpu"
+        fp = MagicMock()
+        fp.poll.return_value = None
+        mgr._proc = fp
+        return True, "ok"
+
+    try:
+        with patch.object(mgr, "_get_free_vram_mb", return_value=1350), \
+             patch.object(mgr, "_probe_vulkan_device_free_mb", return_value=("NVIDIA GeForce GTX 1650", 4149, 3555)), \
+             patch.object(mgr, "_get_memory_mb", return_value=(32694, 12000)), \
+             patch("voxlocal.engine.llama_server_engine.resolve_llama_server_bin", return_value=(fake_vk, "vulkan")), \
+             patch.object(mgr, "_launch_variant", side_effect=_fake_launch):
+            assert mgr.ensure_started() is True
+            assert launched and launched[0][0] == "vulkan"
+            assert 10 <= launched[0][1] <= 16
+    finally:
+        mgr._proc = None

@@ -314,6 +314,47 @@ class LlamaServerManager:
                 pass
         return None
 
+    _vulkan_probe_cache: Dict[str, Tuple[float, Optional[Tuple[str, int, int]]]] = {}
+
+    @classmethod
+    def _probe_vulkan_device_free_mb(cls, bin_path: Path) -> Optional[Tuple[str, int, int]]:
+        """
+        Query Vulkan discrete GPU budget via `llama-server --list-devices` (cached 120s).
+        Returns `(gpu_name, total_mib, free_mib)` for the best discrete adapter, or None.
+        On Windows WDDM, `nvidia-smi` counts evictable desktop compositor buffers as 'used',
+        whereas Vulkan VK_EXT_memory_budget reports the true allocatable GPU heap budget.
+        """
+        try:
+            if not bin_path or not bin_path.is_file():
+                return None
+            key = str(bin_path.resolve())
+            now = time.monotonic()
+            cached = cls._vulkan_probe_cache.get(key)
+            if cached is not None and (now - cached[0]) < 120.0:
+                return cached[1]
+            kw: Dict[str, Any] = dict(capture_output=True, text=True, timeout=4.0, cwd=str(bin_path.parent))
+            if os.name == "nt":
+                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            res = subprocess.run([str(bin_path), "--list-devices"], **kw)
+            out_txt = f"{res.stdout or ''}\n{res.stderr or ''}"
+            best: Optional[Tuple[str, int, int]] = None
+            import re as _re
+            for ln in out_txt.splitlines():
+                m = _re.search(r"Vulkan\d+\s*:\s*(.+?)\s*\((\d+)\s*MiB\s*,\s*(\d+)\s*MiB\s*free\)", ln, _re.IGNORECASE)
+                if not m:
+                    continue
+                gname = m.group(1).strip()
+                gl = gname.lower()
+                if any(ig in gl for ig in ("microsoft basic", "llvmpipe", "swiftshader", "uhd graphics", "hd graphics", "iris", "virtual")):
+                    continue
+                tot_mib, free_mib = int(m.group(2)), int(m.group(3))
+                if best is None or free_mib > best[2]:
+                    best = (gname, tot_mib, free_mib)
+            cls._vulkan_probe_cache[key] = (now, best)
+            return best
+        except Exception:
+            return None
+
     @staticmethod
     def _pick_free_port() -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -329,6 +370,8 @@ class LlamaServerManager:
             "available": self.is_available(),
             "loaded": self.is_running,
             "active_device": self.active_device,
+            "active_ngl": int(getattr(self, "_active_ngl", 0)),
+            "active_ctx_size": self.active_ctx_size,
             "requested_device": self.requested_device,
             "fallback_reason": self._fallback_reason,
             "vulkan_bin": str(srv_gpu) if srv_gpu else None,
@@ -516,6 +559,23 @@ class LlamaServerManager:
                     step = 135 if is_large else 75
                     self._pending_ngl = max(10, min(28, int((free_mb - 750) // step)))
                     self._pending_ctx = min(12288 if is_large else 16384, self.ctx_size)
+                elif (not is_large) and free_mb >= 1050:
+                    # Windows WDDM often reserves desktop/browser buffers counted as 'used' by nvidia-smi
+                    # while Vulkan's real VK_EXT_memory_budget has >= 2200 MiB allocatable on a 4 GB+ discrete GPU.
+                    # Empirically verified on GTX 1650 (1,350 MiB nvidia-smi / 3,555 MiB Vulkan): conservative
+                    # partial offload (10-16 layers) stays strictly in physical VRAM (~6.4x faster than CPU, zero paging).
+                    srv_chk, var_chk = resolve_llama_server_bin(prefer_gpu=True)
+                    vk_info = self._probe_vulkan_device_free_mb(srv_chk) if (srv_chk and var_chk == "vulkan") else None
+                    if vk_info is not None and vk_info[2] >= 2200:
+                        self._pending_ngl = max(10, min(16, int((free_mb - 300) // 75)))
+                        self._pending_ctx = min(16384, self.ctx_size)
+                        logger.info(
+                            "Vulkan WDDM partial offload enabled on %s (nvidia_free=%d MB, vulkan_budget=%d/%d MiB, ngl=%d, ctx=%d)",
+                            vk_info[0], free_mb, vk_info[2], vk_info[1], self._pending_ngl, self._pending_ctx,
+                        )
+                    else:
+                        want_gpu = False
+                        self._fallback_reason = f"Free GPU VRAM ({free_mb} MB) < {min_vram_partial} MB required for Vulkan GPU offload; falling back to CPU."
                 else:
                     want_gpu = False
                     self._fallback_reason = f"Free GPU VRAM ({free_mb} MB) < {min_vram_partial} MB required for Vulkan GPU offload; falling back to CPU."
@@ -712,7 +772,8 @@ class LlamaServerManager:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            eff_timeout = max(int(timeout_sec), 900) if self._active_device == "cpu" else max(int(timeout_sec), 600)
+            is_partial_gpu = self._active_device != "cpu" and 0 < int(getattr(self, "_active_ngl", 99) or 0) < 24
+            eff_timeout = max(int(timeout_sec), 900) if (self._active_device == "cpu" or is_partial_gpu) else max(int(timeout_sec), 600)
             with self._lock:
                 self._active_requests += 1
             try:

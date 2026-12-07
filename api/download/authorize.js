@@ -1,9 +1,15 @@
 const { supabase, authenticateUser } = require('../_lib/supabase');
 const { signDownloadTicket } = require('../_lib/token');
 
-const LATEST_ARTIFACT = 'releases/2.15.0/VoxLocal-Setup.exe';
+const LATEST_ARTIFACT = 'releases/2.15.1/VoxLocal-Setup.exe';
 
 const RELEASE_CATALOG = {
+  'releases/2.15.1/VoxLocal-Setup.exe': {
+    version: '2.15.1',
+    filename: 'VoxLocal-Setup.exe',
+    sha256: '6a55b771218c58bfbe9d921941ee6399b02103f2e1132a1a202f92ca40454c49',
+    size_bytes: 229758587,
+  },
   'releases/2.15.0/VoxLocal-Setup.exe': {
     version: '2.15.0',
     filename: 'VoxLocal-Setup.exe',

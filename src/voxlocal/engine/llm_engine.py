@@ -663,6 +663,8 @@ class LocalLLMEngine:
         self_hint: str,
         team_hint_str: str,
         max_tokens: int,
+        progress_cb: Optional[Callable[[str], None]] = None,
+        accel_label: str = "Local AI",
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Run lossless Map extraction across every overlapping transcript window so 0% of middle turns are lost."""
         results: List[Dict[str, Any]] = []
@@ -670,6 +672,11 @@ class LocalLLMEngine:
         total_w = len(windows)
         for win in windows:
             w_idx = int(win["window_index"])
+            if progress_cb is not None:
+                try:
+                    progress_cb(f"Analyzing meeting section {w_idx} of {total_w} ({accel_label})...")
+                except Exception:
+                    pass
             span = f"{win['start_ts']}–{win['end_ts']}"
             map_prompt = (
                 f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}"
@@ -681,9 +688,10 @@ class LocalLLMEngine:
                 "- key_facts: 2-6 factual takeaways (no greetings/small talk).\n"
                 "- requirements_specs: capture every requested UI, report, layout, or data/field change. "
                 "CRITICAL: distinguish `field_label` (column/heading/title kept vs renamed) from `requested_change` (what value/behavior to display or change; e.g. keep heading 'Article' unchanged while displaying Supplier Reference Number as value).\n"
-                "- options_discussed: capture alternatives/approaches weighed (e.g. Option A vs Option B, portrait vs landscape, system-generated vs manual) with pros/cons and status (`proposed|exploring|selected|rejected`).\n"
+                "- options_discussed: capture alternatives/approaches weighed (e.g. Option A vs Option B, fabric-level vs product-level approvals, custom fields vs composite codes) with pros/cons and status (`selected|proposed|complementary|exploring|not_selected|rejected`). "
+                "CRITICAL: Use `complementary` for valid capabilities that work alongside another workflow (e.g. product-level lab-dip approvals alongside fabric-level approvals, or custom/alternate fields available for additional attributes). Use `not_selected` when an approach is simply not chosen as primary. ONLY use `rejected` when someone explicitly rejects or rules out an option.\n"
                 "- decisions_or_proposals: quote `evidence_quote` FIRST, classify `speaker_modality` (`explicitly_agreed|customer_request|proposed_option|exploring|conditional|rejected`), then choose `status`. "
-                "NEVER mark hedging/exploration ('explore', 'considering', 'option', 'discuss internally', 'check with') as `confirmed`.\n"
+                "Capture BOTH genuine mutual agreements (`explicitly_agreed` -> `confirmed`, e.g., when a speaker asks/proposes and the other explicitly confirms 'yeah, we do want...', 'definitely going to want', 'just children is fine / okay great', 'correct') AND provisional/pending proposals (`proposed`/`pending_confirmation`, NEVER marking hedging/deferred items like 'talk with the team', 'check other customers', 'leave that flag' as `confirmed`).\n"
                 "- commitments: quote `evidence_quote` FIRST, classify `commitment_kind` (`deliverable|timeline_update|investigation|conditional`) and `condition`. "
                 "CRITICAL: if someone promises to share a TIMELINE/ESTIMATE by date X, set commitment_kind='timeline_update' — NEVER attach a timeline-update date as the delivery deadline of an engineering deliverable. "
                 "Use grounded team labels (e.g. WFX Team, Customer Team, Merchandising Team) with owner_type='team' when a side commits collectively; NEVER output 'Speaker 1' or 'Speaker 4' as owner.\n"
@@ -741,7 +749,19 @@ class LocalLLMEngine:
         else:
             lines.append("Confirmed Decisions: None explicitly finalized in the captured discussion.")
         if prop_decs:
-            lines.append("Proposed Solutions & Pending Validations (DO NOT describe these as confirmed!):\n" + "\n".join(f"  - {x}" for x in prop_decs[:8]))
+            lines.append("Proposed Solutions & Pending Validations (NOT finalized — DO NOT describe these as confirmed or finalized!):\n" + "\n".join(f"  - {x}" for x in prop_decs[:8]))
+
+        opts = verified_struct.get("options_discussed") or []
+        pending_opts = [o for o in opts if isinstance(o, dict) and str(o.get("status") or "").lower() in ("proposed", "exploring")]
+        if pending_opts:
+            lines.append("Proposed / Exploring Options (NOT finalized or agreed — DO NOT call these 'agreed' or 'finalized'!):\n" + "\n".join(
+                f"  - [{o.get('status')}] {o.get('option', '')}: {o.get('description', '')}" for o in pending_opts[:6]
+            ))
+        comp_opts = [o for o in opts if isinstance(o, dict) and str(o.get("status") or "").lower() in ("complementary", "not_selected")]
+        if comp_opts:
+            lines.append("Complementary Capabilities & Non-Rejected Alternatives (DO NOT describe these as rejected!):\n" + "\n".join(
+                f"  - [{o.get('status')}] {o.get('option', '')}: {o.get('description', '')}" for o in comp_opts[:6]
+            ))
 
         acts = verified_struct.get("action_items") or []
         if acts:
@@ -783,6 +803,7 @@ class LocalLLMEngine:
         calendar_attendees: str = "",
         calendar_organizer: str = "",
         recording_coverage_note: str = "",
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Evidence-First Single-Source-of-Truth Meeting Intelligence Pipeline (v2.15.0):
@@ -801,17 +822,44 @@ class LocalLLMEngine:
 
         ctx_now = int(getattr(self._server, "active_ctx_size", 16384) or 16384)
         is_cpu = self._server.active_device == "cpu"
-        direct_word_limit = 3400 if ctx_now <= 8192 else (6800 if ctx_now <= 16384 else 10500)
+        accel_label = "Local CPU" if is_cpu else "Local GPU"
+        # At 16,384 ctx, up to 8,500 spoken words (~11,000 tokens) fit comfortably inside one
+        # KV-cached lossless prefix across Call 1B -> Call 2 -> Call 1A (avoiding 5 redundant map windows
+        # on 50-65 minute calls while improving cross-topic coherence!).
+        direct_word_limit = 3400 if ctx_now <= 8192 else (8500 if ctx_now <= 16384 else 11500)
         call_max_tokens = 1550 if ctx_now <= 8192 else (2000 if is_cpu else 2500)
 
-        full_lines: List[str] = []
+        def _emit_stage(msg: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(msg)
+                except Exception:
+                    pass
+
+        # Compact consecutive same-speaker turns (gap <= 12s, <= 750 chars) without dropping a single word:
+        # eliminates ~25-30% redundant [MM:SS|Speaker] token overhead so 1-hour calls prefill well under timeout.
+        merged_turns: List[Tuple[int, str, str, float]] = []
         for s in segments or []:
             txt = str(s.get("text") or "").strip()
             if not txt:
                 continue
-            st = max(0, int(float(s.get("start_time") or 0.0)))
-            mm, ss = divmod(st, 60)
+            st_f = max(0.0, float(s.get("start_time") or 0.0))
+            en_f = max(st_f, float(s.get("end_time") or st_f))
             spk = str(s.get("speaker") or "Speaker").strip()
+            if (
+                merged_turns
+                and merged_turns[-1][1] == spk
+                and (st_f - merged_turns[-1][3]) <= 12.0
+                and (len(merged_turns[-1][2]) + 1 + len(txt)) <= 750
+            ):
+                prev_st, prev_spk, prev_txt, _prev_end = merged_turns[-1]
+                merged_turns[-1] = (prev_st, prev_spk, f"{prev_txt} {txt}", en_f)
+            else:
+                merged_turns.append((int(st_f), spk, txt, en_f))
+
+        full_lines: List[str] = []
+        for st_i, spk, txt, _en_f in merged_turns:
+            mm, ss = divmod(st_i, 60)
             full_lines.append(f"[{mm:02d}:{ss:02d}|{spk}] {txt}")
         if not full_lines:
             return None
@@ -867,6 +915,8 @@ class LocalLLMEngine:
                     self_hint=self_hint,
                     team_hint_str=team_hint_str,
                     max_tokens=call_max_tokens,
+                    progress_cb=progress_cb,
+                    accel_label=accel_label,
                 )
                 if map_results:
                     used_map_reduce = True
@@ -883,13 +933,15 @@ class LocalLLMEngine:
             base_prefix = f"Meeting: {title}\n{date_hint}{self_hint}{team_hint_str}{cov_hint_str}\nTRANSCRIPT:\n{full_transcript_text}"
 
         # Step 2: Structured Extraction FIRST (Call 1B & Call 2 share the exact KV prefix!)
+        _emit_stage(f"Extracting specifications, options & risks ({accel_label})...")
         task1b_risks_questions = (
             "TASK:\nExtract structured Requirements & Spec Changes, Options & Trade-offs, Certainty-Tagged Risks/Constraints, Open Questions, and Non-Duplicate Follow-Ups.\n"
             "STRICT RULES:\n"
             "- CATEGORY ISOLATION: Never blend product categories, size scales, or example codes across unrelated items (e.g. NEVER mix garment sizes into eyewear, NEVER invent example SKU codes not spoken verbatim).\n"
             "- REQUIREMENTS_SPECS: List concrete requested changes to fields, reports, layouts, codes, or workflows (max 8). "
             "Clearly separate `field_label` (heading/column title — note if unchanged!) from `requested_change` (what displayed value or behavior changes). Use `status`: confirmed|requested|proposed|under_review.\n"
-            "- OPTIONS_DISCUSSED: List distinct alternatives or approaches weighed (max 6) with concise pros/cons and `status` (`proposed|exploring|selected|rejected`).\n"
+            "- OPTIONS_DISCUSSED: List distinct alternatives or capabilities weighed (max 6) with concise pros/cons and `status` (`selected|proposed|complementary|exploring|not_selected|rejected`). "
+            "CRITICAL: Mark capabilities that remain valid alongside another workflow as `complementary` (e.g., product-level lab-dip approvals alongside fabric-level approvals; custom/alternate fields available for metadata). Use `not_selected` for an approach simply not chosen as the primary path. ONLY mark `rejected` when a participant explicitly rules it out.\n"
             "- RISKS: Separate EACH concrete risk or system constraint cleanly (max 6). Quote `evidence_quote` FIRST, then set `certainty`:\n"
             "    * `system_constraint` -> known platform/system rule or limitation (e.g., system prevents duplicate color codes on a style).\n"
             "    * `under_investigation` -> technical capability still being checked/verified (set type='risk', NEVER 'blocker'!).\n"
@@ -930,10 +982,11 @@ class LocalLLMEngine:
             "TASK:\nExtract ONLY genuine decisions/proposals and genuine actionable commitments using Chain-of-Fields grounding.\n"
             "CRITICAL RULES:\n"
             "1. DECISIONS vs PROPOSALS (CHAIN-OF-FIELDS): For each item, emit `evidence_quote` and `speaker_modality` FIRST before choosing `status`:\n"
-            "   - `explicitly_agreed` -> `confirmed` ONLY when both sides explicitly agreed with zero remaining hedging.\n"
+            "   - `explicitly_agreed` -> `confirmed`: Capture EVERY genuine mutual agreement where one side asks/proposes and the other explicitly affirms ('yeah, we do want...', 'definitely going to want...', 'just children is fine / okay great', 'correct', 'perfect') with zero remaining deferral.\n"
             "   - `exploring` ('explore', 'thinking of', 'considering', 'look into', 'revisit') -> `under_discussion` (NEVER `confirmed`!).\n"
             "   - `proposed_option` / `customer_request` ('option', 'recommend', 'advise against', 'possible alternative', 'could split', 'I think we can') -> `proposed` (NEVER `confirmed`!).\n"
-            "   - `conditional` ('if we decide', 'depends on', 'talk with the team', 'check with', 'come back to you', 'pending approval') -> `pending_confirmation`.\n"
+            "   - `conditional` ('if we decide', 'depends on', 'talk with the team', 'check with', 'check other customers', 'come back to you', 'leave that flag', 'pending approval') -> `pending_confirmation` (NEVER `confirmed`!).\n"
+            "   - `rejected` -> ONLY when participants explicitly rule out an approach; NEVER mark complementary capabilities as `rejected`.\n"
             "   - NATURAL PHRASING: Write decisions as clean declarative statements (e.g. 'Combine frame and lens colors into a single eyewear color code'). NEVER start a decision with robotic 'Confirm ...'!\n"
             "   - TECHNICAL REASONING: In `rationale`, state the real business or system reason WHY (e.g., 'WFX does not allow duplicate color codes on the same style').\n"
             "2. ATOMIC COMMITMENTS & KIND: Emit `evidence_quote` and `commitment_kind` FIRST:\n"
@@ -945,6 +998,7 @@ class LocalLLMEngine:
             "4. DUE DATES: Put the exact spoken deadline phrase into `due_date_text` ONLY when that date applies to THIS commitment; set null otherwise.\n"
             "5. CONCISENESS: Keep every statement, rationale, description, and evidence_quote crisp (<= 16 words each); max 8 decisions/proposals and max 10 atomic action_items with exact MM:SS timestamp_str."
         )
+        _emit_stage(f"Extracting decisions & action items ({accel_label})...")
         actions_data, tel2 = self._chat_json_with_retry(
             call_name="call2_decisions_actions",
             messages=[
@@ -959,6 +1013,7 @@ class LocalLLMEngine:
         )
 
         # Step 3: Single Authoritative Verification of Structured Facts BEFORE Narrative Synthesis!
+        _emit_stage("Verifying decisions, owners & transcript evidence...")
         struct_bundle: Dict[str, Any] = {
             "risks": list((risk_q_data or {}).get("risks") or []),
             "open_questions": list((risk_q_data or {}).get("open_questions") or []),
@@ -991,12 +1046,13 @@ class LocalLLMEngine:
         verified_anchor = self._build_verified_anchor_text(verified_struct, coverage_note=recording_coverage_note)
 
         # Step 4: Post-Verification Human Narrative Synthesis (Call 1A shares the same base_prefix KV cache!)
+        _emit_stage(f"Writing Brief & Detailed Summary ({accel_label})...")
         task1a_summary = (
             f"{verified_anchor}\n\n"
             f"TASK:\nWrite a clear, natural, human-friendly executive synthesis for this {platform} meeting (Duration: {dur_str}).\n"
             "STRICT CONSISTENCY & HUMAN WRITING RULES:\n"
             "1. SINGLE SOURCE OF TRUTH: Your `brief_summary`, `detailed_summary`, `key_discussion_points`, and `topics` MUST strictly agree with the VERIFIED STRUCTURED INTELLIGENCE above. "
-            "NEVER call a Proposed/Pending item 'confirmed', NEVER invent owners/deadlines, and NEVER reconstruct unrecorded opening discussion.\n"
+            "NEVER call a Proposed/Pending/Under-Investigation item 'confirmed' or 'finalized', NEVER lump a confirmed item and a pending item into one 'finalized' sentence (e.g., if children's card naming was agreed while fitted-headwear separator still needs validation, keep them strictly separate!), NEVER claim a complementary capability was rejected, NEVER invent owners/deadlines, and NEVER reconstruct unrecorded opening discussion.\n"
             "2. ZERO CATEGORY BLENDING & ZERO FABRICATED CODES: Keep each product category's rules strictly separate (e.g. never attach garment size scales to eyewear) and NEVER invent example codes not spoken in the transcript.\n"
             "3. NATURAL CONSULTANT ENGLISH: Write like a sharp human colleague who attended the call — warm, direct, and effortless to scan. "
             "STRICTLY FORBIDDEN PHRASES: 'The primary objective of the session was...', 'The speaker identified...', 'The aforementioned...', 'Confirm ...', or repeating 'The team discussed...' on every sentence. "

@@ -3431,21 +3431,36 @@ class VoxSummaryDeliverablesTab(QWidget):
                 if w is not None:
                     w.deleteLater()
             participants = list(meta.get("participants") or [])
+            spk_attr = meta.get("speaker_attribution") or {}
             if participants:
                 for p in participants[:10]:
                     pname = str(p.get("name") or "").strip()
                     if not pname:
                         continue
+                    tier = str(p.get("identity_tier") or ("unknown" if not p.get("is_identified") else "verified"))
+                    src_lbl = str(p.get("resolution_source") or "").replace("_", " ")
                     if pname.lower().startswith("you"):
                         initials = "ME"
                     else:
                         clean_toks = [re.sub(r"[^A-Za-z0-9]", "", tok) for tok in pname.split()]
                         clean_toks = [tok for tok in clean_toks if tok]
                         initials = "".join(tok[0].upper() for tok in clean_toks[:2]) or "?"
-                    chip = QLabel(f" {initials}  {pname}")
+                    disp_lbl = f"{pname} (inferred)" if tier == "inferred" else pname
+                    chip = QLabel(f" {initials}  {disp_lbl}")
+                    if tier == "verified":
+                        tip = f"Verified speaker ({src_lbl or 'confirmed'})"
+                        chip_bg, chip_fg = t["surface_container"], t["text_primary"]
+                    elif tier == "inferred":
+                        conf_pct = int(round(float(p.get("confidence") or 0.0) * 100))
+                        tip = f"Inferred speaker identity ({src_lbl or 'transcript clue'}{f' · {conf_pct}%' if conf_pct else ''}) — verify in Speakers"
+                        chip_bg, chip_fg = t["status_warning_bg"], t["status_warning_text"]
+                    else:
+                        tip = f"Unidentified speaker cluster ({p.get('raw_speaker') or pname}) — open Speakers to assign a name"
+                        chip_bg, chip_fg = t["surface_container"], t["text_secondary"]
+                    chip.setToolTip(tip)
                     chip.setStyleSheet(
-                        f"font-size: 11.5px; font-weight: 500; color: {t['text_secondary']}; "
-                        f"background-color: {t['surface_container']}; border: 1px solid {t['outline_variant']}; "
+                        f"font-size: 11.5px; font-weight: 500; color: {chip_fg}; "
+                        f"background-color: {chip_bg}; border: 1px solid {t['outline_variant']}; "
                         f"border-radius: 11px; padding: 2px 9px 2px 6px;"
                     )
                     self.participants_strip_layout.addWidget(chip)
@@ -3913,8 +3928,14 @@ class VoxSummaryDeliverablesTab(QWidget):
                 continue
             stat = str(op.get("status") or "exploring").lower()
             st_lbl = str(op.get("status_label") or stat.replace("_", " ").title())
-            st_bg = t["status_success_bg"] if stat == "selected" else (t["status_danger_bg"] if stat == "rejected" else t["status_info_bg"])
-            st_fg = t["status_success_text"] if stat == "selected" else (t["status_danger_text"] if stat == "rejected" else t["status_info_text"])
+            if stat in ("selected", "complementary"):
+                st_bg, st_fg = t["status_success_bg"], t["status_success_text"]
+            elif stat == "rejected":
+                st_bg, st_fg = t["status_danger_bg"], t["status_danger_text"]
+            elif stat == "not_selected":
+                st_bg, st_fg = t["surface_container"], t["text_secondary"]
+            else:
+                st_bg, st_fg = t["status_info_bg"], t["status_info_text"]
             cons_html = (
                 f'<div style="color:{t["text_secondary"]};font-size:12px;margin-top:3px;"><strong>Trade-offs:</strong> '
                 f'{_apply_inline_markdown_html(html.escape(ocons), t, include_timestamp_chips=False)}</div>'
