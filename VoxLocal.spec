@@ -77,6 +77,12 @@ a = Analysis(
         'voxlocal.calendar.mapi_provider',
         'voxlocal.calendar.mock_provider',
         'voxlocal.extensions.mcp_server',
+        'voxlocal.extensions.mcp_auth',
+        'voxlocal.extensions.mcp_tools',
+        'voxlocal.extensions.mcp_stdio',
+        'voxlocal.extensions.mcp_http',
+        'voxlocal.extensions.mcp_tunnel',
+        'voxlocal.extensions.mcp_client_config',
         'voxlocal.audio.devices',
         'voxlocal.audio.chimes',
         'voxlocal.audio.dictation_recorder',
@@ -141,6 +147,7 @@ a = Analysis(
         'voxlocal.ui.hub_pages',
         'voxlocal.ui.notetaker_page',
         'voxlocal.ui.settings_dialog',
+        'voxlocal.ui.mcp_settings_panel',
         'voxlocal.ui.scratchpad_window',
         'voxlocal.ui.notetaker_drawer',
         'voxlocal.ui.onboarding_wizard',
@@ -203,8 +210,57 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
 )
+
+# Lightweight console shim for Windows stdio MCP hosts (Claude Desktop, Antigravity, Gemini CLI, Cursor)
+# Reuses `pyz` from the main Analysis so every voxlocal module is guaranteed available with zero extra
+# dependency duplication and strong LZMA deduplication inside VoxLocal-Setup.exe (zero PyQt6 runtime load).
+a_mcp = Analysis(
+    ['vox_mcp_entry.py'],
+    pathex=[str(ROOT_DIR / 'src'), str(ROOT_DIR)],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        'PyQt6',
+        'torch',
+        'transformers',
+        'faster_whisper',
+        'ctranslate2',
+        'av',
+        'reportlab',
+        'pytest',
+        'playwright',
+        'scipy',
+        'onnxruntime',
+    ],
+    noarchive=False,
+    optimize=0,
+)
+exe_mcp = EXE(
+    pyz,
+    a_mcp.scripts,
+    [],
+    exclude_binaries=True,
+    name='vox-mcp',
+    icon='assets/favicon.ico',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+
 coll = COLLECT(
     exe,
+    exe_mcp,
     a.binaries,
     a.datas,
     strip=False,

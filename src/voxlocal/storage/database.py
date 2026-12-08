@@ -515,6 +515,8 @@ class LocalDatabase:
                 ("calendar_attendees_json", "ALTER TABLE meetings ADD COLUMN calendar_attendees_json TEXT DEFAULT '[]';"),
                 ("live_participant_events_json", "ALTER TABLE meetings ADD COLUMN live_participant_events_json TEXT DEFAULT '[]';"),
                 ("canonical_intelligence_json", "ALTER TABLE meetings ADD COLUMN canonical_intelligence_json TEXT DEFAULT '{}';"),
+                ("mcp_excluded", "ALTER TABLE meetings ADD COLUMN mcp_excluded INTEGER NOT NULL DEFAULT 0;"),
+                ("mcp_enabled", "ALTER TABLE folders ADD COLUMN mcp_enabled INTEGER NOT NULL DEFAULT 1;"),
                 ("raw_text", "ALTER TABLE transcript_segments ADD COLUMN raw_text TEXT DEFAULT '';"),
                 ("raw_speaker", "ALTER TABLE transcript_segments ADD COLUMN raw_speaker TEXT DEFAULT '';"),
                 ("speaker_confidence", "ALTER TABLE transcript_segments ADD COLUMN speaker_confidence REAL DEFAULT NULL;"),
@@ -542,6 +544,72 @@ class LocalDatabase:
                     pass
 
             # Calendar events cache, multi-account registry, and encrypted credential vault
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS mcp_clients (
+                    client_id               TEXT PRIMARY KEY,
+                    name                    TEXT NOT NULL,
+                    client_type             TEXT NOT NULL DEFAULT 'custom',
+                    transport               TEXT NOT NULL DEFAULT 'stdio',
+                    token_hash              TEXT NOT NULL,
+                    token_prefix            TEXT NOT NULL DEFAULT '',
+                    scopes_json             TEXT NOT NULL DEFAULT '["meetings:read","transcripts:read","summaries:read","actions:read","decisions:read","knowledge:read"]',
+                    allowed_folder_ids_json TEXT NOT NULL DEFAULT '[]',
+                    allow_private_notes     INTEGER NOT NULL DEFAULT 0,
+                    allow_calendar          INTEGER NOT NULL DEFAULT 0,
+                    status                  TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'revoked')),
+                    config_target_path      TEXT DEFAULT '',
+                    created_at              TEXT NOT NULL,
+                    last_access_at          TEXT DEFAULT '',
+                    call_count              INTEGER NOT NULL DEFAULT 0,
+                    revoked_at              TEXT DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_mcp_clients_token_hash ON mcp_clients(token_hash);
+                CREATE INDEX IF NOT EXISTS idx_mcp_clients_status ON mcp_clients(status);
+
+                CREATE TABLE IF NOT EXISTS mcp_audit_log (
+                    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_id               TEXT NOT NULL,
+                    client_name             TEXT NOT NULL,
+                    tool_name               TEXT NOT NULL,
+                    query_summary           TEXT DEFAULT '',
+                    meeting_ids_json        TEXT DEFAULT '[]',
+                    status                  TEXT NOT NULL CHECK(status IN ('allowed', 'denied', 'error')),
+                    error_code              TEXT DEFAULT '',
+                    result_bytes            INTEGER NOT NULL DEFAULT 0,
+                    latency_ms              INTEGER NOT NULL DEFAULT 0,
+                    created_at              TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_mcp_audit_client ON mcp_audit_log(client_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+                    oauth_client_id         TEXT PRIMARY KEY,
+                    client_name             TEXT NOT NULL DEFAULT 'Remote MCP Client',
+                    redirect_uris_json      TEXT NOT NULL DEFAULT '[]',
+                    grant_types_json        TEXT NOT NULL DEFAULT '["authorization_code","refresh_token"]',
+                    token_endpoint_auth     TEXT NOT NULL DEFAULT 'none',
+                    created_at              TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mcp_oauth_grants (
+                    grant_id                TEXT PRIMARY KEY,
+                    client_id               TEXT NOT NULL,
+                    oauth_client_id         TEXT NOT NULL DEFAULT '',
+                    oauth_client_name       TEXT NOT NULL DEFAULT '',
+                    redirect_uri            TEXT NOT NULL DEFAULT '',
+                    code_challenge          TEXT DEFAULT '',
+                    access_token_hash       TEXT NOT NULL,
+                    refresh_token_hash      TEXT DEFAULT '',
+                    scopes_json             TEXT NOT NULL DEFAULT '[]',
+                    expires_at              TEXT NOT NULL,
+                    revoked_at              TEXT DEFAULT '',
+                    created_at              TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_mcp_oauth_access_hash ON mcp_oauth_grants(access_token_hash);
+                CREATE INDEX IF NOT EXISTS idx_mcp_oauth_refresh_hash ON mcp_oauth_grants(refresh_token_hash);
+                """
+            )
             existing_cal_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(calendar_events)").fetchall()
             }
@@ -5792,6 +5860,487 @@ class LocalDatabase:
                 else:
                     row = conn.execute("SELECT COUNT(*) FROM ask_vox_messages WHERE archived = 0").fetchone()
             return int(row[0] if row else 0)
+
+    # ------------------------------------------------------------------
+    # VOX Connect (MCP) Clients, Permissions, OAuth 2.1 & Audit Log
+    # ------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def mcp_readonly_conn(self) -> Iterator[sqlite3.Connection]:
+        """
+        Yield a SQLite connection with database-engine-enforced PRAGMA query_only = ON
+        so no MCP tool query can mutate or delete user data.
+        """
+        if self._is_memory and self._mem_conn is not None:
+            with self._lock:
+                self._mem_conn.execute("PRAGMA query_only = ON;")
+                try:
+                    yield self._mem_conn
+                finally:
+                    self._mem_conn.execute("PRAGMA query_only = OFF;")
+            return
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA query_only = ON;")
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def open_mcp_readonly_connection(self) -> sqlite3.Connection:
+        """
+        Return a dedicated SQLite connection with database-engine-enforced
+        PRAGMA query_only = ON for file-backed databases.
+        """
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA query_only = ON;")
+        return conn
+
+    def set_folder_mcp_enabled(self, folder_id: int, enabled: bool) -> bool:
+        val = 1 if enabled else 0
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE folders SET mcp_enabled = ? WHERE id = ?",
+                (val, int(folder_id)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def set_meeting_mcp_excluded(self, meeting_id: int, excluded: bool) -> bool:
+        val = 1 if excluded else 0
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE meetings SET mcp_excluded = ? WHERE id = ?",
+                (val, int(meeting_id)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def get_mcp_allowed_meeting_ids(
+        self,
+        allowed_folder_ids: Optional[List[int]] = None,
+    ) -> List[int]:
+        """
+        Return all meeting IDs visible to an MCP client after enforcing:
+        - meetings.mcp_excluded == 0
+        - folder_id IS NULL OR folders.mcp_enabled == 1
+        - optional client-specific allowed_folder_ids allowlist
+        """
+        with self.mcp_readonly_conn() as conn:
+            clauses = [
+                "COALESCE(m.mcp_excluded, 0) = 0",
+                "(m.folder_id IS NULL OR COALESCE(f.mcp_enabled, 1) = 1)",
+            ]
+            params: List[Any] = []
+            if allowed_folder_ids:
+                clean_ids = [int(fid) for fid in allowed_folder_ids if fid is not None]
+                if clean_ids:
+                    phs = ",".join("?" for _ in clean_ids)
+                    clauses.append(f"m.folder_id IN ({phs})")
+                    params.extend(clean_ids)
+            sql = f"""
+                SELECT m.id
+                FROM meetings m
+                LEFT JOIN folders f ON m.folder_id = f.id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY m.id DESC
+            """
+            rows = conn.execute(sql, params).fetchall()
+            return [int(r["id"]) for r in rows]
+
+    def create_mcp_client(
+        self,
+        *,
+        client_id: str,
+        name: str,
+        client_type: str,
+        transport: str,
+        token_hash: str,
+        token_prefix: str,
+        scopes: Optional[List[str]] = None,
+        allowed_folder_ids: Optional[List[int]] = None,
+        allow_private_notes: bool = False,
+        allow_calendar: bool = False,
+        config_target_path: str = "",
+    ) -> Dict[str, Any]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        default_scopes = [
+            "meetings:read",
+            "transcripts:read",
+            "summaries:read",
+            "actions:read",
+            "decisions:read",
+            "knowledge:read",
+        ]
+        scope_list = list(scopes) if scopes is not None else default_scopes
+        if allow_calendar and "calendar:read" not in scope_list:
+            scope_list.append("calendar:read")
+        if allow_private_notes and "notes:read" not in scope_list:
+            scope_list.append("notes:read")
+        folder_list = [int(f) for f in (allowed_folder_ids or [])]
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mcp_clients (
+                    client_id, name, client_type, transport, token_hash, token_prefix,
+                    scopes_json, allowed_folder_ids_json, allow_private_notes, allow_calendar,
+                    status, config_target_path, created_at, last_access_at, call_count, revoked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, '', 0, '')
+                """,
+                (
+                    str(client_id),
+                    str(name).strip() or "MCP Client",
+                    str(client_type or "custom").strip().lower(),
+                    str(transport or "stdio").strip().lower(),
+                    str(token_hash),
+                    str(token_prefix),
+                    json.dumps(scope_list),
+                    json.dumps(folder_list),
+                    1 if allow_private_notes else 0,
+                    1 if allow_calendar else 0,
+                    str(config_target_path or ""),
+                    now,
+                ),
+            )
+            conn.commit()
+        return self.get_mcp_client(client_id) or {}
+
+    @staticmethod
+    def _hydrate_mcp_client(row: Any) -> Dict[str, Any]:
+        item = dict(row)
+        try:
+            item["scopes"] = json.loads(item.get("scopes_json") or "[]")
+        except Exception:
+            item["scopes"] = []
+        try:
+            item["allowed_folder_ids"] = [int(x) for x in json.loads(item.get("allowed_folder_ids_json") or "[]")]
+        except Exception:
+            item["allowed_folder_ids"] = []
+        item["allow_private_notes"] = bool(item.get("allow_private_notes"))
+        item["allow_calendar"] = bool(item.get("allow_calendar"))
+        return item
+
+    def get_mcp_client(self, client_id: str) -> Optional[Dict[str, Any]]:
+        with self._read_connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mcp_clients WHERE client_id = ?",
+                (str(client_id),),
+            ).fetchone()
+            return self._hydrate_mcp_client(row) if row else None
+
+    def find_mcp_client_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        if not token_hash:
+            return None
+        with self._read_connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mcp_clients WHERE token_hash = ? LIMIT 1",
+                (str(token_hash),),
+            ).fetchone()
+            return self._hydrate_mcp_client(row) if row else None
+
+    def list_mcp_clients(self, include_revoked: bool = False) -> List[Dict[str, Any]]:
+        with self._read_connect() as conn:
+            if include_revoked:
+                rows = conn.execute(
+                    "SELECT * FROM mcp_clients ORDER BY created_at DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM mcp_clients WHERE status != 'revoked' ORDER BY created_at DESC"
+                ).fetchall()
+            return [self._hydrate_mcp_client(r) for r in rows]
+
+    def update_mcp_client(
+        self,
+        client_id: str,
+        *,
+        name: Optional[str] = None,
+        status: Optional[str] = None,
+        scopes: Optional[List[str]] = None,
+        allowed_folder_ids: Optional[List[int]] = None,
+        allow_private_notes: Optional[bool] = None,
+        allow_calendar: Optional[bool] = None,
+        token_hash: Optional[str] = None,
+        token_prefix: Optional[str] = None,
+        config_target_path: Optional[str] = None,
+    ) -> bool:
+        sets: List[str] = []
+        params: List[Any] = []
+        if name is not None:
+            sets.append("name = ?")
+            params.append(str(name).strip())
+        if status is not None and status in ("active", "paused", "revoked"):
+            sets.append("status = ?")
+            params.append(status)
+            if status == "revoked":
+                sets.append("revoked_at = ?")
+                params.append(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        if scopes is not None:
+            sets.append("scopes_json = ?")
+            params.append(json.dumps(list(scopes)))
+        if allowed_folder_ids is not None:
+            sets.append("allowed_folder_ids_json = ?")
+            params.append(json.dumps([int(f) for f in allowed_folder_ids]))
+        if allow_private_notes is not None:
+            sets.append("allow_private_notes = ?")
+            params.append(1 if allow_private_notes else 0)
+        if allow_calendar is not None:
+            sets.append("allow_calendar = ?")
+            params.append(1 if allow_calendar else 0)
+        if token_hash is not None:
+            sets.append("token_hash = ?")
+            params.append(str(token_hash))
+        if token_prefix is not None:
+            sets.append("token_prefix = ?")
+            params.append(str(token_prefix))
+        if config_target_path is not None:
+            sets.append("config_target_path = ?")
+            params.append(str(config_target_path))
+        if not sets:
+            return False
+        params.append(str(client_id))
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE mcp_clients SET {', '.join(sets)} WHERE client_id = ?",
+                params,
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def revoke_mcp_client(self, client_id: str) -> bool:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE mcp_clients SET status = 'revoked', revoked_at = ? WHERE client_id = ?",
+                (now, str(client_id)),
+            )
+            conn.execute(
+                "UPDATE mcp_oauth_grants SET revoked_at = ? WHERE client_id = ? AND revoked_at = ''",
+                (now, str(client_id)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def touch_mcp_client_access(self, client_id: str) -> None:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE mcp_clients SET last_access_at = ?, call_count = call_count + 1 WHERE client_id = ?",
+                (now, str(client_id)),
+            )
+            conn.commit()
+
+    def log_mcp_audit(
+        self,
+        *,
+        client_id: str,
+        client_name: str,
+        tool_name: str,
+        status: str,
+        query_summary: str = "",
+        meeting_ids: Optional[List[int]] = None,
+        error_code: str = "",
+        result_bytes: int = 0,
+        latency_ms: int = 0,
+    ) -> int:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        clean_status = status if status in ("allowed", "denied", "error") else "error"
+        mids = [int(m) for m in (meeting_ids or [])[:50]]
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO mcp_audit_log (
+                    client_id, client_name, tool_name, query_summary, meeting_ids_json,
+                    status, error_code, result_bytes, latency_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(client_id or "unknown"),
+                    str(client_name or "Unknown Client"),
+                    str(tool_name or ""),
+                    str(query_summary or "")[:120],
+                    json.dumps(mids),
+                    clean_status,
+                    str(error_code or "")[:64],
+                    max(0, int(result_bytes)),
+                    max(0, int(latency_ms)),
+                    now,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_mcp_audit_logs(
+        self,
+        limit: int = 100,
+        client_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        lim = max(1, min(int(limit), 500))
+        with self._read_connect() as conn:
+            if client_id:
+                rows = conn.execute(
+                    "SELECT * FROM mcp_audit_log WHERE client_id = ? ORDER BY id DESC LIMIT ?",
+                    (str(client_id), lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM mcp_audit_log ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["meeting_ids"] = json.loads(item.get("meeting_ids_json") or "[]")
+            except Exception:
+                item["meeting_ids"] = []
+            out.append(item)
+        return out
+
+    def prune_mcp_audit_logs(self, retention_days: int = 90) -> int:
+        days = max(1, int(retention_days))
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM mcp_audit_log WHERE created_at < ?", (cutoff,))
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def register_mcp_oauth_client(
+        self,
+        *,
+        oauth_client_id: str,
+        client_name: str,
+        redirect_uris: List[str],
+        grant_types: Optional[List[str]] = None,
+        token_endpoint_auth: str = "none",
+    ) -> Dict[str, Any]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        gtypes = grant_types or ["authorization_code", "refresh_token"]
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO mcp_oauth_clients (
+                    oauth_client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(oauth_client_id),
+                    str(client_name or "Remote MCP Client")[:120],
+                    json.dumps(list(redirect_uris or [])),
+                    json.dumps(list(gtypes)),
+                    str(token_endpoint_auth or "none"),
+                    now,
+                ),
+            )
+            conn.commit()
+        return self.get_mcp_oauth_client(oauth_client_id) or {}
+
+    def get_mcp_oauth_client(self, oauth_client_id: str) -> Optional[Dict[str, Any]]:
+        with self._read_connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mcp_oauth_clients WHERE oauth_client_id = ?",
+                (str(oauth_client_id),),
+            ).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            try:
+                item["redirect_uris"] = json.loads(item.get("redirect_uris_json") or "[]")
+            except Exception:
+                item["redirect_uris"] = []
+            try:
+                item["grant_types"] = json.loads(item.get("grant_types_json") or "[]")
+            except Exception:
+                item["grant_types"] = []
+            return item
+
+    def save_mcp_oauth_grant(
+        self,
+        *,
+        grant_id: str,
+        client_id: str,
+        oauth_client_id: str,
+        oauth_client_name: str,
+        redirect_uri: str,
+        access_token_hash: str,
+        refresh_token_hash: str,
+        scopes: List[str],
+        expires_at: str,
+        code_challenge: str = "",
+    ) -> None:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO mcp_oauth_grants (
+                    grant_id, client_id, oauth_client_id, oauth_client_name, redirect_uri,
+                    code_challenge, access_token_hash, refresh_token_hash, scopes_json,
+                    expires_at, revoked_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+                """,
+                (
+                    str(grant_id),
+                    str(client_id),
+                    str(oauth_client_id),
+                    str(oauth_client_name),
+                    str(redirect_uri),
+                    str(code_challenge),
+                    str(access_token_hash),
+                    str(refresh_token_hash),
+                    json.dumps(list(scopes or [])),
+                    str(expires_at),
+                    now,
+                ),
+            )
+            conn.commit()
+
+    def find_mcp_oauth_grant_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        if not token_hash:
+            return None
+        with self._read_connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mcp_oauth_grants WHERE access_token_hash = ? AND revoked_at = '' LIMIT 1",
+                (str(token_hash),),
+            ).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            try:
+                item["scopes"] = json.loads(item.get("scopes_json") or "[]")
+            except Exception:
+                item["scopes"] = []
+            return item
+
+    def find_mcp_oauth_grant_by_refresh_hash(self, refresh_hash: str) -> Optional[Dict[str, Any]]:
+        if not refresh_hash:
+            return None
+        with self._read_connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM mcp_oauth_grants WHERE refresh_token_hash = ? AND revoked_at = '' LIMIT 1",
+                (str(refresh_hash),),
+            ).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            try:
+                item["scopes"] = json.loads(item.get("scopes_json") or "[]")
+            except Exception:
+                item["scopes"] = []
+            return item
+
+    def revoke_mcp_oauth_grant(self, grant_id: str) -> bool:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE mcp_oauth_grants SET revoked_at = ? WHERE grant_id = ?",
+                (now, str(grant_id)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
 
 
 

@@ -178,7 +178,7 @@ def test_track4_mcp_server_fails_closed_without_bearer_token(tmp_path):
             {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
             auth_header=f"Bearer {srv.session_token}",
         )
-        assert "result" in res_ok and len(res_ok["result"]["tools"]) == 4
+        assert "result" in res_ok and len(res_ok["result"]["tools"]) >= 4
     finally:
         db.close()
 

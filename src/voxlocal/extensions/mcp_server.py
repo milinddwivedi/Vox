@@ -1,43 +1,46 @@
 """
-Local Model Context Protocol (MCP) Server for VoxLocal.
-Enables authorized local desktop AI tools (Claude Desktop, ChatGPT Desktop, Cursor)
-to query meeting knowledge over loopback transport under strict user surveillance.
+VOX Connect — Local-First Model Context Protocol (MCP) Server.
 
-Core Security Guarantees (VOX_INTEGRATION_SECURITY_SPEC.md §3):
-1. Loopback-Only Invariant: Binds strictly to 127.0.0.1; rejects external interfaces.
-2. Cryptographic Session Token: Requires 256-bit bearer token for authentication.
-3. Absolute Voice Typing Dictation Isolation: Personal voice typing dictations are
-   permanently quarantined. Zero endpoints, queries, or tools access dictations.
-4. Interactive Authorization & Preview: External queries require user consent
-   (Allow Once, Allow for Session [1 hr], Deny) with raw payload preview.
-5. Tab 1 "My Thoughts" Locked by Default: Suppressed from external AI unless
-   explicit per-meeting authorization (allow_external_mcp = 1) is granted.
+Supports:
+- MCP JSON-RPC 2.0 protocol versions: 2025-06-18 (default), 2025-03-26, and 2024-11-05.
+- 9 core personal-knowledge tools + opt-in calendar prep + 4 MCP prompts + read-only resources.
+- Per-client 256-bit SHA-256 tokens + OAuth 2.1 tokens + legacy session token compatibility.
+- Strict loopback enforcement, rate limiting, persistent local audit log, global pause kill switch.
+- Absolute voice-typing dictation quarantine & database-enforced PRAGMA query_only = ON.
 """
 
 from __future__ import annotations
 
 import json
 import secrets
-import sqlite3
 import time
-from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from voxlocal import __version__ as VOX_VERSION
 from voxlocal.core.logger import get_logger
+from voxlocal.extensions.mcp_auth import (
+    AuthenticatedClient,
+    McpClientManager,
+    McpOAuth2Manager,
+    strip_bearer_prefix,
+)
+from voxlocal.extensions.mcp_tools import (
+    MCP_CORE_TOOLS,
+    MCP_LEGACY_TOOLS,
+    MCP_PROMPTS,
+    READ_ONLY_ANNOTATIONS,
+    DictationQuarantineViolationError,
+    McpAuthorizationError,
+    McpToolSpec,
+    VoxMcpToolExecutor,
+    build_prompt_messages,
+    verify_dictation_quarantine,
+)
 
 logger = get_logger("extensions.mcp")
 
-
-class DictationQuarantineViolationError(PermissionError):
-    """Raised when an external MCP query attempts to access quarantined voice typing dictations."""
-    pass
-
-
-class McpAuthorizationError(PermissionError):
-    """Raised when an MCP tool call is rejected by the user or lacks authorization."""
-    pass
+SUPPORTED_PROTOCOL_VERSIONS: Tuple[str, ...] = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 
 class AuthorizationDecision(str, Enum):
@@ -47,79 +50,21 @@ class AuthorizationDecision(str, Enum):
     DENIED = "deny"
 
 
-@dataclass
-class McpToolDefinition:
-    name: str
-    description: str
-    input_schema: Dict[str, Any]
-    required_scope: str
-
-
-# The four authorized meeting intelligence tools
-MCP_TOOL_DEFINITIONS: List[McpToolDefinition] = [
-    McpToolDefinition(
-        name="vox_list_meetings",
-        description="List metadata for recorded meetings (id, title, platform, date, duration, attendees). Zero transcript text returned.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "limit": {"type": "integer", "description": "Maximum number of meetings to return", "default": 10},
-                "offset": {"type": "integer", "description": "Number of meetings to skip", "default": 0},
-                "query": {"type": "string", "description": "Optional search filter on title or topic"},
-            },
-        },
-        required_scope="meetings:list",
-    ),
-    McpToolDefinition(
-        name="vox_get_meeting_summary",
-        description="Retrieve executive summary, confirmed decisions, grounded action items, and risks for a specific meeting. Suppresses internal personal thoughts.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "meeting_id": {"type": "integer", "description": "Unique identifier of the meeting"},
-            },
-            "required": ["meeting_id"],
-        },
-        required_scope="meetings:summary",
-    ),
-    McpToolDefinition(
-        name="vox_search_transcripts",
-        description="Search meeting transcript segments matching a query using full-text search with speaker tags, quotes, and timestamps.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Search keyword or topic"},
-                "meeting_id": {"type": "integer", "description": "Optional meeting ID to narrow scope"},
-                "limit": {"type": "integer", "description": "Maximum snippets to return", "default": 5},
-            },
-            "required": ["query"],
-        },
-        required_scope="transcripts:search",
-    ),
-    McpToolDefinition(
-        name="vox_get_my_thoughts",
-        description="Retrieve Tab 1 personal scratchpad notes. LOCKED BY DEFAULT: only accessible if user explicitly enabled allow_external_mcp on this meeting.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "meeting_id": {"type": "integer", "description": "Unique identifier of the meeting"},
-            },
-            "required": ["meeting_id"],
-        },
-        required_scope="thoughts:read",
-    ),
-]
+# Backward-compatible export expected by existing imports/tests
+McpToolDefinition = McpToolSpec
+MCP_TOOL_DEFINITIONS: List[McpToolSpec] = list(MCP_CORE_TOOLS)
 
 
 class VoxMcpServer:
     """
-    Local-first Model Context Protocol (MCP) Server for VoxLocal.
-    Serves JSON-RPC 2.0 requests over stdio or loopback SSE (127.0.0.1).
+    Production Local-First Model Context Protocol (MCP) Server for VOX.
+    Dispatches JSON-RPC 2.0 requests from stdio (`vox-mcp.exe`), loopback Streamable HTTP,
+    or the opt-in OAuth 2.1 remote bridge.
     """
 
-    PROTOCOL_VERSION = "2024-11-05"
-    SERVER_NAME = "vox-local-mcp"
-    SERVER_VERSION = "1.0.0"
+    PROTOCOL_VERSION = "2025-06-18"
+    SERVER_NAME = "vox-mcp"
+    SERVER_VERSION = VOX_VERSION
     HOST = "127.0.0.1"
 
     def __init__(
@@ -127,90 +72,81 @@ class VoxMcpServer:
         db: Any,
         session_token: Optional[str] = None,
         auth_handler: Optional[Callable[[str, Dict[str, Any], Any], AuthorizationDecision]] = None,
+        *,
+        knowledge_store: Optional[Any] = None,
+        is_enabled_fn: Optional[Callable[[], bool]] = None,
+        on_activity: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.db = db
-        # Cryptographically secure 256-bit random session token (64 hex characters)
+        self.knowledge_store = knowledge_store
         self.session_token: str = session_token or secrets.token_hex(32)
         self.auth_handler = auth_handler
-        self._session_auth_cache: Dict[str, float] = {}  # key -> timestamp (expires after 3600s)
-        self._tools = {t.name: t for t in MCP_TOOL_DEFINITIONS}
+        self._is_enabled_fn = is_enabled_fn
+        self._on_activity = on_activity
+        self._session_auth_cache: Dict[str, float] = {}
         self.host = "127.0.0.1"
 
+        self.client_manager = McpClientManager(db)
+        self.oauth_manager = McpOAuth2Manager(db, self.client_manager)
+        self.executor = VoxMcpToolExecutor(db, knowledge_store=knowledge_store)
+
+        self._core_tools: Dict[str, McpToolSpec] = {t.name: t for t in MCP_CORE_TOOLS}
+        self._all_tools: Dict[str, McpToolSpec] = {
+            **self._core_tools,
+            **{t.name: t for t in MCP_LEGACY_TOOLS},
+        }
+        self._tools = self._all_tools
+
+    # ------------------------------------------------------------------
+    # Backward-Compatible Token & Security Helpers
+    # ------------------------------------------------------------------
+
     def generate_session_token(self) -> str:
-        """Generate and assign a new 256-bit cryptographic hex session token."""
         self.session_token = secrets.token_hex(32)
         return self.session_token
 
     def validate_token(self, token: Optional[str]) -> bool:
-        """Alias for validate_auth_token."""
         return self.validate_auth_token(token)
 
-    def execute_tool(self, tool_name: str, params: Dict[str, Any], token: Optional[str] = None) -> Any:
-        """Execute MCP tool after enforcing dictation quarantine and token authentication."""
-        self.verify_dictation_quarantine(tool_name, params)
-        if not self.validate_auth_token(token):
-            raise McpAuthorizationError("Invalid or missing session token.")
-        return self.call_tool(tool_name, params)
+    def validate_auth_token(self, token: Optional[str]) -> bool:
+        return self.authenticate(token) is not None
 
-    def check_thoughts_authorization(self, meeting_id: int) -> AuthorizationDecision:
-        """Check if meeting allows external MCP query of Tab 1 ('My Thoughts'). Returns DENIED by default."""
-        try:
-            with self.db._lock, self.db._connect() as conn:
-                row = conn.execute(
-                    "SELECT allow_external_mcp FROM my_thoughts WHERE meeting_id = ? ORDER BY id DESC LIMIT 1",
-                    (int(meeting_id),),
-                ).fetchone()
-                if row and dict(row).get("allow_external_mcp"):
-                    return AuthorizationDecision.ALLOW_SESSION
-        except Exception:
-            pass
-        return AuthorizationDecision.DENIED
-
-    # ----------------------------------------------------------------------
-    # Security Validation & Boundaries
-    # ----------------------------------------------------------------------
+    def authenticate(self, token: Optional[str]) -> Optional[AuthenticatedClient]:
+        return self.client_manager.authenticate_token(
+            token,
+            legacy_session_token=self.session_token,
+        )
 
     def validate_loopback_address(self, client_ip: str) -> bool:
-        """Enforce strict loopback-only invariant (127.0.0.1 or ::1)."""
         clean_ip = (client_ip or "").strip()
-        if clean_ip in ("127.0.0.1", "::1", "localhost", "testclient"):
+        if clean_ip in ("127.0.0.1", "::1", "localhost", "testclient", "stdio"):
             return True
         logger.warning("Rejected non-loopback MCP connection attempt from: %s", clean_ip)
         return False
 
-    def validate_auth_token(self, token: Optional[str]) -> bool:
-        """Validate bearer session token using constant-time comparison with strict prefix stripping."""
-        if not token or not isinstance(token, str):
-            return False
-        stripped = token.strip()
-        if stripped.lower().startswith("bearer "):
-            clean_token = stripped[7:].strip()
-        else:
-            clean_token = stripped
-        if not clean_token:
-            return False
-        return secrets.compare_digest(clean_token, self.session_token)
-
     def verify_dictation_quarantine(self, tool_name: str, params: Dict[str, Any]) -> None:
-        """
-        NON-NEGOTIABLE SECURITY INVARIANT:
-        Personal voice typing dictations are strictly quarantined.
-        Zero MCP tools, endpoints, or parameters may access dictation data.
-        """
-        # 1. Prohibit any tool name referencing voice typing or dictation
-        forbidden_terms = ("dictation", "voice_typing", "voicetyping", "ephemeral", "whisper_paste", "key_injection")
-        name_lower = tool_name.lower()
-        if any(term in name_lower for term in forbidden_terms):
-            raise DictationQuarantineViolationError(
-                f"Dictation Quarantine Boundary Violation: Tool '{tool_name}' attempts to access personal voice typing data."
-            )
+        verify_dictation_quarantine(tool_name, params)
 
-        # 2. Prohibit queries explicitly targeting dictation storage
-        serialized_params = json.dumps(params).lower()
-        if "dictation_history" in serialized_params or "voice_typing" in serialized_params:
-            raise DictationQuarantineViolationError(
-                "Dictation Quarantine Boundary Violation: Parameter targets voice typing dictation tables."
-            )
+    def is_mcp_enabled(self) -> bool:
+        if self._is_enabled_fn is not None:
+            try:
+                return bool(self._is_enabled_fn())
+            except Exception:
+                return True
+        return True
+
+    def check_thoughts_authorization(self, meeting_id: int) -> AuthorizationDecision:
+        try:
+            with self.db.mcp_readonly_conn() as conn:
+                row = conn.execute(
+                    "SELECT allow_external_mcp FROM my_thoughts WHERE meeting_id = ? ORDER BY id DESC LIMIT 1",
+                    (int(meeting_id),),
+                ).fetchone()
+                if row and bool(row["allow_external_mcp"]):
+                    return AuthorizationDecision.ALLOW_SESSION
+        except Exception:
+            pass
+        return AuthorizationDecision.DENIED
 
     def check_authorization(
         self,
@@ -218,38 +154,18 @@ class VoxMcpServer:
         params: Dict[str, Any],
         client_info: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """
-        Interactive User Preview & Consent Enforcement.
-        Checks session cache, then prompts user via auth_handler if registered.
-        """
         meeting_id = params.get("meeting_id")
         cache_key = f"{tool_name}:{meeting_id}"
-
         now = time.monotonic()
-        # Check active 1-hour session cache
         if cache_key in self._session_auth_cache:
-            granted_at = self._session_auth_cache[cache_key]
-            if now - granted_at <= 3600.0:
-                logger.info("MCP tool execution granted via 1-hour session cache: %s", cache_key)
+            if now - self._session_auth_cache[cache_key] <= 3600.0:
                 return True
-            else:
-                del self._session_auth_cache[cache_key]
+            del self._session_auth_cache[cache_key]
 
-        # If no auth_handler registered (e.g. headless default), require explicit approval
         if self.auth_handler is None:
-            # For personal thoughts, verify if allow_external_mcp was enabled on this meeting
             if tool_name == "vox_get_my_thoughts":
-                if meeting_id is not None and hasattr(self.db, "_connect"):
-                    try:
-                        with self.db._lock, self.db._connect() as conn:
-                            row = conn.execute(
-                                "SELECT allow_external_mcp FROM my_thoughts WHERE meeting_id = ? ORDER BY id DESC LIMIT 1",
-                                (int(meeting_id),),
-                            ).fetchone()
-                            if row and row["allow_external_mcp"]:
-                                return True
-                    except Exception:
-                        pass
+                if meeting_id is not None:
+                    return self.check_thoughts_authorization(int(meeting_id)) == AuthorizationDecision.ALLOW_SESSION
                 return False
             return True
 
@@ -257,222 +173,240 @@ class VoxMcpServer:
         if decision == AuthorizationDecision.ALLOW_SESSION:
             self._session_auth_cache[cache_key] = now
             return True
-        elif decision == AuthorizationDecision.ALLOW_ONCE:
+        if decision == AuthorizationDecision.ALLOW_ONCE:
             return True
-        else:
-            logger.warning("User DENIED MCP tool execution: %s %s", tool_name, params)
-            return False
+        return False
 
-    # ----------------------------------------------------------------------
-    # Tool Implementations
-    # ----------------------------------------------------------------------
+    def execute_tool(self, tool_name: str, params: Dict[str, Any], token: Optional[str] = None) -> Any:
+        self.verify_dictation_quarantine(tool_name, params)
+        client = self.authenticate(token)
+        if client is None:
+            raise McpAuthorizationError("Invalid or missing session token.")
+        payload, _touched = self._dispatch_tool(tool_name, params, client)
+        return payload
+
+    # ------------------------------------------------------------------
+    # Direct Convenience Methods (Backward Compatible)
+    # ------------------------------------------------------------------
+
+    def _legacy_client(self) -> AuthenticatedClient:
+        return AuthenticatedClient(
+            client_id="legacy_direct",
+            name="Direct Caller",
+            client_type="custom",
+            transport="local",
+            allow_private_notes=True,
+            allow_calendar=True,
+            is_legacy_session=True,
+        )
 
     def list_meetings(self, limit: int = 10, offset: int = 0, query: Optional[str] = None) -> List[Dict[str, Any]]:
-        """List meeting metadata without transcript text."""
-        limit = max(1, min(limit, 50))
-        offset = max(0, offset)
-
-        if hasattr(self.db, "_connect"):
-            with self.db._lock, self.db._connect() as conn:
-                clauses = ["1=1"]
-                p_list: List[Any] = []
-                if query:
-                    clauses.append("(title LIKE ? OR topics LIKE ?)")
-                    term = f"%{query.strip()}%"
-                    p_list.extend([term, term])
-                where_str = " AND ".join(clauses)
-                p_list.extend([limit, offset])
-
-                rows = conn.execute(
-                    f"""
-                    SELECT id, title, source_platform AS platform, created_at AS date,
-                           duration_sec AS duration, topics
-                    FROM meetings
-                    WHERE {where_str}
-                    ORDER BY id DESC LIMIT ? OFFSET ?
-                    """,
-                    p_list,
-                ).fetchall()
-                results = []
-                for r in rows:
-                    item = dict(r)
-                    m_id = item["id"]
-                    speakers = []
-                    if hasattr(self.db, "get_meeting_speakers"):
-                        speakers = self.db.get_meeting_speakers(m_id)
-                    item["attendees"] = speakers
-                    results.append(item)
-                return results
-
-        return []
+        payload, _ = self.executor.search_meetings(self._legacy_client(), query=query, limit=limit, offset=offset)
+        return list((payload.get("data") or {}).get("meetings") or [])
 
     def get_meeting_summary(self, meeting_id: int) -> Dict[str, Any]:
-        """
-        Retrieve executive MoM, decisions, action items, and risks.
-        GUARANTEE: Suppresses all internal Tab 1 scratchpad thoughts.
-        """
-        if not hasattr(self.db, "get_meeting"):
-            raise ValueError("Database does not support get_meeting")
+        payload, _ = self.executor.get_meeting_summary(self._legacy_client(), meeting_id=int(meeting_id))
+        return dict(payload.get("data") or {})
 
-        m = self.db.get_meeting(meeting_id)
-        if not m:
-            raise KeyError(f"Meeting #{meeting_id} not found")
-
-        # Suppress notes completely
-        clean_m = dict(m)
-        clean_m.pop("notes", None)
-
-        # Retrieve action items
-        actions = []
-        if hasattr(self.db, "list_action_items"):
-            actions = self.db.list_action_items(meeting_id=meeting_id)
-
-        # Retrieve decisions
-        decisions = []
-        if hasattr(self.db, "list_decisions"):
-            decisions = self.db.list_decisions(meeting_id=meeting_id)
-
-        # Retrieve risks and blockers
-        risks_and_blockers = []
-        if hasattr(self.db, "list_risks_and_blockers"):
-            risks_and_blockers = self.db.list_risks_and_blockers(meeting_id=meeting_id)
-
-        return {
-            "meeting_id": meeting_id,
-            "title": clean_m.get("title", ""),
-            "date": clean_m.get("created_at", ""),
-            "duration_sec": clean_m.get("duration_sec", 0.0),
-            "platform": clean_m.get("source_platform", "Desktop"),
-            "summary_locked": str(clean_m.get("llm_fallback_reason") or "").startswith("ai_summary_locked:"),
-            "executive_summary": clean_m.get("summary", ""),
-            "decisions": [
-                {
-                    "id": d.get("id"),
-                    "decision": d.get("decision"),
-                    "rationale": d.get("rationale"),
-                    "status": d.get("status", "confirmed"),
-                    "evolution": d.get("evolution_relationship", "new"),
-                    "evidence_quote": d.get("evidence_quote", ""),
-                }
-                for d in decisions
-            ],
-            "action_items": [
-                {
-                    "id": a.get("id"),
-                    "description": a.get("description"),
-                    "owner": a.get("owner", "Unassigned"),
-                    "due_date": a.get("due_date", "TBD"),
-                    "status": a.get("status", "pending"),
-                    "evidence_quote": a.get("evidence_quote", ""),
-                }
-                for a in actions
-            ],
-            "risks_and_blockers": risks_and_blockers,
-        }
-
-    def search_transcripts(
-        self, query: str, meeting_id: Optional[int] = None, limit: int = 5
-    ) -> List[Dict[str, Any]]:
-        """Search chronological transcript snippets matching query with speaker and timestamps."""
-        limit = max(1, min(limit, 25))
-        query_term = (query or "").strip()
-        if not query_term:
-            return []
-
-        if hasattr(self.db, "_connect"):
-            with self.db._lock, self.db._connect() as conn:
-                clauses = ["t.text LIKE ?"]
-                params: List[Any] = [f"%{query_term}%"]
-                if meeting_id is not None:
-                    clauses.append("t.meeting_id = ?")
-                    params.append(meeting_id)
-                where_str = " AND ".join(clauses)
-                params.append(limit)
-
-                query_sql = f"""
-                    SELECT t.id, t.meeting_id, m.title AS meeting_title, t.speaker,
-                           t.start_time, t.end_time, t.text
-                    FROM transcript_segments t
-                    JOIN meetings m ON t.meeting_id = m.id
-                    WHERE {where_str}
-                    ORDER BY t.meeting_id DESC, t.start_time ASC
-                    LIMIT ?
-                """
-                rows = conn.execute(query_sql, params).fetchall()
-                return [dict(r) for r in rows]
-
-        return []
+    def search_transcripts(self, query: str, meeting_id: Optional[int] = None, limit: int = 5) -> List[Dict[str, Any]]:
+        payload, _ = self.executor.search_transcripts(
+            self._legacy_client(), query=query, meeting_id=meeting_id, limit=limit
+        )
+        return list((payload.get("data") or {}).get("excerpts") or [])
 
     def get_my_thoughts(self, meeting_id: int) -> Dict[str, Any]:
-        """
-        Retrieve Tab 1 personal scratchpad notes.
-        STRICT REQUIREMENT: Tab 1 is locked by default.
-        Returns notes ONLY IF user explicitly enabled allow_external_mcp = 1.
-        Otherwise raises McpAuthorizationError (403 Forbidden).
-        """
-        # 1. Check if explicit authorization exists in my_thoughts table or meeting record
-        is_allowed = False
-        notes_text = ""
+        payload, _ = self.executor.get_my_thoughts(self._legacy_client(), meeting_id=int(meeting_id))
+        return dict(payload.get("data") or {})
 
-        if hasattr(self.db, "_connect"):
-            with self.db._lock, self.db._connect() as conn:
-                # Check my_thoughts table first
-                try:
-                    row = conn.execute(
-                        "SELECT raw_markdown, allow_external_mcp FROM my_thoughts WHERE meeting_id = ? ORDER BY id DESC LIMIT 1",
-                        (meeting_id,),
-                    ).fetchone()
-                    if row:
-                        notes_text = row["raw_markdown"] or ""
-                        is_allowed = bool(row["allow_external_mcp"])
-                except Exception:
-                    pass
+    # ------------------------------------------------------------------
+    # Tool Dispatcher
+    # ------------------------------------------------------------------
 
-                # Fallback to meeting notes
-                if not notes_text:
-                    m_row = conn.execute(
-                        "SELECT notes FROM meetings WHERE id = ?",
-                        (meeting_id,),
-                    ).fetchone()
-                    if m_row:
-                        notes_text = m_row["notes"] or ""
-
-        if not is_allowed:
+    def _dispatch_tool(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        client: AuthenticatedClient,
+    ) -> Tuple[Dict[str, Any], List[int]]:
+        spec = self._all_tools.get(tool_name)
+        if spec is None:
+            raise LookupError(f"Unknown tool '{tool_name}'")
+        if not client.has_scope(spec.required_scope):
             raise McpAuthorizationError(
-                f"403 Forbidden: Personal thoughts for Meeting #{meeting_id} are sequestered. "
-                f"The user has not enabled 'Allow External AI Context' on this meeting."
+                f"Client '{client.name}' does not have scope '{spec.required_scope}' enabled in VOX Settings > MCP."
             )
 
-        return {
-            "meeting_id": meeting_id,
-            "thoughts": notes_text,
-            "external_mcp_allowed": True,
-        }
+        if tool_name in ("search_meetings", "vox_list_meetings"):
+            return self.executor.search_meetings(
+                client,
+                query=args.get("query"),
+                customer=args.get("customer"),
+                participant=args.get("participant"),
+                folder=args.get("folder"),
+                platform=args.get("platform"),
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                limit=args.get("limit", 15),
+                offset=args.get("offset", 0),
+            )
+        if tool_name == "get_meeting_details":
+            return self.executor.get_meeting_details(client, meeting_id=int(args["meeting_id"]))
+        if tool_name == "get_transcript":
+            return self.executor.get_transcript(
+                client,
+                meeting_id=int(args["meeting_id"]),
+                start_time_sec=args.get("start_time_sec"),
+                end_time_sec=args.get("end_time_sec"),
+                speaker=args.get("speaker"),
+                offset=args.get("offset", 0),
+                limit=args.get("limit", 60),
+            )
+        if tool_name in ("search_transcripts", "vox_search_transcripts"):
+            return self.executor.search_transcripts(
+                client,
+                query=str(args.get("query") or ""),
+                meeting_id=args.get("meeting_id"),
+                customer=args.get("customer"),
+                speaker=args.get("speaker"),
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                limit=args.get("limit", 8),
+            )
+        if tool_name in ("get_meeting_summary", "vox_get_meeting_summary"):
+            return self.executor.get_meeting_summary(
+                client,
+                meeting_id=int(args["meeting_id"]),
+                detail_level=str(args.get("detail_level") or "detailed"),
+                include_personal_notes=bool(args.get("include_personal_notes", False)),
+            )
+        if tool_name == "get_action_items":
+            return self.executor.get_action_items(
+                client,
+                meeting_id=args.get("meeting_id"),
+                customer=args.get("customer"),
+                owner=args.get("owner"),
+                status=str(args.get("status") or "open"),
+                unassigned_only=bool(args.get("unassigned_only", False)),
+                query=args.get("query"),
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                limit=args.get("limit", 30),
+            )
+        if tool_name == "get_decisions":
+            return self.executor.get_decisions(
+                client,
+                meeting_id=args.get("meeting_id"),
+                customer=args.get("customer"),
+                status=str(args.get("status") or "all"),
+                query=args.get("query"),
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                limit=args.get("limit", 30),
+            )
+        if tool_name == "get_participant_history":
+            return self.executor.get_participant_history(
+                client,
+                person=str(args.get("person") or ""),
+                customer=args.get("customer"),
+                include_excerpts=bool(args.get("include_excerpts", True)),
+                limit_meetings=args.get("limit_meetings", 15),
+            )
+        if tool_name == "search_knowledge":
+            return self.executor.search_knowledge(
+                client,
+                query=str(args.get("query") or ""),
+                customer=args.get("customer"),
+                item_types=args.get("item_types"),
+                verified_only=bool(args.get("verified_only", False)),
+                include_superseded=bool(args.get("include_superseded", False)),
+                include_customer_brief=bool(args.get("include_customer_brief", True)),
+                limit=args.get("limit", 20),
+            )
+        if tool_name == "get_upcoming_meetings":
+            return self.executor.get_upcoming_meetings(
+                client,
+                days_ahead=args.get("days_ahead", 7),
+                customer=args.get("customer"),
+                limit=args.get("limit", 15),
+            )
+        if tool_name == "vox_get_my_thoughts":
+            return self.executor.get_my_thoughts(client, meeting_id=int(args["meeting_id"]))
 
-    # ----------------------------------------------------------------------
-    # JSON-RPC 2.0 Dispatch & Protocol Handler
-    # ----------------------------------------------------------------------
+        raise LookupError(f"Tool '{tool_name}' not implemented.")
+
+    def _record_audit(
+        self,
+        *,
+        client: Optional[AuthenticatedClient],
+        tool_name: str,
+        args: Dict[str, Any],
+        status: str,
+        meeting_ids: Optional[List[int]] = None,
+        error_code: str = "",
+        result_bytes: int = 0,
+        latency_ms: int = 0,
+    ) -> None:
+        cid = client.client_id if client else "unauthenticated"
+        cname = client.name if client else "Unauthenticated"
+        # Build safe compact query summary (never log tokens)
+        safe_parts = []
+        for k in ("query", "customer", "person", "meeting_id", "owner", "status", "folder"):
+            if k in (args or {}) and args[k] not in (None, ""):
+                safe_parts.append(f"{k}={str(args[k])[:40]}")
+        q_sum = ", ".join(safe_parts)[:120]
+        try:
+            if hasattr(self.db, "log_mcp_audit"):
+                self.db.log_mcp_audit(
+                    client_id=cid,
+                    client_name=cname,
+                    tool_name=tool_name,
+                    status=status,
+                    query_summary=q_sum,
+                    meeting_ids=meeting_ids or [],
+                    error_code=error_code,
+                    result_bytes=result_bytes,
+                    latency_ms=latency_ms,
+                )
+            if client and not client.is_legacy_session and status == "allowed" and hasattr(self.db, "touch_mcp_client_access"):
+                self.db.touch_mcp_client_access(client.client_id)
+            if self._on_activity is not None:
+                self._on_activity(
+                    {
+                        "client_id": cid,
+                        "client_name": cname,
+                        "tool_name": tool_name,
+                        "status": status,
+                        "meeting_ids": meeting_ids or [],
+                        "latency_ms": latency_ms,
+                    }
+                )
+        except Exception as exc:
+            logger.debug("MCP audit logging skipped: %s", exc)
+
+    # ------------------------------------------------------------------
+    # JSON-RPC 2.0 Protocol Handler (MCP 2025-06-18 / 2025-03-26 / 2024-11-05)
+    # ------------------------------------------------------------------
 
     def handle_jsonrpc(
         self,
         request: Dict[str, Any] | str,
         client_ip: str = "127.0.0.1",
         auth_header: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        *,
+        allow_remote_via_bridge: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """
-        Process inbound Model Context Protocol JSON-RPC 2.0 requests.
-        Enforces transport, session token, dictation quarantine, and tool routing.
+        Process one JSON-RPC 2.0 MCP message.
+        Returns `None` for notifications that expect no JSON-RPC response body (HTTP 202 / stdio no-op),
+        except `notifications/initialized` returns compatibility response when called directly with an `id`.
         """
-        # 1. Enforce loopback adapter binding
-        if not self.validate_loopback_address(client_ip):
+        if not allow_remote_via_bridge and not self.validate_loopback_address(client_ip):
             return {
                 "jsonrpc": "2.0",
                 "id": None,
                 "error": {"code": -32000, "message": "Access Denied: MCP server is loopback-only (127.0.0.1)."},
             }
 
-        # Parse JSON if needed
-        req: Dict[str, Any]
         if isinstance(request, str):
             try:
                 req = json.loads(request)
@@ -485,151 +419,226 @@ class VoxMcpServer:
         else:
             req = request
 
+        if not isinstance(req, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: expected JSON object."},
+            }
+
+        has_id = "id" in req
         req_id = req.get("id")
-        method = req.get("method", "")
+        method = str(req.get("method") or "")
         params = req.get("params") or {}
 
-        # 2. Handshake & initialization methods (can proceed before bearer token validation)
+        # Handshake & lifecycle (allowed prior to operational tool calls)
         if method == "initialize":
+            client_proto = str(params.get("protocolVersion") or "").strip()
+            negotiated = (
+                client_proto if client_proto in SUPPORTED_PROTOCOL_VERSIONS else self.PROTOCOL_VERSION
+            )
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": self.PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}},
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "prompts": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
                     "serverInfo": {
                         "name": self.SERVER_NAME,
+                        "title": "VOX — Your Personal Knowledge Layer",
                         "version": self.SERVER_VERSION,
                     },
+                    "instructions": (
+                        "VOX MCP provides read-only access to the user's locally stored meeting transcripts, "
+                        "canonical summaries, confirmed vs. proposed decisions, action items, participants, and knowledge base. "
+                        "Personal voice dictations and raw audio/video files are strictly private and never accessible. "
+                        "Start with search_meetings or search_transcripts to locate relevant meetings, then fetch focused "
+                        "summaries or transcript windows. Always cite exact meeting titles, dates, and [MM:SS] timestamps."
+                    ),
                 },
             }
 
         if method == "notifications/initialized":
-            return {"jsonrpc": "2.0", "id": req_id, "result": None}
+            return {"jsonrpc": "2.0", "id": req_id, "result": None} if has_id else None
+
+        if method.startswith("notifications/"):
+            return None
 
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
-        # 3. Fail-closed Bearer Authentication Token validation for operational tools
-        token_to_check = auth_header if auth_header is not None else params.get("_token")
-        if not token_to_check or not self.validate_auth_token(str(token_to_check)):
+        # Global kill switch check
+        if not self.is_mcp_enabled():
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32001, "message": "Unauthorized: Invalid or missing session token."},
+                "error": {"code": -32003, "message": "VOX MCP is currently paused in VOX Settings > MCP."},
             }
 
-        # 4. Handle tools/list
+        # Fail-closed Bearer Authentication for all operational methods
+        token_to_check = auth_header if auth_header is not None else params.get("_token")
+        client = self.authenticate(str(token_to_check) if token_to_check is not None else None)
+        if client is None:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32001, "message": "Unauthorized: Invalid, missing, or revoked MCP token."},
+            }
+
+        # Sliding-window rate limit
+        allowed_rate, retry_after = self.client_manager.rate_limiter.allow(client.client_id)
+        if not allowed_rate:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32029,
+                    "message": f"Rate limit exceeded for '{client.name}'. Retry in {retry_after}s.",
+                },
+            }
+
+        # tools/list
         if method == "tools/list":
-            tools_list = [
-                {
-                    "name": t.name,
-                    "description": t.description,
-                    "inputSchema": t.input_schema,
-                }
-                for t in MCP_TOOL_DEFINITIONS
-            ]
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools_list}}
+            tools_out = []
+            for t in MCP_CORE_TOOLS:
+                if t.required_scope == "calendar:read" and not client.has_scope("calendar:read"):
+                    continue
+                tools_out.append(
+                    {
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": t.input_schema,
+                        "annotations": dict(READ_ONLY_ANNOTATIONS),
+                    }
+                )
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools_out}}
 
-        # 5. Handle tools/call
-        if method == "tools/call":
-            tool_name = params.get("name", "")
-            tool_args = params.get("arguments") or {}
+        # prompts/list & prompts/get
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": list(MCP_PROMPTS)}}
 
-            # Enforce Dictation Quarantine Boundary
+        if method == "prompts/get":
+            p_name = str(params.get("name") or "")
+            p_args = params.get("arguments") or {}
             try:
-                self.verify_dictation_quarantine(tool_name, tool_args)
-            except DictationQuarantineViolationError as q_err:
+                res = build_prompt_messages(p_name, p_args)
+                return {"jsonrpc": "2.0", "id": req_id, "result": res}
+            except KeyError as exc:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
+
+        # resources/list & resources/read (lightweight read-only overview resource)
+        if method == "resources/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resources": [
+                        {
+                            "uri": "vox://knowledge/overview",
+                            "name": "VOX Personal Knowledge Layer Overview",
+                            "description": "High-level summary of accessible meetings, customers, and privacy policy.",
+                            "mimeType": "application/json",
+                        }
+                    ]
+                },
+            }
+
+        if method == "resources/read":
+            uri = str(params.get("uri") or "")
+            if uri == "vox://knowledge/overview":
+                res_payload, _ = self.executor.search_meetings(client, limit=20, offset=0)
+                text_out = json.dumps(res_payload, indent=2, default=str)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32002, "message": str(q_err)},
+                    "result": {
+                        "contents": [{"uri": uri, "mimeType": "application/json", "text": text_out}]
+                    },
                 }
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource URI '{uri}'"}}
 
-            if tool_name not in self._tools:
+        # tools/call
+        if method == "tools/call":
+            t0 = time.monotonic()
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") or {}
+            if not isinstance(tool_args, dict):
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Tool arguments must be an object."}}
+
+            try:
+                self.verify_dictation_quarantine(tool_name, tool_args)
+            except DictationQuarantineViolationError as q_err:
+                self._record_audit(
+                    client=client, tool_name=tool_name, args=tool_args, status="denied",
+                    error_code="DICTATION_QUARANTINE", latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": str(q_err)}}
+
+            if tool_name not in self._all_tools:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32601, "message": f"Method not found: Unknown tool '{tool_name}'."},
                 }
 
-            # Enforce Interactive Consent & Authorization
             try:
-                is_authorized = self.check_authorization(tool_name, tool_args)
-                if not is_authorized:
+                if not self.check_authorization(tool_name, tool_args, {"client_id": client.client_id, "name": client.name}):
+                    self._record_audit(
+                        client=client, tool_name=tool_name, args=tool_args, status="denied",
+                        error_code="USER_DENIED", latency_ms=int((time.monotonic() - t0) * 1000),
+                    )
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "error": {
-                            "code": -32003,
-                            "message": f"User authorization denied for tool '{tool_name}'. Personal thoughts are sequestered by default.",
-                        },
+                        "error": {"code": -32003, "message": f"User authorization denied for tool '{tool_name}'."},
                     }
             except Exception as auth_err:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32003, "message": f"Authorization error: {auth_err}"},
-                }
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": f"Authorization error: {auth_err}"}}
 
-            # Execute tool logic
             try:
-                if tool_name == "vox_list_meetings":
-                    res = self.list_meetings(
-                        limit=tool_args.get("limit", 10),
-                        offset=tool_args.get("offset", 0),
-                        query=tool_args.get("query"),
-                    )
-                elif tool_name == "vox_get_meeting_summary":
-                    res = self.get_meeting_summary(meeting_id=int(tool_args["meeting_id"]))
-                elif tool_name == "vox_search_transcripts":
-                    res = self.search_transcripts(
-                        query=tool_args["query"],
-                        meeting_id=tool_args.get("meeting_id"),
-                        limit=tool_args.get("limit", 5),
-                    )
-                elif tool_name == "vox_get_my_thoughts":
-                    res = self.get_my_thoughts(meeting_id=int(tool_args["meeting_id"]))
-                else:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32601, "message": f"Tool '{tool_name}' not implemented."},
-                    }
-
+                res_payload, touched_mids = self._dispatch_tool(tool_name, tool_args, client)
+                rendered = json.dumps(res_payload, indent=2, default=str)
+                self._record_audit(
+                    client=client,
+                    tool_name=tool_name,
+                    args=tool_args,
+                    status="allowed",
+                    meeting_ids=touched_mids,
+                    result_bytes=len(rendered.encode("utf-8")),
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(res, indent=2, default=str),
-                            }
-                        ]
+                        "content": [{"type": "text", "text": rendered}],
+                        "isError": False,
                     },
                 }
             except McpAuthorizationError as forbidden_err:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32003, "message": str(forbidden_err)},
-                }
-            except KeyError as k_err:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32602, "message": f"Resource not found: {k_err}"},
-                }
+                self._record_audit(
+                    client=client, tool_name=tool_name, args=tool_args, status="denied",
+                    error_code="FORBIDDEN", latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": str(forbidden_err)}}
+            except (KeyError, ValueError, TypeError) as bad_err:
+                self._record_audit(
+                    client=client, tool_name=tool_name, args=tool_args, status="error",
+                    error_code="INVALID_PARAMS", latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Invalid parameters: {bad_err}"}}
             except Exception as run_err:
-                logger.error("MCP tool execution failed: %s", run_err, exc_info=True)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32603, "message": f"Internal error during tool execution: {run_err}"},
-                }
+                logger.error("MCP tool execution failed (%s): %s", tool_name, run_err, exc_info=True)
+                self._record_audit(
+                    client=client, tool_name=tool_name, args=tool_args, status="error",
+                    error_code="INTERNAL_ERROR", latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"Internal error: {run_err}"}}
 
-        # Unknown method
         return {
             "jsonrpc": "2.0",
             "id": req_id,

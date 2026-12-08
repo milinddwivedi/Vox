@@ -3888,12 +3888,30 @@ class NotetakerPage(QWidget):
         act_reprocess.triggered.connect(lambda: self._on_reprocess_meeting_clicked(self._selected_meeting_id))
         act_move = menu.addAction("Move to Folder...")
         act_move.triggered.connect(self._move_selected_to_folder)
+        act_mcp_excl = menu.addAction("Exclude from External AI (MCP)")
+        act_mcp_excl.setCheckable(True)
+        act_mcp_excl.setChecked(bool(m and m.get("mcp_excluded")))
+        act_mcp_excl.triggered.connect(lambda checked: self._on_toggle_meeting_mcp_excluded(bool(checked)))
         act_reveal = menu.addAction("Reveal Recording Folder")
         act_reveal.triggered.connect(self._reveal_recording_folder)
         menu.addSeparator()
         act_del = menu.addAction("Delete Meeting Recording")
         act_del.triggered.connect(self._delete_selected_meeting)
         menu.exec(self.btn_more.mapToGlobal(self.btn_more.rect().bottomLeft()))
+
+    def _on_toggle_meeting_mcp_excluded(self, excluded: bool) -> None:
+        if self._selected_meeting_id is None:
+            return
+        if hasattr(self.controller, "set_meeting_mcp_excluded"):
+            self.controller.set_meeting_mcp_excluded(self._selected_meeting_id, excluded)
+        elif hasattr(self.controller, "db") and hasattr(self.controller.db, "set_meeting_mcp_excluded"):
+            self.controller.db.set_meeting_mcp_excluded(self._selected_meeting_id, excluded)
+        msg = (
+            "Hidden from connected external AI tools (MCP)."
+            if excluded
+            else "Meeting is now visible to authorized MCP clients."
+        )
+        self.status_toast.emit("External AI Access", msg)
 
     def _move_selected_to_folder(self) -> None:
         if self._selected_meeting_id is None:

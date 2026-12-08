@@ -712,6 +712,14 @@ def get_pixmap(name: str, color: str = "#0F172A", size: int = 16, filled: bool =
         p.drawLine(_pt(7.2, 9.5), _pt(9.6, 9.5))
         p.drawLine(_pt(14.4, 14.5), _pt(16.8, 14.5))
 
+    elif n in ("mcp", "connect", "hub"):
+        # Clean Material-style MCP waveform + connected node hub icon
+        p.drawLine(_pt(4.5, 10.0), _pt(4.5, 14.0))
+        p.drawLine(_pt(8.2, 6.5), _pt(8.2, 17.5))
+        p.drawLine(_pt(12.0, 4.0), _pt(12.0, 20.0))
+        p.drawLine(_pt(15.8, 6.5), _pt(15.8, 17.5))
+        p.drawLine(_pt(19.5, 10.0), _pt(19.5, 14.0))
+
     else:
         p.drawEllipse(_rect(5, 5, 14, 14))
 

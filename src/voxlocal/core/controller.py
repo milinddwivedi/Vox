@@ -252,6 +252,8 @@ class AppController(QObject):
     usage_updated = pyqtSignal(dict)                  # (weekly_usage_dict)
     update_check_completed = pyqtSignal(bool, dict, str) # (is_available, manifest, message)
     focus_main_window_requested = pyqtSignal()
+    mcp_status_changed = pyqtSignal(dict)
+    mcp_activity_logged = pyqtSignal(dict)
 
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         super().__init__()
@@ -313,6 +315,12 @@ class AppController(QObject):
         self._cancel_ask_vox: bool = False
         self._ask_vox_query_id: int = 0
         self._ask_vox_thread: Optional[threading.Thread] = None
+
+        # VOX Connect — Local-First MCP Server, Loopback Streamable HTTP & Opt-In Remote Bridge
+        self.mcp_server: Optional[Any] = None
+        self.mcp_http_server: Optional[Any] = None
+        self.mcp_tunnel_manager: Optional[Any] = None
+        self._init_mcp_subsystem()
 
         # Apply data retention policy on startup if configured
         if self.config.retention_days > 0:
@@ -8133,6 +8141,18 @@ class AppController(QObject):
             except Exception:
                 pass
 
+        # Stop VOX Connect MCP tunnel & loopback Streamable HTTP server cleanly
+        if getattr(self, "mcp_tunnel_manager", None) is not None:
+            try:
+                self.mcp_tunnel_manager.stop()
+            except Exception:
+                pass
+        if getattr(self, "mcp_http_server", None) is not None:
+            try:
+                self.mcp_http_server.stop()
+            except Exception:
+                pass
+
         if hasattr(self.call_detector, "stop_winevent_listener"):
             try:
                 self.call_detector.stop_winevent_listener()
@@ -8158,3 +8178,263 @@ class AppController(QObject):
             except Exception:
                 pass
         self.config.save()
+
+    # ------------------------------------------------------------------
+    # VOX Connect (MCP) — Local Server, Client Configs & Remote Bridge
+    # ------------------------------------------------------------------
+
+    def _init_mcp_subsystem(self) -> None:
+        try:
+            from voxlocal.extensions.mcp_http import VoxMcpHttpServer
+            from voxlocal.extensions.mcp_server import VoxMcpServer
+            from voxlocal.extensions.mcp_tunnel import VoxMcpTunnelManager
+
+            self.mcp_server = VoxMcpServer(
+                self.db,
+                knowledge_store=self.knowledge_store,
+                is_enabled_fn=lambda: bool(getattr(self.config, "mcp_enabled", True)),
+                on_activity=lambda ev: self._safe_emit(self.mcp_activity_logged, ev),
+            )
+            self.mcp_http_server = VoxMcpHttpServer(
+                self.mcp_server,
+                preferred_port=int(getattr(self.config, "mcp_http_port", 8765) or 8765),
+                default_allow_calendar_fn=lambda: bool(getattr(self.config, "mcp_default_allow_calendar", False)),
+                default_allow_notes_fn=lambda: bool(getattr(self.config, "mcp_default_allow_private_notes", False)),
+            )
+            self.mcp_tunnel_manager = VoxMcpTunnelManager(
+                self.mcp_http_server,
+                on_status_changed=lambda _st: self._safe_emit(self.mcp_status_changed, self.get_mcp_status()),
+            )
+            if hasattr(self.db, "prune_mcp_audit_logs"):
+                try:
+                    self.db.prune_mcp_audit_logs(int(getattr(self.config, "mcp_audit_retention_days", 90) or 90))
+                except Exception:
+                    pass
+            disable_http = os.environ.get("VOXLOCAL_DISABLE_MCP_HTTP", "").strip() == "1"
+            if (
+                not disable_http
+                and bool(getattr(self.config, "mcp_enabled", True))
+                and bool(getattr(self.config, "mcp_http_enabled", True))
+            ):
+                try:
+                    self.mcp_http_server.start()
+                    if (
+                        bool(getattr(self.config, "mcp_remote_bridge_enabled", False))
+                        and str(getattr(self.config, "mcp_remote_bridge_mode", "off")) == "custom_https"
+                        and str(getattr(self.config, "mcp_remote_public_url", "")).strip()
+                    ):
+                        self.mcp_tunnel_manager.start_custom_https(str(self.config.mcp_remote_public_url))
+                except Exception as exc:
+                    logger.warning("VOX MCP HTTP server start deferred: %s", exc)
+        except Exception as exc:
+            logger.warning("VOX MCP subsystem init warning: %s", exc)
+
+    def get_mcp_status(self) -> Dict[str, Any]:
+        from voxlocal.extensions.mcp_client_config import get_client_config_targets, resolve_stdio_command
+
+        http_running = bool(self.mcp_http_server and self.mcp_http_server.is_running)
+        port = int(self.mcp_http_server.port) if http_running else int(getattr(self.config, "mcp_http_port", 8765) or 8765)
+        tunnel_st = self.mcp_tunnel_manager.get_status() if self.mcp_tunnel_manager else {"active": False, "mode": "off"}
+        stdio_cmd, stdio_args, _ = resolve_stdio_command()
+        clients = self.db.list_mcp_clients(include_revoked=False) if hasattr(self.db, "list_mcp_clients") else []
+        targets = get_client_config_targets()
+        return {
+            "enabled": bool(getattr(self.config, "mcp_enabled", True)),
+            "http_enabled": bool(getattr(self.config, "mcp_http_enabled", True)),
+            "http_running": http_running,
+            "port": port,
+            "local_endpoint": f"http://127.0.0.1:{port}/mcp",
+            "stdio_command": stdio_cmd,
+            "stdio_args": stdio_args,
+            "default_allow_calendar": bool(getattr(self.config, "mcp_default_allow_calendar", False)),
+            "default_allow_private_notes": bool(getattr(self.config, "mcp_default_allow_private_notes", False)),
+            "remote_bridge": tunnel_st,
+            "clients": clients,
+            "active_client_count": sum(1 for c in clients if c.get("status") == "active"),
+            "targets": {
+                k: {
+                    "label": v["label"],
+                    "client_type": v["client_type"],
+                    "config_path": str(v["config_path"]),
+                    "detected": bool(v["detected"]),
+                    "configured": bool(v["configured"]),
+                }
+                for k, v in targets.items()
+            },
+        }
+
+    def set_mcp_enabled(self, enabled: bool) -> Dict[str, Any]:
+        self.config.mcp_enabled = bool(enabled)
+        self.config.save()
+        if self.mcp_http_server is not None:
+            if enabled and bool(getattr(self.config, "mcp_http_enabled", True)):
+                if not self.mcp_http_server.is_running:
+                    try:
+                        self.mcp_http_server.start()
+                    except Exception as exc:
+                        logger.warning("Could not start VOX MCP HTTP server: %s", exc)
+            else:
+                if self.mcp_tunnel_manager is not None:
+                    self.mcp_tunnel_manager.stop()
+                self.mcp_http_server.stop()
+        st = self.get_mcp_status()
+        self._safe_emit(self.mcp_status_changed, st)
+        return st
+
+    def set_mcp_defaults(
+        self,
+        *,
+        allow_calendar: Optional[bool] = None,
+        allow_private_notes: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if allow_calendar is not None:
+            self.config.mcp_default_allow_calendar = bool(allow_calendar)
+        if allow_private_notes is not None:
+            self.config.mcp_default_allow_private_notes = bool(allow_private_notes)
+        self.config.save()
+        # Propagate default toggle preferences to active clients so the Settings switches take effect smoothly
+        if hasattr(self.db, "list_mcp_clients"):
+            for c in self.db.list_mcp_clients(include_revoked=False):
+                cid = str(c["client_id"])
+                scopes = list(c.get("scopes") or [])
+                upd_kwargs: Dict[str, Any] = {}
+                if allow_calendar is not None:
+                    upd_kwargs["allow_calendar"] = bool(allow_calendar)
+                    if allow_calendar and "calendar:read" not in scopes:
+                        scopes.append("calendar:read")
+                    elif not allow_calendar and "calendar:read" in scopes:
+                        scopes.remove("calendar:read")
+                if allow_private_notes is not None:
+                    upd_kwargs["allow_private_notes"] = bool(allow_private_notes)
+                    if allow_private_notes and "notes:read" not in scopes:
+                        scopes.append("notes:read")
+                    elif not allow_private_notes and "notes:read" in scopes:
+                        scopes.remove("notes:read")
+                if upd_kwargs:
+                    upd_kwargs["scopes"] = scopes
+                    self.db.update_mcp_client(cid, **upd_kwargs)
+        st = self.get_mcp_status()
+        self._safe_emit(self.mcp_status_changed, st)
+        return st
+
+    def create_mcp_client(
+        self,
+        *,
+        name: str,
+        client_type: str = "custom",
+        transport: str = "http",
+        allowed_folder_ids: Optional[List[int]] = None,
+        allow_calendar: Optional[bool] = None,
+        allow_private_notes: Optional[bool] = None,
+        config_target_path: str = "",
+    ) -> tuple[Dict[str, Any], str]:
+        if self.mcp_server is None:
+            self._init_mcp_subsystem()
+        cal = bool(getattr(self.config, "mcp_default_allow_calendar", False)) if allow_calendar is None else bool(allow_calendar)
+        notes = bool(getattr(self.config, "mcp_default_allow_private_notes", False)) if allow_private_notes is None else bool(allow_private_notes)
+        rec, raw_tok = self.mcp_server.client_manager.create_client(
+            name=name,
+            client_type=client_type,
+            transport=transport,
+            allowed_folder_ids=allowed_folder_ids,
+            allow_calendar=cal,
+            allow_private_notes=notes,
+            config_target_path=config_target_path,
+        )
+        self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+        return rec, raw_tok
+
+    def connect_local_mcp_client(self, target_key: str) -> tuple[bool, str, str]:
+        """
+        1-Click auto-configure a local MCP client (Claude Desktop, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code).
+        Creates a dedicated per-client 256-bit token and atomically merges into its config JSON.
+        Returns `(ok, message, raw_token)`.
+        """
+        from voxlocal.extensions.mcp_client_config import get_client_config_targets, install_local_client_config
+
+        targets = get_client_config_targets()
+        if target_key not in targets:
+            return False, f"Unsupported local MCP client '{target_key}'.", ""
+        info = targets[target_key]
+        rec, raw_tok = self.create_mcp_client(
+            name=info["label"],
+            client_type=info["client_type"],
+            transport="stdio",
+            config_target_path=str(info["config_path"]),
+        )
+        db_override = str(self.config.db_path) if self.config.db_path else None
+        ok, cfg_path, msg = install_local_client_config(target_key, raw_tok, db_path=db_override)
+        if not ok:
+            self.db.revoke_mcp_client(str(rec.get("client_id") or ""))
+            self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+            return False, msg, ""
+        self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+        return True, msg, raw_tok
+
+    def revoke_mcp_client(self, client_id: str, remove_local_config: bool = True) -> bool:
+        from voxlocal.extensions.mcp_client_config import get_client_config_targets, remove_local_client_config
+
+        rec = self.db.get_mcp_client(client_id) if hasattr(self.db, "get_mcp_client") else None
+        ok = self.db.revoke_mcp_client(client_id) if hasattr(self.db, "revoke_mcp_client") else False
+        if ok and remove_local_config and rec and rec.get("config_target_path"):
+            tpath = str(rec.get("config_target_path") or "")
+            for key, info in get_client_config_targets().items():
+                if str(info["config_path"]).lower() == tpath.lower():
+                    remove_local_client_config(key)
+                    break
+        self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+        return ok
+
+    def pause_mcp_client(self, client_id: str, paused: bool) -> bool:
+        status = "paused" if paused else "active"
+        ok = self.db.update_mcp_client(client_id, status=status) if hasattr(self.db, "update_mcp_client") else False
+        self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+        return ok
+
+    def set_folder_mcp_enabled(self, folder_id: int, enabled: bool) -> bool:
+        ok = self.db.set_folder_mcp_enabled(int(folder_id), bool(enabled)) if hasattr(self.db, "set_folder_mcp_enabled") else False
+        self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+        return ok
+
+    def set_meeting_mcp_excluded(self, meeting_id: int, excluded: bool) -> bool:
+        ok = self.db.set_meeting_mcp_excluded(int(meeting_id), bool(excluded)) if hasattr(self.db, "set_meeting_mcp_excluded") else False
+        self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+        return ok
+
+    def start_mcp_remote_bridge(self, mode: str = "cloudflared", custom_url: str = "") -> Dict[str, Any]:
+        if self.mcp_http_server is None or self.mcp_tunnel_manager is None:
+            self._init_mcp_subsystem()
+        if not self.config.mcp_enabled:
+            self.set_mcp_enabled(True)
+        if self.mcp_http_server and not self.mcp_http_server.is_running:
+            self.mcp_http_server.start()
+        if mode == "custom_https":
+            st = self.mcp_tunnel_manager.start_custom_https(custom_url)
+            if st.get("active"):
+                self.config.mcp_remote_bridge_enabled = True
+                self.config.mcp_remote_bridge_mode = "custom_https"
+                self.config.mcp_remote_public_url = str(st.get("public_base_url") or "")
+                self.config.save()
+        else:
+            st = self.mcp_tunnel_manager.start_cloudflared_tunnel()
+            if st.get("active"):
+                self.config.mcp_remote_bridge_enabled = True
+                self.config.mcp_remote_bridge_mode = "cloudflared"
+                self.config.mcp_remote_public_url = ""
+                self.config.save()
+        self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+        return st
+
+    def stop_mcp_remote_bridge(self) -> Dict[str, Any]:
+        st = self.mcp_tunnel_manager.stop() if self.mcp_tunnel_manager else {"active": False, "mode": "off"}
+        self.config.mcp_remote_bridge_enabled = False
+        self.config.mcp_remote_bridge_mode = "off"
+        self.config.save()
+        self._safe_emit(self.mcp_status_changed, self.get_mcp_status())
+        return st
+
+    def list_mcp_audit_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        if hasattr(self.db, "list_mcp_audit_logs"):
+            return self.db.list_mcp_audit_logs(limit=limit)
+        return []
+

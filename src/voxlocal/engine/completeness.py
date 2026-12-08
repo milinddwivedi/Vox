@@ -19,8 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from voxlocal.audio.devices import TARGET_SAMPLE_RATE
-from voxlocal.engine.transcriber import load_wav_as_16k_f32
+TARGET_SAMPLE_RATE = 16000
 
 _SUSPICIOUS_SCRIPT_RE = re.compile(
     r"[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0590-\u05FF\u0E00-\u0E7F\u0980-\u0DFF\ufffd]"
@@ -599,6 +598,7 @@ def build_completeness_report(
         ):
             return np.zeros(0, dtype=np.float32)
         try:
+            from voxlocal.engine.transcriber import load_wav_as_16k_f32
             return load_wav_as_16k_f32(p)
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__

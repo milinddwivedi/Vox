@@ -394,14 +394,15 @@ def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> log
         file_handler.addFilter(corr_filter)
         logger.addHandler(file_handler)
 
-        # 2. Console handler (if stdout is available)
-        if sys.stdout is not None:
-            if hasattr(sys.stdout, "reconfigure"):
+        # 2. Console handler (route to stderr in stdio MCP mode so stdout stays strictly JSON-RPC 2.0)
+        console_stream = sys.stderr if os.environ.get("VOXLOCAL_STDIO_MCP") == "1" else sys.stdout
+        if console_stream is not None:
+            if hasattr(console_stream, "reconfigure"):
                 try:
-                    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+                    console_stream.reconfigure(encoding="utf-8", errors="replace")
                 except Exception:
                     pass
-            console_handler = logging.StreamHandler(sys.stdout)
+            console_handler = logging.StreamHandler(console_stream)
             console_handler.setFormatter(formatter)
             console_handler.addFilter(corr_filter)
             logger.addHandler(console_handler)

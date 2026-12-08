@@ -91,10 +91,13 @@ def main() -> int:
 
     if not (dist_app / "VoxLocal.exe").is_file():
         raise FileNotFoundError(f"Expected {dist_app / 'VoxLocal.exe'} not found!")
+    if not (dist_app / "vox-mcp.exe").is_file():
+        raise FileNotFoundError(f"Expected {dist_app / 'vox-mcp.exe'} stdio MCP console shim not found!")
 
     print("[2/5] Verifying dist bundle cleanliness (zero dev DBs, WAVs, secrets, website files)...")
     _verify_clean_dist(dist_app)
     app_exe_sha256 = _sha256(dist_app / "VoxLocal.exe")
+    mcp_exe_sha256 = _sha256(dist_app / "vox-mcp.exe")
     app_total_bytes = sum(f.stat().st_size for f in dist_app.rglob("*") if f.is_file())
 
     payload_tar = ROOT_DIR / "build" / "app_payload.tar.xz"
@@ -133,6 +136,7 @@ def main() -> int:
     sums_lines = [
         f"{setup_sha} *VoxLocal-Setup.exe",
         f"{app_exe_sha256} *VoxLocal.exe",
+        f"{mcp_exe_sha256} *vox-mcp.exe",
         f"{_sha256(ROOT_DIR / 'packaging' / 'model_manifest.json')} *model_manifest.json",
     ]
     (rel_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
@@ -145,6 +149,7 @@ def main() -> int:
         "release_date": ver_data["release_date"],
         "app_bundle_bytes": app_total_bytes,
         "app_exe_sha256": app_exe_sha256,
+        "mcp_exe_sha256": mcp_exe_sha256,
         "installer_size_bytes": setup_size,
         "installer_sha256": setup_sha,
         "model_manifest_version": ver_data["model_manifest_version"],
@@ -154,6 +159,10 @@ def main() -> int:
 
     notes = (
         f"# VOX v{version} Release Notes ({ver_data['release_date']})\n\n"
+        "- **v2.16.0 VOX Connect (MCP) — Your Personal Knowledge Layer for Claude, ChatGPT, Gemini & Every MCP App**:\n"
+        "  - **Local-First Dual MCP Transports + Zero-Storage Remote OAuth 2.1 Bridge**: Bundles a lightweight ~50 KB Windows console shim (`vox-mcp.exe`, zero PyQt6 startup, pure JSON-RPC 2.0 stdio wire working even when VOX GUI is closed) alongside an authenticated loopback Streamable HTTP MCP server (`http://127.0.0.1:8765/mcp`, MCP `2025-06-18` / `2025-03-26` / `2024-11-05` with DNS-rebinding `Host` & `Origin` guards), plus an opt-in **OAuth 2.1 + PKCE S256 + RFC 7591 Dynamic Client Registration** Remote HTTPS Bridge (`cloudflared` Quick Tunnel or permanent Tailscale Funnel / custom HTTPS URL) for ChatGPT Web/App, Claude.ai Web, and Gemini Web without ever uploading meeting data to cloud storage.\n"
+        "  - **9 Core Read-Only Intelligence Tools, Opt-In Calendar Prep & 4 Discoverable Prompts**: Exposes `search_meetings`, `get_meeting_details`, `get_transcript` (paginated/time-windowed excerpts), `search_transcripts` (powered by local Hybrid FTS5 BM25 + BGE-Small-EN-v1.5 384-d semantic RRF), `get_meeting_summary` (v2.15 canonical Confirmed vs. Proposed report model + Recording Coverage Notice), `get_action_items`, `get_decisions`, `get_participant_history` (multi-customer participant disambiguation), `search_knowledge` (typed knowledge + customer continuity briefs), opt-in `get_upcoming_meetings`, and 4 reusable MCP prompts (`client_status_report`, `meeting_prep_brief`, `product_ideation_synthesis`, `launch_timeline_audit`).\n"
+        "  - **Privacy-First Governance & Material Design 3 `Settings → MCP` Workspace**: Enforces SQLite `PRAGMA query_only = ON`, hard voice-dictation & raw media quarantine, untrusted-data prompt-injection framing, per-client revocable SHA-256 256-bit tokens, folder-level toggles, per-meeting `Exclude from External AI (MCP)` menu toggle, double-opt-in Tab 1 `My Notes`, global Active/Paused kill switch, and a local Activity Audit Log viewer inside a clean Google Material Design 3 `Settings → MCP` workspace (Light & Dark).\n"
         "- **v2.15.1 Intelligence Accuracy Audit, Complementary Options, Speaker Provenance Taxonomy & Vulkan GPU Partial-Offload Upgrade**:\n"
         "  - **Accurate Decision & Option Classification (Zero False Rejections + Balanced Confirmed Agreements)**: Added `complementary` (`Complementary`) and `not_selected` (`Alternative`) statuses across LLM JSON schemas, verifier, report model, Summary UI, and ReportLab PDF exports with a strict explicit-rejection guard so valid complementary capabilities (such as product-level lab-dip approvals alongside fabric-level approvals and custom/alternate color fields) are never falsely marked `Rejected`; scoped provisional-hedging downgrades strictly to statements and evidence quotes (not neutral rationales) so genuine mutual agreements are reliably captured in `Confirmed Decisions` while deferred validations remain strictly in `Proposed Solutions & Pending Validations`.\n"
         "  - **Structured Speaker Attribution Provenance Taxonomy**: Strictly separates `Scheduled Invitees` (from calendar), `Verified Speakers` (`You (Mic)`, user-confirmed, high-confidence voiceprint/UIA/1:1), `Inferred Speakers` (explicitly tagged as `(inferred)`), and `Unknown Speakers` (`Speaker 1..N` with stable cluster IDs) across `report_model.py`, Summary UI chips/tooltips, and PDF headers without conflating transcript name spelling correction with speaker identification.\n"

@@ -205,6 +205,17 @@ class AppConfig:
     vibe_coding_variable_recognition: bool = True
     vibe_coding_file_tagging: bool = True
 
+    # VOX Connect — Local-First MCP Server & Opt-In Remote Bridge
+    mcp_enabled: bool = True
+    mcp_http_enabled: bool = True
+    mcp_http_port: int = 8765
+    mcp_default_allow_calendar: bool = False
+    mcp_default_allow_private_notes: bool = False
+    mcp_audit_retention_days: int = 90
+    mcp_remote_bridge_enabled: bool = False
+    mcp_remote_bridge_mode: str = "off"          # "off" | "cloudflared" | "custom_https"
+    mcp_remote_public_url: str = ""
+
     # Advanced / Internal Flags
     dictation_mode: str = "toggle"
     ptt_hotkey: str = "ctrl+win"
@@ -284,7 +295,7 @@ class AppConfig:
 
     def ensure_directories(self) -> None:
         base = Path(self.storage_dir)
-        for sub in ("recordings", "exports", "logs", "crash_reports", "backups", "updates", "temp"):
+        for sub in ("recordings", "exports", "logs", "crash_reports", "backups", "updates", "temp", "mcp"):
             os.makedirs(base / sub, exist_ok=True)
         os.makedirs(self.models_dir, exist_ok=True)
 

@@ -36,6 +36,7 @@ from voxlocal.core.logger import get_logger
 from voxlocal.ui.animations import set_reduced_motion_preference
 from voxlocal.ui.components import VoxAudioVisualizerBar, VoxToggleSwitch
 from voxlocal.ui.icons import get_icon
+from voxlocal.ui.mcp_settings_panel import McpSettingsPanel
 from voxlocal.ui.meeting_ui_helpers import VoxFlatComboBox, VoxInfoTooltipButton
 from voxlocal.ui.theme import (
     MARGINS_CARD,
@@ -295,6 +296,7 @@ class SettingsWorkspaceWidget(QWidget):
         ("System", "Appearance, Flow Bar docking & audio cues", "group1"),
         ("Notetaker", "Call detection, video capture & defaults", "group1"),
         ("Vibe coding", "Developer identifiers & file tagging", "group1"),
+        ("MCP", "Connect meetings to Claude, ChatGPT & Gemini", "group1"),
         ("Account & Calendar", "Microsoft 365 calendar sync & profile", "group2"),
         ("Data and Privacy", "Retention, export & selective cleanup", "group2"),
     ]
@@ -354,7 +356,7 @@ class SettingsWorkspaceWidget(QWidget):
         self.lbl_group1.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.08em;")
         nav_layout.addWidget(self.lbl_group1)
 
-        _sec_icons = ("sliders", "settings", "meetings", "code", "user", "shield")
+        _sec_icons = ("sliders", "settings", "meetings", "code", "mcp", "user", "shield")
         added_g2 = False
         for idx, (title, _desc, grp) in enumerate(self.SECTIONS):
             if grp == "group2" and not added_g2:
@@ -385,6 +387,8 @@ class SettingsWorkspaceWidget(QWidget):
         self.stack.addWidget(self._scroll_wrap(self._build_system_page()))
         self.stack.addWidget(self._scroll_wrap(self._build_notetaker_page()))
         self.stack.addWidget(self._scroll_wrap(self._build_vibe_page()))
+        self.mcp_panel = McpSettingsPanel(self.controller, parent=self)
+        self.stack.addWidget(self._scroll_wrap(self.mcp_panel))
         self.stack.addWidget(self._scroll_wrap(self._build_account_page()))
         self.stack.addWidget(self._scroll_wrap(self._build_privacy_page()))
         root.addWidget(self.stack, 1)
@@ -406,9 +410,12 @@ class SettingsWorkspaceWidget(QWidget):
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == idx)
         self._refresh_sub_nav_icons()
-        if idx == 4:
+        sec_title = self.SECTIONS[idx][0] if 0 <= idx < len(self.SECTIONS) else ""
+        if sec_title == "Account & Calendar":
             self._update_account_ui()
             self._refresh_calendar_status()
+        elif sec_title == "MCP" and hasattr(self, "mcp_panel"):
+            self.mcp_panel.refresh_state()
 
     def _refresh_sub_nav_icons(self) -> None:
         t = get_theme_tokens(self._theme)
@@ -2745,6 +2752,8 @@ class SettingsWorkspaceWidget(QWidget):
             self._sync_timezone_controls()
         if hasattr(self, "_meeting_model_rows"):
             self._refresh_meeting_model_rows()
+        if hasattr(self, "mcp_panel"):
+            self.mcp_panel.apply_theme(self._theme)
         self.setStyleSheet(
             f"""
             SettingsWorkspaceWidget, QScrollArea, QWidget#settingsScrollBody {{ background-color: {t['bg']}; color: {t['text']}; }}
@@ -2905,6 +2914,8 @@ class SettingsWorkspaceWidget(QWidget):
             info_btn.set_theme(self._theme)
         if hasattr(self, "_meeting_model_rows"):
             self._refresh_meeting_model_rows()
+        if hasattr(self, "mcp_panel"):
+            self.mcp_panel.apply_theme(self._theme)
 
     set_theme = apply_theme
 

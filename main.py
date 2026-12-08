@@ -273,7 +273,16 @@ def main() -> int:
         default="",
         help="Internal worker mode: execute post-call ASR & diarization job JSON in isolated subprocess",
     )
+    parser.add_argument(
+        "--mcp-stdio",
+        action="store_true",
+        help="Run VOX Connect local MCP server over stdin/stdout (JSON-RPC 2.0) and exit",
+    )
     args = parser.parse_args()
+
+    if getattr(args, "mcp_stdio", False):
+        from voxlocal.extensions.mcp_stdio import main as mcp_stdio_main
+        return int(mcp_stdio_main([]))
 
     if getattr(args, "postcall_worker", ""):
         try:
