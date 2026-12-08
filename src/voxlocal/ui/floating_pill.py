@@ -57,6 +57,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QStackedLayout,
     QToolTip,
     QVBoxLayout,
@@ -2206,8 +2207,12 @@ class VoxUpcomingNotesPopover(QWidget):
             pass
 
     def _fetch_filtered_upcoming(self) -> Tuple[List[Any], Dict[str, Any]]:
-        """Fetch intelligently filtered upcoming meetings & sync health snapshot."""
-        from voxlocal.calendar.unified_engine import select_upcoming_meetings
+        """Fetch intelligently filtered upcoming meetings & sync health snapshot (excluding active recording)."""
+        from voxlocal.calendar.unified_engine import (
+            UnifiedCalendarEngine,
+            is_calendar_meeting_same_as_active,
+            select_upcoming_meetings,
+        )
 
         health: Dict[str, Any] = {"state": "unknown", "connected_accounts": 0}
         raw_items: List[Any] = []
@@ -2227,18 +2232,19 @@ class VoxUpcomingNotesPopover(QWidget):
                     health = dict(res_h)
             except Exception:
                 pass
+        is_rec_active = getattr(self.controller, "_capture_state", "") in ("recording", "paused")
+        fetch_lim = self.MAX_VISIBLE_MEETINGS + (2 if is_rec_active else 0)
         try:
-            from voxlocal.calendar.unified_engine import UnifiedCalendarEngine
             if isinstance(cal, UnifiedCalendarEngine):
-                raw_items = list(cal.get_next_upcoming_meetings(limit=self.MAX_VISIBLE_MEETINGS, horizon_hours=168.0) or [])
+                raw_items = list(cal.get_next_upcoming_meetings(limit=fetch_lim, horizon_hours=168.0) or [])
             elif hasattr(cal, "get_upcoming_meetings"):
                 # Pass through select_upcoming_meetings so mocks & legacy providers are also strictly filtered
                 fetched = list(cal.get_upcoming_meetings() or [])
                 if not fetched:
-                    fetched = list(cal.get_upcoming_meetings(limit=self.MAX_VISIBLE_MEETINGS) or [])
+                    fetched = list(cal.get_upcoming_meetings(limit=fetch_lim) or [])
                 raw_items = select_upcoming_meetings(
                     fetched,
-                    limit=self.MAX_VISIBLE_MEETINGS,
+                    limit=fetch_lim,
                     horizon_hours=168.0,
                     include_ongoing=True,
                     include_all_day=False,
@@ -2246,6 +2252,22 @@ class VoxUpcomingNotesPopover(QWidget):
         except Exception as e:
             logger.debug("Failed fetching upcoming meeting for popover: %s", e)
             raw_items = []
+
+        if is_rec_active and raw_items:
+            act_eid = str(getattr(self.controller, "_active_meeting_calendar_event_id", "") or "")
+            act_url = str(getattr(self.controller, "_active_meeting_calendar_join_url", "") or "")
+            act_title = str(getattr(self.controller, "_active_meeting_title", "") or "")
+            act_sched = str(getattr(self.controller, "_active_meeting_scheduled_start_at", "") or "")
+            raw_items = [
+                m for m in raw_items
+                if not is_calendar_meeting_same_as_active(
+                    m,
+                    active_event_id=act_eid,
+                    active_join_url=act_url,
+                    active_title=act_title,
+                    active_scheduled_start_at=act_sched,
+                )
+            ]
         return raw_items[: self.MAX_VISIBLE_MEETINGS], health
 
     def refresh_and_position(
@@ -2320,8 +2342,17 @@ class VoxUpcomingNotesPopover(QWidget):
             self.badge.set_platform(resolve_platform_badge(str(getattr(mtg, "platform", "generic"))))
             join_url = getattr(mtg, "join_url", None) or getattr(mtg, "meeting_url", None)
             has_join = is_valid_meeting_join_url(join_url)
-            self.btn_start.setText("Join && notes" if has_join else "Start notes")
-            self.btn_start.setToolTip("Open meeting link & start Notetaker" if has_join else "Start Notetaker for this meeting")
+            is_rec_now = bool(self.controller and getattr(self.controller, "_capture_state", "") in ("recording", "paused"))
+            if is_rec_now:
+                self.btn_start.setText("Join && Switch" if has_join else "Switch")
+                self.btn_start.setToolTip(
+                    "Save current call, open meeting link & switch Notetaker"
+                    if has_join
+                    else "Save current call & switch Notetaker"
+                )
+            else:
+                self.btn_start.setText("Join && notes" if has_join else "Start notes")
+                self.btn_start.setToolTip("Open meeting link & start Notetaker" if has_join else "Start Notetaker for this meeting")
             self.btn_adhoc_note.show()
 
             for idx, extra in enumerate(self._meetings[1 : self.MAX_VISIBLE_MEETINGS], start=1):
@@ -2357,11 +2388,19 @@ class VoxUpcomingNotesPopover(QWidget):
 
                 e_url = getattr(extra, "join_url", None) or getattr(extra, "meeting_url", None)
                 e_has_join = is_valid_meeting_join_url(e_url)
-                ebtn = QPushButton("Join && notes" if e_has_join else "Start notes", row_f)
+                if is_rec_now:
+                    ebtn = QPushButton("Join && Switch" if e_has_join else "Switch", row_f)
+                    ebtn.setToolTip(
+                        "Save current call, open meeting link & switch Notetaker"
+                        if e_has_join
+                        else "Save current call & switch Notetaker"
+                    )
+                else:
+                    ebtn = QPushButton("Join && notes" if e_has_join else "Start notes", row_f)
+                    ebtn.setToolTip("Open meeting link & start Notetaker" if e_has_join else "Start Notetaker for this meeting")
                 ebtn.setFixedHeight(26)
                 ebtn.setCursor(Qt.CursorShape.PointingHandCursor)
                 ebtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                ebtn.setToolTip("Open meeting link & start Notetaker" if e_has_join else "Start Notetaker for this meeting")
                 ebtn.setStyleSheet(
                     f"QPushButton {{ background-color: {t['surface_container']}; color: {t['text_primary']}; "
                     f"border: 1px solid {t['outline_variant']}; border-radius: 13px; padding: 0px 10px; "
@@ -2744,7 +2783,7 @@ class VoxContextualMeetingPanel(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-        self.setFixedWidth(374)
+        self.setFixedWidth(432)
         self._opacity: float = 0.0
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(180)
@@ -2756,6 +2795,8 @@ class VoxContextualMeetingPanel(QWidget):
         self._active_meeting_platform: str = "teams"
         self._is_active_recording: bool = False
         self._upcoming_meeting: Optional[Any] = None
+        self._upcoming_meetings: List[Any] = []
+        self._extra_upcoming_rows: List[QWidget] = []
 
         self._build_ui()
 
@@ -2848,6 +2889,15 @@ class VoxContextualMeetingPanel(QWidget):
         act_lay.addWidget(self.btn_stop_act)
         card_lay.addWidget(self.active_card)
 
+        self.lbl_up_section = QLabel("UP NEXT", self.card)
+        up_sec_f = get_ui_font(9.5, 700)
+        up_sec_f.setPixelSize(10)
+        self.lbl_up_section.setFont(up_sec_f)
+        self.lbl_up_section.setStyleSheet(
+            "color: #8E8E93; background: transparent; border: none; padding-left: 2px; letter-spacing: 0.5px;"
+        )
+        card_lay.addWidget(self.lbl_up_section)
+
         self.upcoming_card = QFrame(self.card)
         self.upcoming_card.setStyleSheet(
             "QFrame { background-color: #1C1C1E; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; }"
@@ -2885,13 +2935,21 @@ class VoxContextualMeetingPanel(QWidget):
         up_lay.addWidget(self.btn_join_up)
         card_lay.addWidget(self.upcoming_card)
 
+        self._extra_upcoming_host = QWidget(self.card)
+        self._extra_upcoming_layout = QVBoxLayout(self._extra_upcoming_host)
+        self._extra_upcoming_layout.setContentsMargins(0, 0, 0, 0)
+        self._extra_upcoming_layout.setSpacing(6)
+        self._extra_upcoming_host.setVisible(False)
+        card_lay.addWidget(self._extra_upcoming_host)
+
         ftr_row = QHBoxLayout()
         ftr_row.setContentsMargins(0, 2, 0, 0)
-        ftr_row.setSpacing(6)
+        ftr_row.setSpacing(5)
 
         lbl_style = QLabel("Style:", self.card)
         lbl_style.setFont(get_ui_font(10.5, 500))
-        lbl_style.setStyleSheet("color: #8E8E93; background: transparent;")
+        lbl_style.setStyleSheet("color: #8E8E93; background: transparent; border: none;")
+        lbl_style.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         ftr_row.addWidget(lbl_style)
 
         self.style_chips: list[QPushButton] = []
@@ -2905,10 +2963,11 @@ class VoxContextualMeetingPanel(QWidget):
             btn.setCheckable(True)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(22)
+            btn.setFixedHeight(24)
+            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             btn.setStyleSheet(
                 "QPushButton { background-color: #242426; color: #D4D4D8; border: 1px solid rgba(255,255,255,0.1); "
-                "border-radius: 6px; padding: 0px 7px; font-size: 10.5px; font-weight: 500; }"
+                "border-radius: 6px; padding: 0px 8px; font-size: 11px; font-weight: 500; }"
                 "QPushButton:hover { background-color: #323235; color: #FFFFFF; }"
                 "QPushButton:checked { background-color: #1B3B2F; color: #FFFFFF; border-color: #30C382; font-weight: 600; }"
             )
@@ -2921,10 +2980,11 @@ class VoxContextualMeetingPanel(QWidget):
         self.btn_sp_ftr = QPushButton("Scratchpad", self.card)
         self.btn_sp_ftr.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_sp_ftr.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_sp_ftr.setFixedHeight(22)
+        self.btn_sp_ftr.setFixedHeight(24)
+        self.btn_sp_ftr.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_sp_ftr.setStyleSheet(
             "QPushButton { background: transparent; color: #E4E4E7; border: 1px solid rgba(255,255,255,0.14); "
-            "border-radius: 6px; padding: 0px 8px; font-size: 10.5px; font-weight: 500; }"
+            "border-radius: 6px; padding: 0px 9px; font-size: 11px; font-weight: 500; }"
             "QPushButton:hover { background-color: #2C2C2E; color: #FFFFFF; }"
         )
         self.btn_sp_ftr.clicked.connect(lambda: self.open_scratchpad_requested.emit())
@@ -2967,6 +3027,24 @@ class VoxContextualMeetingPanel(QWidget):
             self.connect_calendar_requested.emit()
         self.animate_close()
 
+    def _on_join_specific_upcoming(self, mtg: Any) -> None:
+        if mtg is not None:
+            self.join_meeting_requested.emit(mtg)
+        else:
+            self.connect_calendar_requested.emit()
+        self.animate_close()
+
+    def _clear_extra_upcoming_rows(self) -> None:
+        while self._extra_upcoming_layout.count():
+            item = self._extra_upcoming_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._extra_upcoming_rows.clear()
+        self._extra_upcoming_host.setVisible(False)
+
     def update_meeting_data(
         self,
         is_recording: bool,
@@ -2980,7 +3058,14 @@ class VoxContextualMeetingPanel(QWidget):
         self._active_meeting_platform = platform or "teams"
 
         if is_recording:
-            self.lbl_act_title.setText(self._active_meeting_title[:28])
+            self.active_card.setStyleSheet(
+                "QFrame { background-color: #1A1F1D; border: 1px solid rgba(48, 195, 130, 0.30); border-radius: 12px; }"
+            )
+            elided_act = self.lbl_act_title.fontMetrics().elidedText(
+                self._active_meeting_title, Qt.TextElideMode.ElideRight, 195
+            )
+            self.lbl_act_title.setText(elided_act)
+            self.lbl_act_title.setToolTip(self._active_meeting_title)
             self.lbl_act_status.setText(f"● Live • {self._active_meeting_elapsed}")
             self.lbl_act_status.setStyleSheet("color: #30C382; background: transparent; border: none;")
             self.active_badge.set_platform(resolve_platform_badge(platform))
@@ -2988,7 +3073,11 @@ class VoxContextualMeetingPanel(QWidget):
             self.btn_open_note.setVisible(True)
             self.btn_stop_act.setVisible(True)
         else:
+            self.active_card.setStyleSheet(
+                "QFrame { background-color: #1C1C1E; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; }"
+            )
             self.lbl_act_title.setText("Start Meeting Notetaker")
+            self.lbl_act_title.setToolTip("Start recording a new meeting")
             self.lbl_act_status.setText("Record mic & call audio with live notes")
             self.lbl_act_status.setStyleSheet("color: #8E8E93; background: transparent; border: none;")
             self.active_badge.set_platform("generic_meeting")
@@ -2997,44 +3086,181 @@ class VoxContextualMeetingPanel(QWidget):
             self.btn_stop_act.setVisible(False)
 
         self._refresh_upcoming()
+        self.card.adjustSize()
         self.adjustSize()
 
     def _refresh_upcoming(self) -> None:
-        from voxlocal.calendar.unified_engine import UnifiedCalendarEngine, select_upcoming_meetings
+        from datetime import datetime, timezone as _tz
+        from voxlocal.calendar.base import is_valid_meeting_join_url
+        from voxlocal.calendar.unified_engine import (
+            UnifiedCalendarEngine,
+            detect_overlapping_meeting_indices,
+            is_calendar_meeting_same_as_active,
+            select_upcoming_meetings,
+        )
 
+        self._clear_extra_upcoming_rows()
         upcoming_list: List[Any] = []
         if self.controller:
             cal = getattr(self.controller, "calendar_engine", None) or getattr(self.controller, "calendar_manager", None)
             if cal is not None:
                 try:
                     if isinstance(cal, UnifiedCalendarEngine):
-                        upcoming_list = list(cal.get_next_upcoming_meetings(limit=1) or [])
+                        upcoming_list = list(cal.get_next_upcoming_meetings(limit=6) or [])
                     elif hasattr(cal, "get_upcoming_meetings"):
                         fetched = list(cal.get_upcoming_meetings() or [])
                         if not fetched:
-                            fetched = list(cal.get_upcoming_meetings(limit=1) or [])
-                        upcoming_list = select_upcoming_meetings(fetched, limit=1)
+                            fetched = list(cal.get_upcoming_meetings(limit=6) or [])
+                        upcoming_list = select_upcoming_meetings(fetched, limit=6)
                 except Exception:
                     upcoming_list = []
 
-        if upcoming_list:
-            mtg = upcoming_list[0]
+        now_utc = datetime.now(_tz.utc)
+        # Strictly exclude the currently recording meeting so VOX NEVER offers a bogus self-Switch!
+        if self._is_active_recording and upcoming_list:
+            act_eid = str(getattr(self.controller, "_active_meeting_calendar_event_id", "") or "") if self.controller else ""
+            act_url = str(getattr(self.controller, "_active_meeting_calendar_join_url", "") or "") if self.controller else ""
+            act_title = (
+                str(getattr(self.controller, "_active_meeting_title", "") or "").strip()
+                if self.controller
+                else ""
+            ) or self._active_meeting_title
+            act_sched = str(getattr(self.controller, "_active_meeting_scheduled_start_at", "") or "") if self.controller else ""
+            upcoming_list = [
+                m for m in upcoming_list
+                if not is_calendar_meeting_same_as_active(
+                    m,
+                    active_event_id=act_eid,
+                    active_join_url=act_url,
+                    active_title=act_title,
+                    active_scheduled_start_at=act_sched,
+                    now_utc=now_utc,
+                )
+            ]
+
+        visible_upcoming = upcoming_list[:3]
+        self._upcoming_meetings = list(visible_upcoming)
+        overlap_indices = detect_overlapping_meeting_indices(visible_upcoming)
+
+        if visible_upcoming:
+            self.lbl_up_section.setText(
+                f"UP NEXT · {len(visible_upcoming)} MEETINGS"
+                if (self._is_active_recording and len(visible_upcoming) > 1)
+                else ("UP NEXT" if self._is_active_recording else "UPCOMING")
+            )
+            mtg = visible_upcoming[0]
             self._upcoming_meeting = mtg
             title = str(getattr(mtg, "title", "Upcoming Meeting") or "Upcoming Meeting").strip()
-            self.lbl_up_title.setText(self.lbl_up_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 180))
+            self.lbl_up_title.setText(self.lbl_up_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 212))
             self.lbl_up_title.setToolTip(title)
-            sub_txt, _is_live, _is_soon = VoxUpcomingNotesPopover._format_meeting_time_label(mtg)
+            sub_txt, is_live, is_soon = VoxUpcomingNotesPopover._format_meeting_time_label(
+                mtg, now_utc=now_utc, overlaps=(0 in overlap_indices)
+            )
+            if self._is_active_recording and is_live and "Overlap" not in sub_txt:
+                sub_txt = f"{sub_txt} · Overlap"
             self.lbl_up_time.setText(sub_txt)
+            time_color = "#30C382" if is_live else ("#FBBF24" if is_soon else "#8E8E93")
+            self.lbl_up_time.setStyleSheet(f"color: {time_color}; background: transparent; border: none;")
             plat = str(getattr(mtg, "platform", "generic"))
             self.up_badge.set_platform(resolve_platform_badge(plat))
-            self.btn_join_up.setText("Switch" if self._is_active_recording else "Start notes")
+
+            join_url = getattr(mtg, "join_url", None) or getattr(mtg, "meeting_url", None)
+            has_join = is_valid_meeting_join_url(join_url)
+            if self._is_active_recording:
+                self.btn_join_up.setText("Join && Switch" if has_join else "Switch")
+                self.btn_join_up.setToolTip(
+                    "Save current meeting, open link & switch Notetaker"
+                    if has_join
+                    else "Save current meeting & switch Notetaker"
+                )
+            else:
+                self.btn_join_up.setText("Join && Notes" if has_join else "Start notes")
+                self.btn_join_up.setToolTip(
+                    "Open meeting link & start Notetaker"
+                    if has_join
+                    else "Start Notetaker for this meeting"
+                )
             self.btn_join_up.setVisible(True)
+
+            # Render up to 2 additional upcoming meetings cleanly below the primary upcoming card
+            for idx, extra in enumerate(visible_upcoming[1:], start=1):
+                row_card = QFrame(self._extra_upcoming_host)
+                row_card.setObjectName("voxContextualExtraUpcomingRow")
+                row_card.setStyleSheet(
+                    "QFrame#voxContextualExtraUpcomingRow { background-color: #1A1A1C; "
+                    "border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 10px; }"
+                )
+                rl = QHBoxLayout(row_card)
+                rl.setContentsMargins(10, 7, 10, 7)
+                rl.setSpacing(10)
+
+                ebadge = PlatformBadgeWidget(row_card, badge_size=22)
+                ebadge.set_platform(resolve_platform_badge(str(getattr(extra, "platform", "generic"))))
+                rl.addWidget(ebadge)
+
+                ecol = QVBoxLayout()
+                ecol.setContentsMargins(0, 0, 0, 0)
+                ecol.setSpacing(1)
+                etitle = str(getattr(extra, "title", "Upcoming Meeting") or "Upcoming Meeting").strip()
+                elbl = QLabel(self.lbl_up_title.fontMetrics().elidedText(etitle, Qt.TextElideMode.ElideRight, 212), row_card)
+                elbl.setFont(get_ui_font(11.5, 600))
+                elbl.setToolTip(etitle)
+                elbl.setStyleSheet("color: #F4F4F5; background: transparent; border: none;")
+
+                esub, e_live, e_soon = VoxUpcomingNotesPopover._format_meeting_time_label(
+                    extra, now_utc=now_utc, overlaps=(idx in overlap_indices)
+                )
+                if self._is_active_recording and e_live and "Overlap" not in esub:
+                    esub = f"{esub} · Overlap"
+                ecolor = "#30C382" if e_live else ("#FBBF24" if e_soon else "#8E8E93")
+                etime = QLabel(esub, row_card)
+                etime.setFont(get_ui_font(10.5, 400))
+                etime.setStyleSheet(f"color: {ecolor}; background: transparent; border: none;")
+                ecol.addWidget(elbl)
+                ecol.addWidget(etime)
+                rl.addLayout(ecol, 1)
+
+                e_url = getattr(extra, "join_url", None) or getattr(extra, "meeting_url", None)
+                e_has_join = is_valid_meeting_join_url(e_url)
+                if self._is_active_recording:
+                    ebtn_lbl = "Join && Switch" if e_has_join else "Switch"
+                    ebtn_tip = (
+                        "Save current meeting, open link & switch Notetaker"
+                        if e_has_join
+                        else "Save current meeting & switch Notetaker"
+                    )
+                else:
+                    ebtn_lbl = "Join && Notes" if e_has_join else "Start notes"
+                    ebtn_tip = "Open meeting link & start Notetaker" if e_has_join else "Start Notetaker for this meeting"
+                ebtn = QPushButton(ebtn_lbl, row_card)
+                ebtn.setCursor(Qt.CursorShape.PointingHandCursor)
+                ebtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                ebtn.setToolTip(ebtn_tip)
+                ebtn.setStyleSheet(
+                    "QPushButton { background-color: #272729; color: #F4F4F5; border: 1px solid rgba(255,255,255,0.10); "
+                    "border-radius: 7px; padding: 4px 10px; font-size: 11px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #3A3A3D; color: #FFFFFF; }"
+                )
+                ebtn.clicked.connect(lambda _=False, m=extra: self._on_join_specific_upcoming(m))
+                rl.addWidget(ebtn)
+
+                self._extra_upcoming_layout.addWidget(row_card)
+                self._extra_upcoming_rows.append(row_card)
+
+            if self._extra_upcoming_rows:
+                self._extra_upcoming_host.setVisible(True)
         else:
+            self.lbl_up_section.setText("UP NEXT" if self._is_active_recording else "UPCOMING")
             self._upcoming_meeting = None
-            self.lbl_up_title.setText("No upcoming meetings")
-            self.lbl_up_time.setText("Open Calendar to manage schedules")
+            self.lbl_up_title.setText(
+                "No other upcoming meetings" if self._is_active_recording else "No upcoming meetings"
+            )
+            self.lbl_up_title.setToolTip("")
+            self.lbl_up_time.setText("Open Calendar to view or manage schedules")
+            self.lbl_up_time.setStyleSheet("color: #8E8E93; background: transparent; border: none;")
             self.up_badge.set_platform("generic_meeting")
             self.btn_join_up.setText("Calendar")
+            self.btn_join_up.setToolTip("Open VOX Calendar")
             self.btn_join_up.setVisible(True)
 
     def update_meeting_timer(self, elapsed_str: str) -> None:
@@ -3987,17 +4213,37 @@ class VoxFlowBar(QWidget):
                 "generic_meeting": "Meeting",
             }
             plat_label = _plat_display_map.get(raw_plat.lower(), raw_plat[:1].upper() + raw_plat[1:] if raw_plat else "Meeting")
-            if is_rec_active and not is_calendar:
+            if is_rec_active and is_calendar:
+                mins = int(meta.get("minutes_until_start", 0) or 0)
+                cal_mtg = meta.get("calendar_meeting")
+                has_join = bool(getattr(cal_mtg, "join_url", "") or getattr(cal_mtg, "meeting_url", "")) if cal_mtg else False
                 self.btn_join.setText("Switch")
+                self.btn_join.setToolTip(
+                    "Save current call, open meeting link & switch Notetaker"
+                    if has_join
+                    else "Save current call & switch Notetaker"
+                )
+                sub_txt = (
+                    "Up next now • Switch call"
+                    if mins <= 0
+                    else f"Up next in {mins}m • Switch call"
+                )
+            elif is_rec_active and not is_calendar:
+                self.btn_join.setText("Switch")
+                self.btn_join.setToolTip("Save current call & switch Notetaker")
                 sub_txt = f"New {plat_label} call • Switch or dismiss"
             elif is_calendar:
                 mins = int(meta.get("minutes_until_start", 0) or 0)
                 cal_mtg = meta.get("calendar_meeting")
                 has_join = bool(getattr(cal_mtg, "join_url", "") or getattr(cal_mtg, "meeting_url", "")) if cal_mtg else False
                 self.btn_join.setText("Join" if has_join else "Start notes")
+                self.btn_join.setToolTip(
+                    "Open meeting link & start Notetaker" if has_join else "Start Notetaker for this meeting"
+                )
                 sub_txt = "Calendar • Starting now" if mins <= 0 else f"Calendar • Starts in {mins}m"
             else:
                 self.btn_join.setText("Join")
+                self.btn_join.setToolTip("Start Notetaker for this call")
                 sub_txt = f"{plat_label} detected • Join or dismiss"
             if hasattr(self, "lbl_card_subtitle"):
                 self.lbl_card_subtitle.setText(sub_txt)
@@ -4226,12 +4472,21 @@ class VoxFlowBar(QWidget):
                 if cal_mtg is not None and not is_rec and hasattr(self.controller, "start_meeting_from_calendar"):
                     res = self.controller.start_meeting_from_calendar(cal_mtg)
                 elif is_rec and hasattr(self.controller, "switch_to_meeting"):
-                    res = self.controller.switch_to_meeting(
-                        new_title=self._meeting_title,
-                        new_platform=plat,
-                        new_target_hwnd=target_hwnd,
-                        new_pid=getattr(sess, "pid", None) if sess else None,
-                    )
+                    try:
+                        res = self.controller.switch_to_meeting(
+                            new_title=self._meeting_title,
+                            new_platform=plat,
+                            new_target_hwnd=target_hwnd,
+                            new_pid=getattr(sess, "pid", None) if sess else None,
+                            calendar_meeting=cal_mtg,
+                        )
+                    except TypeError:
+                        res = self.controller.switch_to_meeting(
+                            new_title=self._meeting_title,
+                            new_platform=plat,
+                            new_target_hwnd=target_hwnd,
+                            new_pid=getattr(sess, "pid", None) if sess else None,
+                        )
                 elif hasattr(self.controller, "start_meeting_recording"):
                     res = self.controller.start_meeting_recording(
                         title=self._meeting_title,
@@ -4803,17 +5058,19 @@ class VoxFlowBar(QWidget):
                 # Never auto-pop dismissed (dominant) or actively snoozed calendar meeting occurrences!
                 if self.is_calendar_meeting_suppressed(m, now_ts=now_epoch):
                     continue
-                st_utc, _et_utc = _extract_meeting_utc_bounds(m)
+                st_utc, et_utc = _extract_meeting_utc_bounds(m)
                 if st_utc is not None:
                     diff_sec = (st_utc - now_utc).total_seconds()
                     diff_mins = int(diff_sec // 60)
-                    if 0 <= diff_mins < closest_mins:
+                    # Include both upcoming (0..15m) AND just-started ongoing meetings (-5..0m)
+                    is_recently_started_live = (-5 <= diff_mins < 0) and (et_utc is None or et_utc > now_utc)
+                    if (0 <= diff_mins < closest_mins) or (is_recently_started_live and diff_mins < closest_mins):
                         closest_mins = diff_mins
                         closest_diff_sec = diff_sec
                         closest = m
 
             if closest and closest_mins <= 15:
-                countdown = "now" if closest_mins <= 0 else f"in {closest_mins}m"
+                countdown = "Live now" if closest_mins < 0 else ("now" if closest_mins == 0 else f"in {closest_mins}m")
                 title = getattr(closest, "title", "Upcoming Meeting")
                 platform = getattr(closest, "platform", "generic")
                 if self._state not in (PillState.CARD_NOTIFICATION, PillState.L4_PREVIEW):
@@ -5571,18 +5828,34 @@ class VoxFlowBar(QWidget):
             self.hover_tooltip.hide()
 
     def _refresh_contextual_panel(self) -> None:
+        is_rec = bool(
+            self._meeting_active
+            or self._state == PillState.ACTIVE_RECORDING
+            or (self.controller and getattr(self.controller, "_capture_state", "") in ("recording", "paused"))
+        )
+        live_title = self._meeting_title or "Untitled Meeting"
+        live_plat = self._meeting_platform or "generic_meeting"
+        if is_rec and self.controller:
+            ctrl_t = str(getattr(self.controller, "_active_meeting_title", "") or "").strip()
+            ctrl_p = str(getattr(self.controller, "_active_meeting_platform", "") or "").strip()
+            if ctrl_t:
+                live_title = ctrl_t
+                self._meeting_title = ctrl_t
+            if ctrl_p:
+                live_plat = ctrl_p
+                self._meeting_platform = ctrl_p
         self.contextual_panel.update_meeting_data(
-            is_recording=bool(self._meeting_active or self._state == PillState.ACTIVE_RECORDING),
-            active_title=self._meeting_title or "Untitled Meeting",
+            is_recording=is_rec,
+            active_title=live_title,
             elapsed_str=self._meeting_elapsed_str or "00:00",
-            platform=self._meeting_platform or "generic_meeting",
+            platform=live_plat,
         )
         self.contextual_panel.sync_active_mode(self._current_mode)
 
     def _position_contextual_panel(self) -> None:
         anchor = self._anchor_pill_global_rect()
         self.contextual_panel.adjustSize()
-        pw = max(374, self.contextual_panel.width())
+        pw = max(432, self.contextual_panel.width())
         ph = self.contextual_panel.height()
         gap = 10
         if self._dock_edge == "right":
@@ -5631,12 +5904,33 @@ class VoxFlowBar(QWidget):
         self.upcoming_popover.hide()
         self._contextual_panel_open = False
         self.contextual_panel.hide()
-        if meeting_obj is not None and self.controller and hasattr(self.controller, "start_meeting_from_calendar"):
+        is_rec = bool(
+            self.controller
+            and getattr(self.controller, "_capture_state", "") in ("recording", "paused")
+        )
+        if meeting_obj is not None and self.controller:
             try:
-                self.controller.start_meeting_from_calendar(meeting_obj)
-                return
+                if is_rec and hasattr(self.controller, "switch_to_meeting"):
+                    title = str(getattr(meeting_obj, "title", "") or "").strip()
+                    plat = str(getattr(meeting_obj, "platform", "") or "").strip() or None
+                    try:
+                        self.controller.switch_to_meeting(
+                            new_title=title,
+                            new_platform=plat,
+                            calendar_meeting=meeting_obj,
+                        )
+                    except TypeError:
+                        self.controller.switch_to_meeting(
+                            new_title=title,
+                            new_platform=plat,
+                        )
+                    self.set_pill_state(PillState.ACTIVE_RECORDING)
+                    return
+                if hasattr(self.controller, "start_meeting_from_calendar"):
+                    self.controller.start_meeting_from_calendar(meeting_obj)
+                    return
             except Exception as exc:
-                logger.debug("start_meeting_from_calendar fallback: %s", exc)
+                logger.debug("start_meeting_from_calendar/switch fallback: %s", exc)
         if self.controller and hasattr(self.controller, "toggle_meeting_recording"):
             self.controller.toggle_meeting_recording()
 

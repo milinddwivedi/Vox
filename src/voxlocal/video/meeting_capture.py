@@ -2246,10 +2246,16 @@ def resolve_meeting_source(
 
     # Auto-select the highest-scoring active Call Stage window
     if platform_hint:
-        p_low = platform_hint.lower()
+        p_low = platform_hint.lower().strip()
         for stage in call_stage_candidates:
             if p_low in stage.platform_name.lower() or p_low in stage.provider_id.lower():
                 return stage
+        # When an explicit meeting platform was requested (e.g. starting a Zoom or Teams
+        # calendar meeting before its call window opens), NEVER hijack another platform's
+        # window or an idle Chat hub — return None so deferred binding attaches cleanly!
+        known_hints = ("zoom", "teams", "microsoft teams", "ms_teams", "meet", "google meet", "google_meet", "webex", "slack")
+        if any(h == p_low or h in p_low for h in known_hints):
+            return None
 
     if call_stage_candidates:
         return call_stage_candidates[0]

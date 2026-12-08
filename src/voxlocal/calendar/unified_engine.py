@@ -123,6 +123,85 @@ def _has_valid_join_link(mtg: Any) -> bool:
     return is_valid_meeting_join_url(url)
 
 
+def is_calendar_meeting_same_as_active(
+    mtg: Any,
+    *,
+    active_event_id: str = "",
+    active_join_url: str = "",
+    active_title: str = "",
+    active_scheduled_start_at: str = "",
+    now_utc: Optional[datetime] = None,
+) -> bool:
+    """
+    Return True iff calendar event `mtg` represents the EXACT SAME occurrence as the
+    currently active/recording meeting (never hiding future recurring occurrences on another day).
+    """
+    if mtg is None:
+        return False
+
+    st_utc, et_utc = _extract_meeting_utc_bounds(mtg)
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+
+    act_st_utc: Optional[datetime] = None
+    raw_act_st = str(active_scheduled_start_at or "").strip()
+    if raw_act_st:
+        try:
+            parsed = datetime.fromisoformat(raw_act_st.replace("Z", "+00:00"))
+            act_st_utc = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+        except Exception:
+            act_st_utc = None
+
+    # Enforce occurrence time compatibility so tomorrow's recurring instance with the same
+    # join URL or title is NEVER hidden by today's active recording.
+    if st_utc is not None and act_st_utc is not None:
+        if abs((st_utc - act_st_utc).total_seconds()) > 900.0:
+            return False
+    elif st_utc is not None and et_utc is not None:
+        if not ((st_utc - timedelta(minutes=20)) <= now <= (et_utc + timedelta(minutes=15))):
+            return False
+
+    # 1. Exact calendar event ID match (including multi-account merged source_event_ids)
+    act_eid = str(active_event_id or "").strip()
+    if act_eid:
+        cand_ids = set()
+        cid = str(getattr(mtg, "id", "") or "").strip()
+        if cid:
+            cand_ids.add(cid)
+        for sid in (getattr(mtg, "source_event_ids", None) or []):
+            s_clean = str(sid or "").strip()
+            if s_clean:
+                cand_ids.add(s_clean)
+        if act_eid in cand_ids:
+            return True
+
+    # 2. Normalized conference join ID / URL match (within time-compatible occurrence window)
+    a_jid = normalize_meeting_join_id(active_join_url)
+    m_url = getattr(mtg, "join_url", None) or getattr(mtg, "meeting_url", None)
+    m_jid = normalize_meeting_join_id(m_url)
+    if a_jid and m_jid and a_jid == m_jid:
+        return True
+
+    # 3. Normalized title match within the active occurrence window
+    a_raw = str(active_title or "").strip()
+    m_raw = str(getattr(mtg, "title", "") or "").strip()
+    if a_raw and m_raw:
+        if a_raw.lower() == m_raw.lower():
+            return True
+        a_norm = normalize_title(a_raw)
+        m_norm = normalize_title(m_raw)
+        if len(a_norm) >= 3 and len(m_norm) >= 3:
+            if a_norm == m_norm:
+                return True
+            if (a_norm in m_norm or m_norm in a_norm) and min(len(a_norm), len(m_norm)) >= 6:
+                return True
+
+    return False
+
+
 def select_upcoming_meetings(
     meetings: List[Any],
     *,

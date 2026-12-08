@@ -84,6 +84,26 @@ class CalendarAlertEvaluator:
                         "action": "show_toast_prompt",
                     })
 
+            # Start-Time Alert: -2.0 <= minutes <= 0.0 (ensures back-to-back call transitions
+            # or meetings starting right now still alert cleanly unless already dismissed/snoozed)
+            elif -2.0 <= minutes_until_start <= 0.0:
+                et = getattr(m, "end_time", None)
+                if et is not None:
+                    if et.tzinfo is None:
+                        et = et.replace(tzinfo=timezone.utc)
+                    if et <= now:
+                        continue
+                dedup_key = f"alert_start_{m.id}_{start_epoch}"
+                if dedup_key not in self._alerted_cache:
+                    self._alerted_cache.add(dedup_key)
+                    triggered_alerts.append({
+                        "event_id": m.id,
+                        "alert_type": "start",
+                        "minutes_until_start": 0,
+                        "meeting": m,
+                        "action": "show_start_prompt",
+                    })
+
         return triggered_alerts
 
     def extract_acoustic_priming_terms(self, meeting: CalendarMeeting) -> List[str]:

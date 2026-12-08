@@ -969,6 +969,36 @@ class AppController(QObject):
         elif reason in ("teams_presentation_active", "zoom_presentation_active"):
             self.meeting_state_changed.emit("recording", f"Recording (Shared Screen + Audio): {title}")
         elif reason in ("healthy", "ok", "tab_extension_stream_active") or reason.startswith("rebound_"):
+            if reason.startswith("rebound_"):
+                try:
+                    vid_rec = getattr(self, "_meeting_video_recorder", None)
+                    desc = getattr(vid_rec, "source_descriptor", None) if vid_rec is not None else None
+                    new_hwnd = int(getattr(desc, "hwnd", 0) or 0) if desc is not None else 0
+                    if new_hwnd > 0:
+                        new_pid = getattr(desc, "pid", None)
+                        new_plat = str(getattr(desc, "platform_name", "") or "").strip()
+                        new_win_title = str(getattr(desc, "window_title", "") or "").strip()
+                        with self._state_lock:
+                            self._active_meeting_target_hwnd = new_hwnd
+                            if new_pid:
+                                self._active_meeting_pid = new_pid
+                            if new_plat:
+                                self._active_meeting_platform = new_plat
+                        if getattr(self, "call_detector", None) is not None and hasattr(self.call_detector, "rebind_active_meeting_hwnd"):
+                            self.call_detector.rebind_active_meeting_hwnd(
+                                new_hwnd,
+                                new_title=new_win_title or None,
+                                new_platform=new_plat or None,
+                                new_pid=new_pid,
+                            )
+                        if getattr(self, "_meeting_mute_guard", None) is not None and hasattr(self._meeting_mute_guard, "update_target"):
+                            self._meeting_mute_guard.update_target(
+                                hwnd=new_hwnd,
+                                platform=new_plat or self._active_meeting_platform or "",
+                                pid=new_pid or self._active_meeting_pid,
+                            )
+                except Exception as exc_rb:
+                    logger.debug("Rebound HWND sync note: %s", exc_rb)
             badge = "Audio + Video" if rec_mode == "audio_video" else "Audio Only"
             self.meeting_state_changed.emit("recording", f"Recording ({badge}): {title}")
         elif reason == "non_meeting_view_active":
@@ -1901,15 +1931,45 @@ class AppController(QObject):
                 snoozed_map.pop(k, None)
         return False
 
+    def is_calendar_meeting_currently_recording(
+        self,
+        meeting: Any,
+        now_utc: Optional[datetime] = None,
+    ) -> bool:
+        """Return True iff `meeting` matches the currently active recording occurrence."""
+        if self._capture_state not in ("recording", "paused") or meeting is None:
+            return False
+        from voxlocal.calendar.unified_engine import is_calendar_meeting_same_as_active
+
+        return is_calendar_meeting_same_as_active(
+            meeting,
+            active_event_id=getattr(self, "_active_meeting_calendar_event_id", "") or "",
+            active_join_url=getattr(self, "_active_meeting_calendar_join_url", "") or "",
+            active_title=getattr(self, "_active_meeting_title", "") or "",
+            active_scheduled_start_at=getattr(self, "_active_meeting_scheduled_start_at", "") or "",
+            now_utc=now_utc,
+        )
+
     def _on_calendar_meeting_alert(self, meeting: Any, mins_until: int, alert_type: str) -> None:
-        """Handle calendar alerts and route directly to unified FlowBar (respecting dominant dismiss & snooze)."""
+        """Handle calendar alerts and route directly to unified FlowBar (respecting dominant dismiss, snooze, and back-to-back call switch)."""
         from voxlocal.calendar.base import calendar_meeting_start_utc
 
         muted_until = float(getattr(self.config, "reminder_muted_until", 0.0) or 0.0)
-        if time.time() < muted_until or self._capture_state in ("recording", "paused"):
+        if time.time() < muted_until:
             return
         if self.is_calendar_reminder_suppressed(meeting):
             return
+
+        is_recording = self._capture_state in ("recording", "paused")
+        if is_recording:
+            # Never prompt to switch into the exact meeting already being recorded!
+            if self.is_calendar_meeting_currently_recording(meeting):
+                return
+            # Stay quiet for distant advance alerts (e.g. 15m) during an active call;
+            # surface a clean Switch prompt only when the next call is imminent (<= 5m).
+            if int(mins_until) > 5:
+                return
+
         title = getattr(meeting, "title", "Upcoming Meeting")
         plat = getattr(meeting, "platform", "generic_meeting")
         fp = getattr(self, "floating_pill", None)
@@ -1917,7 +1977,9 @@ class AppController(QObject):
             if hasattr(fp, "is_calendar_meeting_suppressed") and fp.is_calendar_meeting_suppressed(meeting) is True:
                 return
             cur_st = getattr(getattr(fp, "pill_state", None), "name", str(getattr(fp, "_state", "")))
-            if "LISTENING" in str(cur_st).upper() or "ACTIVE_RECORDING" in str(cur_st).upper():
+            if "LISTENING" in str(cur_st).upper():
+                return
+            if not is_recording and "ACTIVE_RECORDING" in str(cur_st).upper():
                 return
             st_utc = calendar_meeting_start_utc(meeting)
             secs_until = max(0.0, (st_utc.timestamp() - time.time())) if st_utc is not None else max(0.0, float(mins_until) * 60.0)
@@ -1931,8 +1993,9 @@ class AppController(QObject):
                         "seconds_until_start": secs_until,
                         "alert_type": alert_type,
                         "source": "calendar",
+                        "is_switch": is_recording,
                         "auto_start": False,
-                        "auto_dismiss_delay": 5000,
+                        "auto_dismiss_delay": 7000 if is_recording else 5000,
                         "calendar_meeting": meeting,
                     },
                 )
@@ -2507,8 +2570,13 @@ class AppController(QObject):
     def start_meeting_from_calendar(self, meeting: Any) -> Tuple[bool, str]:
         """One-click Join Meeting & Start Notetaker."""
         try:
-            join_url = getattr(meeting, "join_url", "")
+            with self._state_lock:
+                if self._capture_state in ("starting", "recording", "paused"):
+                    return False, "A meeting recording is already active. Click 'Stop & Save' to finalize it."
+
+            join_url = getattr(meeting, "join_url", "") or getattr(meeting, "meeting_url", "")
             title = getattr(meeting, "title", "Calendar Meeting")
+            plat_str = str(getattr(meeting, "platform", "") or "").strip()
             if join_url:
                 import webbrowser
                 webbrowser.open(join_url)
@@ -2524,10 +2592,14 @@ class AppController(QObject):
             self._active_meeting_calendar_account_id = str(getattr(meeting, "account_id", ""))
             self._active_meeting_scheduled_start_at = sched_s
             self._active_meeting_scheduled_end_at = sched_e
-            self._active_meeting_platform = str(getattr(meeting, "platform", "Meeting"))
+            self._active_meeting_platform = plat_str or "Meeting"
 
-            ok, msg = self.start_meeting_recording(title=title)
+            ok, msg = self.start_meeting_recording(title=title, platform=plat_str or None)
             if ok:
+                try:
+                    self.dismiss_calendar_reminder(meeting)
+                except Exception:
+                    pass
                 self.notification_requested.emit(
                     "Meeting Started",
                     f"Joined {title}. Recording and transcribing meeting notes.",
@@ -3847,10 +3919,19 @@ class AppController(QObject):
                 if (target_hwnd is not None and int(target_hwnd) > 0)
                 else None
             )
+            expected_platform = (platform or getattr(self, "_active_meeting_platform", "") or "").strip()
+            if expected_platform.lower() in ("meeting", "call", "generic", "generic_meeting", "unknown"):
+                expected_platform = ""
             source_desc = None
             try:
                 from voxlocal.video.meeting_capture import resolve_meeting_source
-                source_desc = resolve_meeting_source(target_hwnd=effective_target_hwnd)
+                if expected_platform and effective_target_hwnd is None:
+                    source_desc = resolve_meeting_source(
+                        target_hwnd=effective_target_hwnd,
+                        platform_hint=expected_platform,
+                    )
+                else:
+                    source_desc = resolve_meeting_source(target_hwnd=effective_target_hwnd)
             except Exception as exc:
                 logger.debug("resolve_meeting_source check: %s", exc)
                 source_desc = None
@@ -3859,6 +3940,12 @@ class AppController(QObject):
                 try:
                     from voxlocal.audio.call_detector import list_all_meeting_windows
                     all_stages = list_all_meeting_windows(include_non_call_hubs=False)
+                    if expected_platform:
+                        ep_low = expected_platform.lower()
+                        all_stages = [
+                            s for s in all_stages
+                            if ep_low in s[1].lower() or s[1].lower() in ep_low
+                        ]
                     if all_stages:
                         w_hwnd, w_plat, w_title, w_bounds = all_stages[0]
                         from voxlocal.video.meeting_capture import (
@@ -4289,6 +4376,14 @@ class AppController(QObject):
                 except Exception:
                     pass
 
+            # Snapshot stopped meeting identity before clearing so post-stop next-call prompt
+            # never re-prompts for the meeting that just finished.
+            stopped_cal_id = getattr(self, "_active_meeting_calendar_event_id", "") or ""
+            stopped_join_url = getattr(self, "_active_meeting_calendar_join_url", "") or ""
+            stopped_sched_start = getattr(self, "_active_meeting_scheduled_start_at", "") or ""
+            stopped_title_snap = clean_title
+            was_switching = bool(getattr(self, "_switching_meetings", False))
+
             # Synchronously reset capture state to idle in <1ms so UI never lags
             self._capture_state = "idle"
             self._active_meeting_id = None
@@ -4540,6 +4635,120 @@ class AppController(QObject):
         )
         self._finalize_thread.start()
 
+        # If user finished Call A right as Call B is starting (back-to-back),
+        # check shortly after stopping whether a DIFFERENT scheduled meeting is imminent/live now.
+        if not was_switching:
+            try:
+                from PyQt6.QtCore import QApplication, QTimer
+                if QApplication.instance() is not None:
+                    QTimer.singleShot(
+                        650,
+                        self,
+                        lambda cid=stopped_cal_id, jurl=stopped_join_url, ttl=stopped_title_snap, sst=stopped_sched_start: self._maybe_surface_next_meeting_after_stop(
+                            stopped_event_id=cid,
+                            stopped_join_url=jurl,
+                            stopped_title=ttl,
+                            stopped_scheduled_start_at=sst,
+                        ),
+                    )
+            except Exception:
+                pass
+
+    def _maybe_surface_next_meeting_after_stop(
+        self,
+        *,
+        stopped_event_id: str = "",
+        stopped_join_url: str = "",
+        stopped_title: str = "",
+        stopped_scheduled_start_at: str = "",
+        now_utc: Optional[datetime] = None,
+    ) -> Optional[Any]:
+        """
+        After a meeting stops cleanly, check if a DIFFERENT scheduled calendar meeting is
+        starting right now or just started (within [-10m, +5m]) so back-to-back users get
+        an instant prompt without hunting for it manually.
+        """
+        if self._capture_state != "idle":
+            return None
+        muted_until = float(getattr(self.config, "reminder_muted_until", 0.0) or 0.0)
+        if time.time() < muted_until:
+            return None
+        fp = getattr(self, "floating_pill", None)
+        if fp is None or not hasattr(fp, "set_pill_state"):
+            return None
+        cur_st = getattr(getattr(fp, "pill_state", None), "name", str(getattr(fp, "_state", "")))
+        if any(tok in str(cur_st).upper() for tok in ("LISTENING", "ACTIVE_RECORDING", "CARD_NOTIFICATION")):
+            return None
+
+        cal = getattr(self, "calendar_engine", None) or getattr(self, "calendar_manager", None)
+        if cal is None:
+            return None
+
+        from voxlocal.calendar.unified_engine import (
+            UnifiedCalendarEngine,
+            _extract_meeting_utc_bounds,
+            is_calendar_meeting_same_as_active,
+            select_upcoming_meetings,
+        )
+
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+
+        try:
+            if isinstance(cal, UnifiedCalendarEngine):
+                candidates = list(cal.get_next_upcoming_meetings(limit=6, horizon_hours=4.0, now_utc=now) or [])
+            elif hasattr(cal, "get_upcoming_meetings"):
+                fetched = list(cal.get_upcoming_meetings() or [])
+                candidates = select_upcoming_meetings(fetched, now_utc=now, limit=6, horizon_hours=4.0, include_ongoing=True)
+            else:
+                candidates = []
+        except Exception:
+            candidates = []
+
+        for mtg in candidates:
+            if is_calendar_meeting_same_as_active(
+                mtg,
+                active_event_id=stopped_event_id,
+                active_join_url=stopped_join_url,
+                active_title=stopped_title,
+                active_scheduled_start_at=stopped_scheduled_start_at,
+                now_utc=now,
+            ):
+                continue
+            if self.is_calendar_reminder_suppressed(mtg, now_ts=now.timestamp()):
+                continue
+            if hasattr(fp, "is_calendar_meeting_suppressed") and fp.is_calendar_meeting_suppressed(mtg, now_ts=now.timestamp()) is True:
+                continue
+            st_utc, et_utc = _extract_meeting_utc_bounds(mtg)
+            if st_utc is None or et_utc is None or et_utc <= now:
+                continue
+            diff_sec = (st_utc - now).total_seconds()
+            # Surface if starting within the next 5 minutes OR already started within the last 10 minutes
+            if -600.0 <= diff_sec <= 300.0:
+                mins_until = max(0, int(diff_sec // 60)) if diff_sec > 0 else 0
+                title = getattr(mtg, "title", "Upcoming Meeting")
+                plat = getattr(mtg, "platform", "generic_meeting")
+                fp.set_pill_state(
+                    "CARD_NOTIFICATION",
+                    metadata={
+                        "title": title,
+                        "platform": plat,
+                        "minutes_until_start": mins_until,
+                        "seconds_until_start": max(0.0, diff_sec),
+                        "alert_type": "start" if diff_sec <= 0 else "5min",
+                        "source": "calendar",
+                        "auto_start": False,
+                        "auto_dismiss_delay": 7000,
+                        "calendar_meeting": mtg,
+                    },
+                )
+                logger.info("Surfaced imminent back-to-back calendar meeting after stop: '%s'", title)
+                return mtg
+        return None
+
     def cancel_finalization(self, meeting_id: Optional[int] = None) -> None:
         """Cooperatively request cancellation of active meeting finalization pipeline."""
         with self._state_lock:
@@ -4598,75 +4807,123 @@ class AppController(QObject):
         new_target_hwnd: Optional[int] = None,
         new_pid: Optional[int] = None,
         recording_mode: Optional[str] = None,
+        calendar_meeting: Optional[Any] = None,
+        open_join_url: bool = True,
     ) -> Tuple[bool, str]:
         """
         Seamlessly transition from current active meeting recording to a new meeting call.
         Finalizes Call A (flushes audio, launches async intelligence, preserves separate notes/ID)
         and immediately starts fresh recording for Call B without dropping audio or state leakage.
+        Supports switching directly into a scheduled `calendar_meeting` (opening its join link
+        and binding calendar metadata cleanly after Call A stops).
         """
+        if calendar_meeting is not None:
+            if self.is_calendar_meeting_currently_recording(calendar_meeting):
+                cur_t = getattr(self, "_active_meeting_title", "") or getattr(calendar_meeting, "title", "Meeting")
+                logger.info("switch_to_meeting ignored self-switch to currently active meeting '%s'", cur_t)
+                return True, f"Already recording {cur_t}"
+            if not (new_title or "").strip():
+                new_title = str(getattr(calendar_meeting, "title", "") or "").strip()
+            if not new_platform:
+                new_platform = str(getattr(calendar_meeting, "platform", "") or "").strip() or None
+
         logger.info(
-            "switch_to_meeting requested: current_state=%s, new_title='%s', new_platform=%s, new_hwnd=%s",
+            "switch_to_meeting requested: current_state=%s, new_title='%s', new_platform=%s, new_hwnd=%s, has_cal=%s",
             self._capture_state,
             new_title,
             new_platform,
             new_target_hwnd,
+            bool(calendar_meeting is not None),
         )
         old_title = getattr(self, "_active_meeting_title", "Previous Meeting")
 
-        # 1. If currently recording, safely finalize previous meeting
-        if self._capture_state in ("recording", "paused"):
-            self.set_meeting_lifecycle_state(
-                MeetingLifecycleState.MEETING_ENDING,
-                f"Transitioning from '{old_title}' to '{new_title or 'Next Call'}'...",
-            )
-            try:
-                self.stop_meeting_recording()
-            except Exception as exc:
-                logger.error("Error stopping previous meeting during call switch: %s", exc)
+        self._switching_meetings = True
+        try:
+            # 1. If currently recording, safely finalize previous meeting
+            if self._capture_state in ("recording", "paused"):
+                self.set_meeting_lifecycle_state(
+                    MeetingLifecycleState.MEETING_ENDING,
+                    f"Transitioning from '{old_title}' to '{new_title or 'Next Call'}'...",
+                )
+                try:
+                    self.stop_meeting_recording()
+                except Exception as exc:
+                    logger.error("Error stopping previous meeting during call switch: %s", exc)
 
-            # Wait for previous audio/video recorder to release its streams before opening Call B
-            if hasattr(self, "_last_stop_flush_done"):
-                self._last_stop_flush_done.wait(timeout=2.5)
-            elif getattr(self, "meeting_recorder", None):
-                t_end = time.monotonic() + 1.5
-                while getattr(self.meeting_recorder, "is_recording", False) and time.monotonic() < t_end:
-                    time.sleep(0.04)
+                # Wait for previous audio/video recorder to release its streams before opening Call B
+                if hasattr(self, "_last_stop_flush_done"):
+                    self._last_stop_flush_done.wait(timeout=2.5)
+                elif getattr(self, "meeting_recorder", None):
+                    t_end = time.monotonic() + 1.5
+                    while getattr(self.meeting_recorder, "is_recording", False) and time.monotonic() < t_end:
+                        time.sleep(0.04)
 
-        # 2. Reset diarizer & streaming state to prevent speech spillover into new meeting
-        if hasattr(self, "_active_meeting_diarizer"):
-            self._active_meeting_diarizer = PersistentSpeakerDiarizer(
-                speaker_prefix="Speaker",
-                new_speaker_threshold=0.085,
-                profile_store=getattr(self.transcriber, "speaker_profile_store", None),
-            )
-        st_tr = getattr(self, "streaming_transcriber", None)
-        if st_tr is not None and hasattr(st_tr, "reset_streaming_session"):
-            try:
-                st_tr.reset_streaming_session()
-            except Exception as exc:
-                logger.debug("streaming_transcriber reset warning: %s", exc)
+            # 2. Reset diarizer & streaming state to prevent speech spillover into new meeting
+            if hasattr(self, "_active_meeting_diarizer"):
+                self._active_meeting_diarizer = PersistentSpeakerDiarizer(
+                    speaker_prefix="Speaker",
+                    new_speaker_threshold=0.085,
+                    profile_store=getattr(self.transcriber, "speaker_profile_store", None),
+                )
+            st_tr = getattr(self, "streaming_transcriber", None)
+            if st_tr is not None and hasattr(st_tr, "reset_streaming_session"):
+                try:
+                    st_tr.reset_streaming_session()
+                except Exception as exc:
+                    logger.debug("streaming_transcriber reset warning: %s", exc)
 
-        # 3. Start fresh recording for Call B
-        clean_new_title = (new_title or "").strip() or f"{new_platform or 'Meeting'} Call"
-        ok, msg = self.start_meeting_recording(
-            title=clean_new_title,
-            target_hwnd=new_target_hwnd,
-            recording_mode=recording_mode,
-            is_auto_detected=True,
-            platform=new_platform,
-        )
-        if ok:
-            if new_platform:
-                self._active_meeting_platform = str(new_platform)
-            logger.info("Successfully switched to meeting: %s (new_id=%s)", clean_new_title, self._active_meeting_id)
-            self.notification_requested.emit(
-                "Switched Meeting",
-                f"Previous meeting saved. Now recording '{clean_new_title}'.",
+            # 2b. If switching into a scheduled calendar meeting, bind metadata AFTER stop cleared Call A
+            if calendar_meeting is not None:
+                from voxlocal.calendar.base import is_valid_meeting_join_url
+
+                join_url = getattr(calendar_meeting, "join_url", "") or getattr(calendar_meeting, "meeting_url", "") or ""
+                if open_join_url and is_valid_meeting_join_url(join_url):
+                    try:
+                        import webbrowser
+                        webbrowser.open(join_url)
+                    except Exception as exc_open:
+                        logger.debug("Could not open calendar join_url on switch: %s", exc_open)
+
+                sched_s, sched_e, att_j = self._extract_calendar_time_and_attendees(calendar_meeting)
+                self._active_meeting_calendar_event_id = getattr(calendar_meeting, "id", "") or ""
+                self._active_meeting_calendar_join_url = join_url
+                self._active_meeting_calendar_attendees = getattr(calendar_meeting, "attendees_str", "") or ""
+                self._active_meeting_calendar_attendees_json = att_j
+                self._active_meeting_calendar_organizer = getattr(calendar_meeting, "organizer", "") or ""
+                self._active_meeting_calendar_provider = str(getattr(calendar_meeting, "provider_type", "") or "")
+                self._active_meeting_calendar_account_id = str(getattr(calendar_meeting, "account_id", "") or "")
+                self._active_meeting_scheduled_start_at = sched_s
+                self._active_meeting_scheduled_end_at = sched_e
+                if new_platform:
+                    self._active_meeting_platform = str(new_platform)
+                try:
+                    self.dismiss_calendar_reminder(calendar_meeting)
+                except Exception:
+                    pass
+
+            # 3. Start fresh recording for Call B
+            clean_new_title = (new_title or "").strip() or f"{new_platform or 'Meeting'} Call"
+            ok, msg = self.start_meeting_recording(
+                title=clean_new_title,
+                target_hwnd=new_target_hwnd,
+                recording_mode=recording_mode,
+                is_auto_detected=(calendar_meeting is None),
+                platform=new_platform,
             )
-            return True, f"Switched to {clean_new_title}"
-        else:
-            logger.error("Failed starting new meeting during call switch: %s", msg)
-            return False, f"Could not start new meeting: {msg}"
+            if ok:
+                if new_platform:
+                    self._active_meeting_platform = str(new_platform)
+                logger.info("Successfully switched to meeting: %s (new_id=%s)", clean_new_title, self._active_meeting_id)
+                self.notification_requested.emit(
+                    "Switched Meeting",
+                    f"Previous meeting saved. Now recording '{clean_new_title}'.",
+                )
+                return True, f"Switched to {clean_new_title}"
+            else:
+                logger.error("Failed starting new meeting during call switch: %s", msg)
+                return False, f"Could not start new meeting: {msg}"
+        finally:
+            self._switching_meetings = False
 
     def _on_meeting_recorder_tick(
         self,
@@ -6715,6 +6972,17 @@ class AppController(QObject):
                             self._active_meeting_target_hwnd = src.hwnd
                             self._active_meeting_pid = src.pid
                             self._active_meeting_platform = src.platform_name
+                            if getattr(self, "call_detector", None) is not None and hasattr(self.call_detector, "rebind_active_meeting_hwnd"):
+                                self.call_detector.rebind_active_meeting_hwnd(
+                                    src.hwnd,
+                                    new_title=src.window_title,
+                                    new_platform=src.platform_name,
+                                    new_pid=src.pid,
+                                )
+                            if getattr(self, "_meeting_mute_guard", None) is not None and hasattr(self._meeting_mute_guard, "update_target"):
+                                self._meeting_mute_guard.update_target(
+                                    hwnd=src.hwnd, platform=src.platform_name, pid=src.pid
+                                )
                             logger.info(
                                 "Dynamic video binding attached to %s (HWND=%s, title='%s')",
                                 src.platform_name,
@@ -6760,6 +7028,13 @@ class AppController(QObject):
                                 self._active_meeting_target_hwnd = src.hwnd
                                 self._active_meeting_pid = src.pid
                                 self._active_meeting_platform = src.platform_name
+                                if getattr(self, "call_detector", None) is not None and hasattr(self.call_detector, "rebind_active_meeting_hwnd"):
+                                    self.call_detector.rebind_active_meeting_hwnd(
+                                        src.hwnd,
+                                        new_title=src.window_title,
+                                        new_platform=src.platform_name,
+                                        new_pid=src.pid,
+                                    )
                                 if getattr(self, "_meeting_mute_guard", None) is not None:
                                     self._meeting_mute_guard.update_target(
                                         hwnd=src.hwnd, platform=src.platform_name, pid=src.pid
@@ -6792,6 +7067,13 @@ class AppController(QObject):
                         self._active_meeting_target_hwnd = src.hwnd
                         self._active_meeting_pid = src.pid
                         self._active_meeting_platform = src.platform_name
+                        if getattr(self, "call_detector", None) is not None and hasattr(self.call_detector, "rebind_active_meeting_hwnd"):
+                            self.call_detector.rebind_active_meeting_hwnd(
+                                src.hwnd,
+                                new_title=src.window_title,
+                                new_platform=src.platform_name,
+                                new_pid=src.pid,
+                            )
                         if getattr(self, "_meeting_mute_guard", None) is not None:
                             self._meeting_mute_guard.update_target(
                                 hwnd=src.hwnd, platform=src.platform_name, pid=src.pid
@@ -6812,14 +7094,14 @@ class AppController(QObject):
                 # Preview matched calendar title without binding _active_meeting_calendar_* while still idle
                 # (binding happens only when recording actually starts so dismissed prompts never leak metadata!)
                 matched_mtg_preview = None
-                if not getattr(self, "_active_meeting_calendar_event_id", "") and hasattr(self, "calendar_engine") and self.calendar_engine:
+                if hasattr(self, "calendar_engine") and self.calendar_engine:
                     try:
                         raw_win_title = getattr(sess, "window_title", "") if sess else ""
                         matched_mtg_preview = self.match_active_call_to_calendar_meeting(
                             detected_platform=app_name,
                             window_title=raw_win_title or title,
                         )
-                        if matched_mtg_preview is not None:
+                        if matched_mtg_preview is not None and not getattr(self, "_active_meeting_calendar_event_id", ""):
                             if not title or title.startswith(app_name):
                                 title = matched_mtg_preview.title
                     except Exception as e_cal:
@@ -6874,6 +7156,74 @@ class AppController(QObject):
                         or (sess_hwnd and sess_hwnd in getattr(self, "_dismissed_call_hwnds", set()))
                     ):
                         return
+
+                    # Guard against false self-switch when the SAME meeting transitions from
+                    # pre-call / chat hub / join-lobby window into its real call stage HWND.
+                    cur_hwnd = int(getattr(self, "_active_meeting_target_hwnd", 0) or 0)
+                    if sess_hwnd and cur_hwnd and sess_hwnd == cur_hwnd:
+                        return
+
+                    from voxlocal.calendar.unified_engine import normalize_title
+
+                    cur_plat = (getattr(self, "_active_meeting_platform", "") or "").strip().lower()
+                    new_plat = (app_name or "").strip().lower()
+                    same_platform = bool(
+                        not cur_plat
+                        or cur_plat in ("meeting", "call", "generic", "generic_meeting")
+                        or (new_plat and (cur_plat in new_plat or new_plat in cur_plat))
+                    )
+                    cur_title = (getattr(self, "_active_meeting_title", "") or "").strip()
+                    new_title_clean = (title or "").strip()
+                    raw_win_t = (getattr(sess, "window_title", "") or "").strip().lower() if sess else ""
+                    rec_age_sec = time.time() - float(getattr(self, "_meeting_started_at", 0.0) or 0.0)
+
+                    same_title_match = False
+                    if cur_title and new_title_clean:
+                        if cur_title.lower() == new_title_clean.lower():
+                            same_title_match = True
+                        else:
+                            nt_cur = normalize_title(cur_title)
+                            nt_new = normalize_title(new_title_clean)
+                            if len(nt_cur) >= 3 and len(nt_new) >= 3 and nt_cur == nt_new:
+                                same_title_match = True
+
+                    same_cal_match = bool(
+                        matched_mtg_preview is not None
+                        and self.is_calendar_meeting_currently_recording(matched_mtg_preview)
+                    )
+                    is_join_lobby_startup = bool(
+                        rec_age_sec <= 60.0
+                        and any(tok in raw_win_t for tok in ("meeting join", "microsoft teams meeting", "zoom meeting", "joining"))
+                    )
+
+                    if same_platform and (same_cal_match or same_title_match or is_join_lobby_startup):
+                        logger.info(
+                            "Suppressed false self-switch during active '%s'; rebinding call stage HWND %s -> %s (%s)",
+                            cur_title,
+                            cur_hwnd,
+                            sess_hwnd,
+                            app_name,
+                        )
+                        if sess_hwnd > 0:
+                            self._active_meeting_target_hwnd = sess_hwnd
+                            sess_pid = getattr(sess, "pid", None) if sess else None
+                            if sess_pid:
+                                self._active_meeting_pid = sess_pid
+                            if hasattr(self.call_detector, "rebind_active_meeting_hwnd"):
+                                self.call_detector.rebind_active_meeting_hwnd(
+                                    sess_hwnd,
+                                    new_title=getattr(sess, "window_title", None),
+                                    new_platform=app_name,
+                                    new_pid=sess_pid,
+                                )
+                            if getattr(self, "_meeting_mute_guard", None) is not None and hasattr(self._meeting_mute_guard, "update_target"):
+                                self._meeting_mute_guard.update_target(
+                                    hwnd=sess_hwnd,
+                                    platform=app_name,
+                                    pid=sess_pid or self._active_meeting_pid,
+                                )
+                        return
+
                     logger.info("Consecutive call detected while recording: %s - %s", app_name, title)
                     if sess:
                         self.show_meeting_prompt_popup(sess, title_override=title)

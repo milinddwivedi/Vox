@@ -1219,6 +1219,45 @@ class CallDetector:
         elif self.active_session:
             self.state = MeetingDetectorState.MEETING_CONFIRMED
 
+    def rebind_active_meeting_hwnd(
+        self,
+        new_hwnd: int,
+        new_title: Optional[str] = None,
+        new_platform: Optional[str] = None,
+        new_pid: Optional[int] = None,
+    ) -> None:
+        """
+        Seamlessly update the currently tracked active session's HWND when a meeting app
+        transitions from a pre-call/chat/lobby window to the real call stage window, preventing
+        false back-to-back self-switch alerts while keeping lifecycle auto-stop accurate.
+        """
+        h_int = int(new_hwnd or 0)
+        if h_int <= 0:
+            return
+        now_epoch = int(time.time())
+        self._hwnd_first_seen.setdefault(h_int, now_epoch)
+        sess = self.active_session
+        if sess is None:
+            return
+        old_hwnd = sess.window_hwnd
+        sess.window_hwnd = h_int
+        sess.is_call_stage = True
+        if new_pid is not None and int(new_pid) > 0:
+            sess.pid = int(new_pid)
+        if new_platform and str(new_platform).strip():
+            sess.platform = str(new_platform).strip()
+        if new_title and str(new_title).strip():
+            sess.window_title = str(new_title).strip()
+        self.prompted_session_ids.add(sess.session_id)
+        if old_hwnd != h_int:
+            logger.info(
+                "CallDetector rebound active session '%s' HWND %s -> %s (%s)",
+                sess.clean_title,
+                old_hwnd,
+                h_int,
+                sess.platform,
+            )
+
     def bind_active_meeting(
         self,
         hwnd: Optional[int] = None,
@@ -1235,6 +1274,11 @@ class CallDetector:
         # Discover window info if not provided
         if hwnd is None:
             all_wins = list_all_meeting_windows(include_non_call_hubs=False)
+            plat_hint = (platform or "").strip().lower()
+            known_hints = ("zoom", "teams", "microsoft teams", "meet", "google meet", "webex", "slack")
+            if plat_hint and any(h == plat_hint or h in plat_hint for h in known_hints):
+                matched_wins = [w for w in all_wins if plat_hint in w[1].lower() or w[1].lower() in plat_hint]
+                all_wins = matched_wins
             if all_wins:
                 hwnd, win_plat, win_title, bounds = all_wins[0]
                 platform = platform or win_plat
@@ -1602,21 +1646,52 @@ class CallDetector:
                 if bound_minimized_alive:
                     still_alive = True
                 else:
-                    # Active session window is genuinely gone.
-                    # Check if a DIFFERENT primary call stage window on this platform exists.
+                    # Active session window is genuinely gone (or was a pre-call/non-call hub).
+                    # Check if a primary call stage window on this platform exists.
+                    old_bound_hwnd = self.active_session.window_hwnd
+                    old_was_non_call_hub = False
+                    if not old_bound_hwnd:
+                        old_was_non_call_hub = True
+                    elif user32.IsWindow(wintypes.HWND(old_bound_hwnd)):
+                        try:
+                            olen = user32.GetWindowTextLengthW(wintypes.HWND(old_bound_hwnd))
+                            if olen > 0:
+                                obuf = ctypes.create_unicode_buffer(olen + 1)
+                                user32.GetWindowTextW(wintypes.HWND(old_bound_hwnd), obuf, olen + 1)
+                                old_was_non_call_hub = is_non_call_hub(self.active_session.platform, obuf.value.strip())
+                        except Exception:
+                            old_was_non_call_hub = False
+
                     for v_hwnd, v_plat, v_title, v_bounds in verified_call_stages:
                         if is_compact_or_pip_window(v_plat, v_title, v_bounds):
                             continue
                         if v_plat.lower() == self.active_session.platform.lower():
                             v_clean = clean_meeting_title(v_title, v_plat)
-                            is_same_hwnd = (self.active_session.window_hwnd is not None and self.active_session.window_hwnd == v_hwnd)
+                            is_same_hwnd = (old_bound_hwnd is not None and old_bound_hwnd == v_hwnd)
                             is_same_title = (self.active_session.clean_title.strip().lower() == v_clean.strip().lower())
+                            v_low = (v_title or "").strip().lower()
+                            is_join_transition = (
+                                old_was_non_call_hub
+                                or not getattr(self.active_session, "is_call_stage", True)
+                                or is_same_title
+                                or any(tok in v_low for tok in ("meeting join", "microsoft teams meeting", "joining"))
+                            )
 
                             if is_leaving_title(v_title):
                                 is_explicit_leave = True
-                            elif is_same_hwnd or (self.active_session.window_hwnd is None and is_same_title):
-                                # Genuine rebound / title adjustment of current session
+                            elif is_same_hwnd or (old_bound_hwnd is None and is_same_title) or (old_was_non_call_hub and is_join_transition):
+                                # Genuine rebound / upgrade from chat/lobby/unbound -> real call stage
+                                logger.info(
+                                    "Rebound active %s session '%s' HWND %s -> call stage HWND=%s ('%s')",
+                                    v_plat,
+                                    self.active_session.clean_title,
+                                    old_bound_hwnd,
+                                    v_hwnd,
+                                    v_clean,
+                                )
                                 self.active_session.window_hwnd = v_hwnd
+                                self.active_session.is_call_stage = True
+                                self._hwnd_first_seen.setdefault(int(v_hwnd), int(time.time()))
                                 still_alive = True
                                 break
                             else:

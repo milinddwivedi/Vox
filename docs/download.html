@@ -342,7 +342,7 @@
         <div>
           <div style="font-weight:700; font-size:20px; margin-bottom:4px; display:flex; align-items:center; gap:10px;">
             <span>VoxLocal-Setup.exe</span>
-            <span class="version-badge" id="relVersionBadge">Latest v2.16.0</span>
+            <span class="version-badge" id="relVersionBadge">Latest v2.16.1</span>
           </div>
           <div id="relMetaLine" style="font-size:13px; color:var(--text-muted);">
             Windows 10 / 11 (64-bit x64) · 241.5 MB · Released 2026-12-08
@@ -412,7 +412,7 @@
       </div>
 
       <div class="checksum-bar">
-        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">c2168957eceb020a19b6a55686651638467a10f1af748e1aedfe68c1304bd3ce</span>
+        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">a04fa9f6869977fc1ac2e5f8300c3b6f2389e305a0e8d8549cf585ac2c1df844</span>
       </div>
 
       <div class="meta-grid">
@@ -431,8 +431,9 @@
       </div>
 
       <div class="notes-box">
-        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.16.0</span></b>
+        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.16.1</span></b>
         <ul id="relNotesList">
+          <li>Seamless Back-to-Back Call Switching, Active-Meeting Deduplication &amp; Floating Panel Polish (v2.16.1): Fixed the duplicate self-Switch bug in the Floating Bar contextual popover where the currently recording meeting appeared again below itself with a Switch button (strictly excludes the active recording while preserving tomorrow's recurring instances); upgraded the Floating Bar chevron popover during active calls to show up to 3 genuinely different upcoming or overlapping meetings under UP NEXT with working 1-click Join &amp; Switch / Switch actions; enabled non-disruptive back-to-back Switch notification cards during an active recording when a different scheduled meeting is &lt;=5 minutes away or starting now (staying quiet at 15m and during dictation while respecting Dominant Dismiss &amp; Snooze); added automatic post-stop imminent next-meeting detection plus just-started Live now visibility; fixed false Consecutive call self-switch alerts on Microsoft Teams Chat-to-Call-Stage HWND rebinds; prevented cross-platform Chat hub hijacking on Zoom/Teams calendar starts; and widened the contextual popover to 432px so Style chips and Scratchpad never clip.</li>
           <li>VOX Connect (MCP) — Your Personal Knowledge Layer for Claude, ChatGPT, Gemini &amp; Every MCP App (v2.16.0): Connect your local meeting notes, transcripts, summaries, decisions, action items, participants, and cross-meeting knowledge to Claude, ChatGPT, Gemini, Antigravity, Cursor, VS Code, Windsurf, or any MCP-compatible AI assistant without uploading your data to the cloud; bundles a lightweight Windows console stdio shim (vox-mcp.exe) alongside an authenticated loopback Streamable HTTP server (http://127.0.0.1:8765/mcp) and an opt-in zero-storage OAuth 2.1 + PKCE Remote HTTPS Bridge (Cloudflare Quick Tunnel or Tailscale Funnel / custom HTTPS URL) for ChatGPT Web and Claude.ai; exposes 9 core read-only tools plus opt-in calendar prep and 4 prompts; and adds a Google Material Design 3 Settings -&gt; MCP workspace with revocable per-client 256-bit tokens, folder toggles, per-meeting Exclude from External AI control, activity audit log, SQLite read-only enforcement, and permanent voice-dictation &amp; raw media quarantine.</li>
           <li>Intelligence Accuracy Audit, Complementary Options, Speaker Provenance Taxonomy &amp; Vulkan GPU Partial-Offload Upgrade (v2.15.1): Added Complementary and Alternative option statuses with a strict explicit-rejection guard so valid complementary capabilities (e.g., product-level lab-dip approvals alongside fabric-level approvals, custom/alternate color fields) are never falsely marked Rejected; balanced decision verification to capture genuine mutual agreements in Confirmed Decisions while keeping deferred validations strictly in Proposed Solutions &amp; Pending Validations; separated Scheduled Invitees from Verified, Inferred, and Unknown Observed Speakers across the canonical report model, UI chips/tooltips, and PDF headers; added cached Vulkan WDDM partial GPU offload probing (10-16 layers on 4 GB discrete GPUs such as GTX 1650 under WDDM memory pressure, ~4-6x faster than CPU), consecutive same-speaker turn compaction (-27% prompt tokens), 8,500-word direct 16K lossless context, live Stage 4 sub-step progress callbacks showing Local GPU vs Local CPU, hardened CSS/code negative guards in the domain glossary (0/25 false positives), and polished ReportLab PDF table column widths and Action Item condition formatting.</li>
           <li>End-to-End Meeting Intelligence, Recording Coverage Honesty, Domain Glossary &amp; Material 3 Summary Redesign (v2.15.0): Distinguishes scheduled/detected meeting start from actual recording start with pause tracking, midstream capture detection, and a calm amber Recording Coverage Notice in UI and exports so unrecorded opening discussion is never fabricated; integrates structured upcoming calendar attendees (skipping declined/room resources without splitting 'Last, First' names), multi-HWND pause-aware LiveParticipantTracker join/presence events, centroid-poisoning voiceprint protection, and Indian-English phonetic name spelling correction (Milind, Abhilash, Hemanth) preserving immutable raw_text; adds a zero-false-positive context-gated ERP/PLM/eyewear/apparel/manufacturing domain glossary (SKU, Pantone, tech pack, lab dip, size code, waist, eyewear, apparel, HEX, lifecycle stage), conservative same-speaker sentence stitching, diarization-first turn-guided ASR chunking with cosine-guarded brief-speaker preservation, and phase-invariant mic echo-bleed suppression; rebuilds the local Qwen3.5 meeting intelligence engine around a single canonical report model (Evidence-First Extraction -&gt; Authoritative Verification -&gt; Post-Verification Narrative Synthesis) so Brief and Detailed summaries never contradict each other, strictly separating Confirmed Decisions from Proposed Solutions &amp; Pending Validations and Rejected Approaches, routing 'Unclear if/how/what...' risks to Open Questions, and standardizing Owner Not Assigned / Not Specified; and redesigns Brief &amp; Detailed Summary views (Light &amp; Dark) and ReportLab PDF/HTML/Markdown/TXT exports in Google Material Design 3 with Document Headers, Participant Avatar Chips, clickable At-a-Glance KPI pills, borderless-vertical Specifications &amp; Options tables, zero text clipping, and orphan-free PDF pagination.</li>
@@ -485,7 +486,7 @@
 
   <script>
     let _currentUserSession = null;
-    let _latestManifest = { version: '2.16.0', artifact: 'releases/2.16.0/VoxLocal-Setup.exe' };
+    let _latestManifest = { version: '2.16.1', artifact: 'releases/2.16.1/VoxLocal-Setup.exe' };
 
     function handleGoogleSignIn() {
       const btn = document.getElementById('btnGoogleAuth');
@@ -534,7 +535,7 @@
       _setDownloadStatus('ok', 'Verifying Google account authorization...');
 
       try {
-        const artifact = 'releases/' + (_latestManifest.version || '2.16.0') + '/VoxLocal-Setup.exe';
+        const artifact = 'releases/' + (_latestManifest.version || '2.16.1') + '/VoxLocal-Setup.exe';
         const res = await fetch('/api/download/authorize', {
           method: 'POST',
           headers: {
@@ -555,7 +556,7 @@
           return;
         }
         if (btnText) btnText.textContent = 'Downloading VoxLocal-Setup.exe...';
-        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.16.0') + '). Starting browser download...');
+        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.16.1') + '). Starting browser download...');
         window.location.href = data.download_url;
       } catch (err) {
         _setDownloadStatus('err', 'Network error authorizing download. Please check your connection and retry.');
