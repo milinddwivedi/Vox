@@ -851,6 +851,13 @@ def parse_ics_events(
         )
         rrule_str = str(ev.get("rrule") or "")
         cleaned_desc = clean_ics_description(raw_desc, max_len=2000)
+        eff_organizer = str(ev.get("organizer") or "").strip()
+        if not eff_organizer and raw_desc:
+            try:
+                from voxlocal.engine.speaker_intelligence import extract_organizer_from_calendar_description
+                eff_organizer = extract_organizer_from_calendar_description(raw_desc)
+            except Exception:
+                eff_organizer = ""
 
         # Detect declined status via explicit Outlook "Declined:" summary prefix or owner PARTSTAT=DECLINED
         resp_status = ""
@@ -886,7 +893,7 @@ def parse_ics_events(
                     location=loc,
                     join_url=join_url,
                     attendees=list(ev.get("attendees") or []),
-                    organizer=ev.get("organizer", ""),
+                    organizer=eff_organizer,
                     is_online=is_online,
                     is_cancelled=False,
                     is_all_day=is_all_day,

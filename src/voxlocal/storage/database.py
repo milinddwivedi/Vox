@@ -2324,20 +2324,199 @@ class LocalDatabase:
             except sqlite3.OperationalError:
                 return None
 
+    def list_series_participant_names(
+        self,
+        meeting_id: int,
+        *,
+        calendar_event_id: str = "",
+        calendar_join_url: str = "",
+        title: str = "",
+        local_user_name: str = "",
+        local_user_email: str = "",
+        limit: int = 25,
+    ) -> List[str]:
+        """
+        Collect verified human participant names from prior meetings belonging to the same
+        recurring series (matching calendar UID base, normalized join URL, or non-generic title).
+        Essential fallback when published Outlook .ics feeds strip ATTENDEE/ORGANIZER lines.
+        """
+        from voxlocal.calendar.unified_engine import normalize_meeting_join_id, normalize_title
+        from voxlocal.engine.speaker_intelligence import (
+            clean_participant_display_name,
+            deduplicate_participant_names,
+            is_valid_human_speaker_name,
+        )
+
+        cal_id = str(calendar_event_id or "").strip()
+        base_cal_uid = re.sub(r"_(?:\d{9,12}|mod_\d+)$", "", cal_id) if cal_id else ""
+        join_key = normalize_meeting_join_id(calendar_join_url)
+        title_norm = normalize_title(title)
+        if len(title_norm) < 5 or title_norm in ("untitled", "general", "weekly", "daily", "meeting"):
+            title_norm = ""
+
+        if not base_cal_uid and not join_key and not title_norm:
+            return []
+
+        raw_candidates: List[str] = []
+        with self._read_connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, calendar_event_id, calendar_join_url,
+                       calendar_organizer, calendar_attendees, calendar_attendees_json,
+                       live_participants_json
+                FROM meetings
+                WHERE id != ?
+                ORDER BY id DESC
+                LIMIT 250
+                """,
+                (int(meeting_id),),
+            ).fetchall()
+
+            matching_ids: List[int] = []
+            for r in rows:
+                r_mid = int(r["id"])
+                r_cid = str(r["calendar_event_id"] or "").strip()
+                r_base_uid = re.sub(r"_(?:\d{9,12}|mod_\d+)$", "", r_cid) if r_cid else ""
+                r_jkey = normalize_meeting_join_id(str(r["calendar_join_url"] or ""))
+                r_tnorm = normalize_title(str(r["title"] or ""))
+
+                matched = False
+                if base_cal_uid and r_base_uid and r_base_uid == base_cal_uid:
+                    matched = True
+                elif join_key and r_jkey and r_jkey == join_key:
+                    matched = True
+                elif title_norm and r_tnorm and r_tnorm == title_norm:
+                    matched = True
+                if not matched:
+                    continue
+
+                matching_ids.append(r_mid)
+                org = str(r["calendar_organizer"] or "").strip()
+                if org:
+                    raw_candidates.append(org)
+                for field_name in ("calendar_attendees_json", "live_participants_json"):
+                    raw_j = str(r[field_name] or "").strip()
+                    if raw_j.startswith("["):
+                        try:
+                            for item in json.loads(raw_j):
+                                if isinstance(item, dict):
+                                    nm = str(item.get("name") or item.get("display") or item.get("displayName") or "").strip()
+                                else:
+                                    nm = str(item or "").strip()
+                                if nm:
+                                    raw_candidates.append(nm)
+                        except Exception:
+                            pass
+                raw_csv = str(r["calendar_attendees"] or "").strip()
+                if raw_csv:
+                    raw_candidates.extend([x.strip() for x in raw_csv.split(",") if x.strip()])
+
+            if matching_ids:
+                ph = ",".join("?" for _ in matching_ids)
+                for al in conn.execute(
+                    f"SELECT display_name FROM speaker_aliases WHERE meeting_id IN ({ph})",
+                    matching_ids,
+                ).fetchall():
+                    if al["display_name"]:
+                        raw_candidates.append(str(al["display_name"]))
+                with contextlib.suppress(sqlite3.OperationalError):
+                    for mp in conn.execute(
+                        f"SELECT resolved_name FROM meeting_speaker_profiles WHERE meeting_id IN ({ph}) AND resolution_source != 'unassigned'",
+                        matching_ids,
+                    ).fetchall():
+                        if mp["resolved_name"]:
+                            raw_candidates.append(str(mp["resolved_name"]))
+
+        valid = [
+            clean_participant_display_name(n)
+            for n in raw_candidates
+            if is_valid_human_speaker_name(n, local_user_name=local_user_name, local_user_email=local_user_email)
+        ]
+        return deduplicate_participant_names(valid)[: max(1, int(limit))]
+
+    def update_meeting_segments_speakers(
+        self,
+        meeting_id: int,
+        alias_map: Dict[str, str],
+        profiles_by_raw: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> int:
+        """
+        Apply resolved `raw_label -> display_name` aliases to remote transcript_segments and
+        rebuild `cleaned_transcript` / `full_transcript` in-place (preserving `raw_speaker` & mic track).
+        """
+        clean_map = {str(k).strip(): str(v).strip() for k, v in (alias_map or {}).items() if str(k).strip() and str(v).strip()}
+        if not clean_map:
+            return 0
+        prof_lookup = profiles_by_raw or {}
+        changed = 0
+        with self._lock, self._connect() as conn:
+            segs = conn.execute(
+                """
+                SELECT id, segment_index, start_time, speaker, raw_speaker, source_track, text
+                FROM transcript_segments
+                WHERE meeting_id = ?
+                ORDER BY start_time ASC, segment_index ASC
+                """,
+                (int(meeting_id),),
+            ).fetchall()
+            if not segs:
+                return 0
+            lines: List[str] = []
+            for s in segs:
+                sid = int(s["id"])
+                track = str(s["source_track"] or "system")
+                cur_spk = str(s["speaker"] or "").strip()
+                raw_spk = str(s["raw_speaker"] or cur_spk).strip()
+                new_spk = cur_spk
+                if track != "mic":
+                    if raw_spk in clean_map:
+                        new_spk = clean_map[raw_spk]
+                    elif cur_spk in clean_map:
+                        new_spk = clean_map[cur_spk]
+                    prof = prof_lookup.get(raw_spk) or prof_lookup.get(cur_spk)
+                    if new_spk != cur_spk or not str(s["raw_speaker"] or "").strip():
+                        conf = float((prof or {}).get("confidence") or 0.0)
+                        src = str((prof or {}).get("resolution_source") or "")
+                        conn.execute(
+                            """
+                            UPDATE transcript_segments
+                            SET speaker = ?, raw_speaker = ?, speaker_confidence = ?, speaker_resolution_source = ?
+                            WHERE id = ?
+                            """,
+                            (new_spk, raw_spk or cur_spk, conf, src, sid),
+                        )
+                        if new_spk != cur_spk:
+                            changed += 1
+                st = float(s["start_time"] or 0.0)
+                mm, ss = int(st // 60), int(st % 60)
+                lines.append(f"[{mm:02d}:{ss:02d}] {new_spk}: {str(s['text'] or '')}")
+            if changed > 0:
+                rebuilt = "\n".join(lines)
+                conn.execute(
+                    "UPDATE meetings SET full_transcript = ?, cleaned_transcript = ? WHERE id = ?",
+                    (rebuilt, rebuilt, int(meeting_id)),
+                )
+            conn.commit()
+        return changed
+
     def list_known_participant_names(self, limit: int = 150) -> List[str]:
         """Collect clean known colleague/participant names across voiceprints, aliases, calendars & 1:1 calls."""
+        from voxlocal.engine.speaker_intelligence import (
+            clean_participant_display_name,
+            is_valid_human_speaker_name,
+        )
+
         names: List[str] = []
         seen: set[str] = set()
 
         def _add(raw_n: str) -> None:
-            s = " ".join(str(raw_n or "").strip().split())
+            cleaned = clean_participant_display_name(str(raw_n or ""))
+            s = " ".join(cleaned.strip().split())
             if not s or len(s) < 2 or len(s) > 64:
                 return
+            if not is_valid_human_speaker_name(s):
+                return
             low = s.lower()
-            if low in ("you", "you (mic)", "me", "speaker", "unknown", "unassigned", "remote", "team", "wfx team"):
-                return
-            if re.fullmatch(r"speaker\s*\d+", low):
-                return
             if low not in seen:
                 seen.add(low)
                 names.append(s)

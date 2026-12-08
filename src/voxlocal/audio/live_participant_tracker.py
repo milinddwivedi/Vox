@@ -103,6 +103,10 @@ _ACTIVE_SPEAKER_PREFIX_RE = re.compile(
     r"^\s*(?:currently\s+speaking|active\s+speaker|now\s+speaking|speaking|talking)\s*[:\-–—]\s*(.+?)\s*$",
     re.IGNORECASE,
 )
+_ACTIVE_SPEAKER_LABEL_ONLY_RE = re.compile(
+    r"^\s*(?:currently\s+speaking|active\s+speaker|now\s+speaking|speaking|talking)\s*[:\-–—]?\s*$",
+    re.IGNORECASE,
+)
 _ACTIVE_SPEAKER_IS_RE = re.compile(
     r"^\s*(.+?)\s+is\s+(?:currently\s+)?(?:speaking|talking)\b",
     re.IGNORECASE,
@@ -114,11 +118,14 @@ _ACTIVE_SPEAKER_SUFFIX_RE = re.compile(
 
 # Explicit participant tile / roster status qualifiers (guarantees this UI element is a person tile)
 _PARTICIPANT_STATUS_RE = re.compile(
-    r"(?:,\s*(?:muted|unmuted|microphone\s+(?:muted|unmuted|on|off)|audio\s+(?:muted|unmuted|on|off)|"
-    r"computer\s+audio(?:\s+(?:muted|unmuted))?|camera\s+(?:on|off)|video\s+(?:on|off)|"
-    r"hand\s+raised|presenting|sharing(?:\s+screen)?|in\s+this\s+meeting|in\s+meeting|"
+    r"(?:,\s*(?:muted|unmuted|microphone\s+(?:is\s+)?(?:muted|unmuted|on|off)|"
+    r"audio\s+(?:is\s+)?(?:muted|unmuted|on|off)|(?:computer|phone)\s+audio(?:\s+(?:muted|unmuted|on|off))?|"
+    r"camera\s+(?:is\s+)?(?:on|off)|video\s+(?:is\s+)?(?:on|off|started|stopped)|"
+    r"is\s+(?:muted|unmuted|speaking|talking|presenting|sharing|pinned|spotlighted)|"
+    r"hand\s+(?:is\s+)?raised|raised\s+hand|presenting|sharing(?:\s+screen)?|screen\s+sharing|"
+    r"pinned|spotlighted|in\s+waiting\s+room|in\s+this\s+meeting|in\s+meeting|"
     r"organizer|meeting\s+organizer|host|co-host|attendee|presenter|external|guest|unverified|verified)"
-    r"|\s*\((?:external|guest|unverified|verified|organizer|meeting\s+organizer|host|co-host|presenter|presentation|in\s+meeting)\))",
+    r"|\s*\((?:external|guest|unverified|verified|organizer|meeting\s+organizer|host|co-host|presenter|presentation|in\s+meeting|muted|unmuted|host,\s*me)\))",
     re.IGNORECASE,
 )
 
@@ -143,6 +150,7 @@ _UI_CHROME_EXACT: Set[str] = {
     "leave meeting", "end meeting", "new meeting", "join now", "add people", "copy link",
     "invite people", "show participants", "hide participants", "open chat", "close chat",
     "in call", "on hold", "currently speaking", "active speaker", "no one",
+    "you are speaking", "you are muted", "my team", "my dev team", "asana",
 }
 
 _UI_CHROME_WORDS: Set[str] = {
@@ -150,10 +158,12 @@ _UI_CHROME_WORDS: Set[str] = {
     "settings", "options", "details", "actions", "controls", "toolbar", "window",
     "screen", "gallery", "speaker", "speakers", "microphone", "camera", "audio",
     "video", "volume", "captions", "transcript", "recording", "recorder", "notes",
-    "files", "calendar", "activity", "teams", "zoom", "webex", "chrome", "edge",
+    "files", "calendar", "activity", "teams", "team", "dev", "zoom", "webex", "chrome", "edge",
     "notifications", "notification", "reactions", "apps", "copilot", "summary",
     "room", "rooms", "lobby", "waiting", "invited", "participants", "people",
     "present", "presenting", "share", "sharing", "screen", "window", "tab",
+    "speaking", "talking", "pinned", "unpinned", "spotlight",
+    "available", "busy", "away", "offline", "asana", "jira", "hubspot",
     "scrum", "standup", "weekly", "daily", "monthly", "sprint", "planning", "review",
     "demo", "training", "connector", "implementation", "management", "mgmt", "group",
     "plm", "wfx", "erp", "today", "yesterday", "tomorrow", "monday", "tuesday",
@@ -249,10 +259,15 @@ def extract_participants_and_active_speaker(
     tuples returned by `_read_uia_participant_elements_for_hwnd()`.
     """
     del platform_hint  # Parser is cross-platform (Teams, Zoom, Meet, Webex)
+    items_list = list(uia_items)
     participants_raw: List[str] = []
     active_candidates: List[str] = []
 
-    for item in uia_items:
+    idx = 0
+    n_items = len(items_list)
+    while idx < n_items:
+        item = items_list[idx]
+        idx += 1
         if isinstance(item, tuple) and len(item) >= 2:
             ctype_id = int(item[0])
             label = str(item[1] or "").strip()
@@ -263,6 +278,23 @@ def extract_participants_and_active_speaker(
         if not label or len(label) < 2 or len(label) > 180:
             continue
         if _UI_ACTION_PREFIX_RE.match(label):
+            continue
+
+        # 0. Zoom Workplace 6.x split active-speaker header: ("Talking:", "Abhilash Mishra")
+        if _ACTIVE_SPEAKER_LABEL_ONLY_RE.match(label) and idx < n_items:
+            nxt_item = items_list[idx]
+            nxt_label = str(nxt_item[1] if (isinstance(nxt_item, tuple) and len(nxt_item) >= 2) else nxt_item or "").strip()
+            if nxt_label and not _UI_ACTION_PREFIX_RE.match(nxt_label):
+                head_nxt = _PARTICIPANT_STATUS_RE.split(nxt_label, maxsplit=1)[0].strip(" ,-|")
+                person_nxt = _extract_clean_person_from_tile(
+                    head_nxt,
+                    local_user_name=local_user_name,
+                    local_user_email=local_user_email,
+                )
+                if person_nxt:
+                    participants_raw.append(person_nxt)
+                    active_candidates.append(person_nxt)
+                    idx += 1
             continue
 
         # 1. Explicit active-speaker indicators ("Talking: Mike Emanuel", "Amar Vohra, speaking", "Riya is speaking")
@@ -351,8 +383,64 @@ def extract_participants_and_active_speaker(
     return participants, active_speaker
 
 
-def _enumerate_same_pid_visible_hwnds(primary_hwnd: int, pid: int = 0) -> List[int]:
-    """Return all visible, non-minimized top-level windows belonging to the meeting app PID (catches popped-out Participants & active-speaker widgets)."""
+def _get_hwnd_title(hwnd: int) -> str:
+    if not hwnd or hwnd <= 0 or user32 is None:
+        return ""
+    try:
+        n = int(user32.GetWindowTextLengthW(wintypes.HWND(hwnd)) or 0)
+        if n <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(wintypes.HWND(hwnd), buf, n + 1)
+        return str(buf.value or "").strip()
+    except Exception:
+        return ""
+
+
+def _is_non_call_chat_or_hub_title(win_title: str, platform_hint: str = "") -> bool:
+    """Return True if a top-level window is Teams/Zoom main Chat/Calendar/Home hub (never scan for participants!)."""
+    tl = (win_title or "").strip().lower()
+    if not tl:
+        return False
+    plat = (platform_hint or "").strip().lower()
+    if tl in (
+        "microsoft teams",
+        "microsoft teams classic",
+        "teams",
+        "zoom",
+        "zoom workplace",
+        "zoom cloud meetings",
+        "program manager",
+    ):
+        return True
+    if tl.startswith((
+        "chat |",
+        "activity |",
+        "calendar |",
+        "teams |",
+        "calls |",
+        "onedrive |",
+        "files |",
+        "approvals |",
+        "shifts |",
+        "settings |",
+        "feeds |",
+        "meet |",
+        "assignments |",
+        "grades |",
+    )):
+        return True
+    if "zoom" in plat and tl in ("home", "team chat", "meetings", "contacts", "mail", "calendar"):
+        return True
+    return False
+
+
+def _enumerate_same_pid_visible_hwnds(
+    primary_hwnd: int,
+    pid: int = 0,
+    platform_hint: str = "",
+) -> List[int]:
+    """Return visible call/participant windows for the meeting PID (or sibling Zoom/Teams PIDs), strictly excluding Chat/Sidebar hubs."""
     hwnds: List[int] = []
     if user32 is None:
         return [primary_hwnd] if primary_hwnd > 0 else []
@@ -367,14 +455,28 @@ def _enumerate_same_pid_visible_hwnds(primary_hwnd: int, pid: int = 0) -> List[i
     if primary_hwnd > 0:
         try:
             if user32.IsWindow(wintypes.HWND(primary_hwnd)) and not user32.IsIconic(wintypes.HWND(primary_hwnd)):
-                hwnds.append(int(primary_hwnd))
+                p_title = _get_hwnd_title(primary_hwnd)
+                if not _is_non_call_chat_or_hub_title(p_title, platform_hint):
+                    hwnds.append(int(primary_hwnd))
         except Exception:
             pass
-    if target_pid <= 0:
+    if target_pid <= 0 and not platform_hint:
         return hwnds
+
+    target_proc_names: Set[str] = set()
+    pl_low = (platform_hint or "").lower()
+    if "zoom" in pl_low:
+        target_proc_names.update({"zoom.exe", "cpthost.exe"})
+    elif "teams" in pl_low:
+        target_proc_names.update({"ms-teams.exe", "teams.exe"})
 
     found: List[int] = list(hwnds)
     seen = set(found)
+    try:
+        from voxlocal.video.meeting_capture import get_window_pid_and_process_name
+    except Exception:
+        get_window_pid_and_process_name = None  # type: ignore
+
     try:
         EnumWindowsProc = WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -387,7 +489,16 @@ def _enumerate_same_pid_visible_hwnds(primary_hwnd: int, pid: int = 0) -> List[i
                     return True
                 p = wintypes.DWORD(0)
                 user32.GetWindowThreadProcessId(wintypes.HWND(hi), byref(p))
-                if int(p.value or 0) == target_pid:
+                p_int = int(p.value or 0)
+                same_pid = bool(target_pid > 0 and p_int == target_pid)
+                same_app = False
+                if not same_pid and target_proc_names and get_window_pid_and_process_name is not None:
+                    _, proc_nm = get_window_pid_and_process_name(hi)
+                    same_app = str(proc_nm or "").lower() in target_proc_names
+                if same_pid or same_app:
+                    w_title = _get_hwnd_title(hi)
+                    if _is_non_call_chat_or_hub_title(w_title, platform_hint):
+                        return True
                     seen.add(hi)
                     found.append(hi)
             except Exception:
@@ -403,7 +514,8 @@ def _enumerate_same_pid_visible_hwnds(primary_hwnd: int, pid: int = 0) -> List[i
 def _read_uia_participant_elements_for_hwnd(
     hwnd: int,
     *,
-    max_items_per_type: int = 120,
+    max_items_per_type: int = 350,
+    allow_minimized: bool = False,
 ) -> List[Tuple[int, str]]:
     """Read accessible participant & active-speaker UIA names from `hwnd` via pure-ctypes IUIAutomation."""
     if not hwnd or hwnd <= 0 or user32 is None or ole32 is None or oleaut32 is None:
@@ -411,8 +523,7 @@ def _read_uia_participant_elements_for_hwnd(
     try:
         if not user32.IsWindow(wintypes.HWND(hwnd)):
             return []
-        # Skip minimized windows (0ms overhead; tracker checks sibling PID windows & retains seen participants)
-        if user32.IsIconic(wintypes.HWND(hwnd)):
+        if (not allow_minimized) and user32.IsIconic(wintypes.HWND(hwnd)):
             return []
     except Exception:
         return []
@@ -456,6 +567,7 @@ def _read_uia_participant_elements_for_hwnd(
                     _UIA_BUTTON_CONTROL_TYPE_ID,
                     _UIA_DATAITEM_CONTROL_TYPE_ID,
                     _UIA_CUSTOM_CONTROL_TYPE_ID,
+                    _UIA_PANE_CONTROL_TYPE_ID,
                 ):
                     var = _Variant()
                     var.vt = _VT_I4
@@ -572,6 +684,8 @@ class LiveParticipantTracker:
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._start_mono: float = 0.0
+        self._max_elapsed_sec: float = 0.0
+        self._minimized_poll_counter: int = 0
         self._participants: List[str] = []
         self._timeline: List[Dict[str, Any]] = []
         self._participant_events: Dict[str, Dict[str, Any]] = {}
@@ -642,22 +756,38 @@ class LiveParticipantTracker:
         if hwnd <= 0 and pid <= 0:
             return [], None
 
-        if self._custom_uia_reader:
-            raw_elements = self._uia_reader(hwnd) if hwnd > 0 else []
-        else:
-            target_hwnds = _enumerate_same_pid_visible_hwnds(hwnd, pid=pid)
-            raw_elements = []
-            for th in target_hwnds:
-                raw_elements.extend(self._uia_reader(th))
-        if not raw_elements:
-            return [], None
-
         eff_plat = self._platform_hint
         if self._platform_provider is not None:
             try:
                 eff_plat = str(self._platform_provider() or eff_plat)
             except Exception:
                 pass
+
+        if self._custom_uia_reader:
+            raw_elements = self._uia_reader(hwnd) if hwnd > 0 else []
+        else:
+            target_hwnds = _enumerate_same_pid_visible_hwnds(hwnd, pid=pid, platform_hint=eff_plat)
+            raw_elements = []
+            for th in target_hwnds:
+                raw_elements.extend(self._uia_reader(th))
+            # Minimized Teams/Zoom fallback: Chromium/WebView2 retains its accessible UIA tree even when
+            # minimized; poll cleanly every 3rd cycle without stealing focus or restoring the window!
+            if (not raw_elements) and hwnd > 0 and user32 is not None:
+                try:
+                    self._minimized_poll_counter += 1
+                    if (
+                        self._minimized_poll_counter % 3 == 1
+                        and user32.IsWindow(wintypes.HWND(hwnd))
+                        and user32.IsIconic(wintypes.HWND(hwnd))
+                        and not _is_non_call_chat_or_hub_title(_get_hwnd_title(hwnd), eff_plat)
+                    ):
+                        raw_elements = _read_uia_participant_elements_for_hwnd(
+                            hwnd, max_items_per_type=180, allow_minimized=True
+                        )
+                except Exception:
+                    pass
+        if not raw_elements:
+            return [], None
 
         found_parts, active_spk = extract_participants_and_active_speaker(
             raw_elements,
@@ -682,8 +812,14 @@ class LiveParticipantTracker:
                 now_sec = max(0.0, float(self._elapsed_sec_provider()))
             except Exception:
                 now_sec = max(0.0, time.monotonic() - (self._start_mono or time.monotonic()))
+            if now_sec <= 0.0 and self._max_elapsed_sec > 0.0:
+                now_sec = self._max_elapsed_sec
         else:
             now_sec = max(0.0, time.monotonic() - (self._start_mono or time.monotonic()))
+        if now_sec > self._max_elapsed_sec:
+            self._max_elapsed_sec = now_sec
+        elif now_sec < self._max_elapsed_sec and elapsed_sec is None:
+            now_sec = self._max_elapsed_sec
 
         half_step = min(0.75, self._poll_interval * 0.5)
         iv_start = round(max(0.0, now_sec - half_step), 2)

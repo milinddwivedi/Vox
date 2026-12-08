@@ -1,8 +1,8 @@
 {
   "product_id": "vox-desktop-win64",
   "product_name": "VOX Voice Assistant",
-  "version": "2.16.1",
-  "build_number": 2161,
+  "version": "2.16.2",
+  "build_number": 2162,
   "channel": "stable",
   "model_manifest_version": "2.1.0",
   "release_date": "2026-12-08"

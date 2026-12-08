@@ -35,9 +35,14 @@ SR = 16000
 
 # Generic / non-human / bot / UI noise labels that must NEVER be treated as human participant names
 _NON_HUMAN_EXACT: Set[str] = {
-    "you", "you (mic)", "me", "speaker", "unknown", "unassigned", "remote", "host",
+    "you", "you (mic)", "you are speaking", "you are muted", "you are unmuted", "you are presenting",
+    "me", "speaker", "unknown", "unassigned", "remote", "host",
     "organizer", "presenter", "guest", "external", "participant", "attendee", "member",
-    "team", "everyone", "all", "nobody", "someone", "anyone", "meeting", "call",
+    "team", "my team", "my dev team", "dev team",
+    "asana", "jira", "confluence", "trello", "slack", "hubspot", "salesforce", "github", "gitlab",
+    "notion", "figma", "linear", "monday", "zendesk", "servicenow", "power bi", "sharepoint",
+    "onedrive", "planner", "approvals", "workflows",
+    "everyone", "all", "nobody", "someone", "anyone", "meeting", "call",
     "read ai", "read.ai", "fireflies", "fireflies.ai", "otter", "otter.ai", "otterpilot",
     "fathom", "fathom notetaker", "tactiq", "krisp", "copilot", "microsoft copilot",
     "avoma", "gong", "chorus", "tl;dv", "zoom ai companion", "ai companion", "notetaker",
@@ -160,6 +165,15 @@ def clean_participant_display_name(raw_name: str) -> str:
         s,
         flags=re.IGNORECASE,
     ).strip()
+    # Strip Teams / Outlook presence status words appended by Chat/People UIA trees
+    # (e.g. "Mike Emanuel Available" -> "Mike Emanuel", "Amar Available" -> "Amar")
+    s = re.sub(
+        r"\s+(?:Available|Busy|Away|Offline|Be\s+right\s+back|Do\s+not\s+disturb|"
+        r"In\s+a\s+call|In\s+a\s+meeting|Presenting|Out\s+of\s+office|Status\s+unknown|Unknown\s+status)\s*$",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip()
     # Convert "Last, First" -> "First Last" when unambiguous
     m_lf = re.fullmatch(r"([A-Za-z][A-Za-z'\-]{1,24}),\s*([A-Za-z][A-Za-z'\-]{1,24})", s)
     if m_lf:
@@ -173,7 +187,7 @@ def is_local_user_name(candidate: str, local_user_name: str = "", local_user_ema
     c_norm = normalize_person_key(candidate)
     if not c_norm:
         return False
-    if c_norm in ("you", "you (mic)", "me", "self", "myself"):
+    if c_norm in ("you", "you (mic)", "me", "self", "myself") or c_norm.startswith("you "):
         return True
     if local_user_email:
         em_low = str(local_user_email).strip().lower()
@@ -380,6 +394,35 @@ def parse_calendar_participant_roster(
     roster = deduplicate_participant_names(roster)
     is_likely_1on1 = len(roster) == 1
     return roster, is_likely_1on1
+
+
+def extract_organizer_from_calendar_description(raw_desc: str) -> str:
+    """
+    Extract an explicit meeting organizer/host name from Zoom/Teams invite descriptions
+    when published .ics feeds strip ATTENDEE/ORGANIZER headers
+    (e.g. 'Abhilash Mishra is inviting you to a scheduled Zoom meeting.').
+    """
+    desc = str(raw_desc or "").strip()
+    if not desc:
+        return ""
+    patterns = (
+        re.compile(
+            r"^\s*([A-Z][A-Za-z'\-]+(?:\s+[A-Z][A-Za-z'\-]+){1,2})\s+is\s+inviting\s+you\s+to\s+a\s+scheduled\s+(?:Zoom|Teams|Webex)\s+meeting",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+        re.compile(
+            r"^\s*(?:meeting\s+organizer|organizer|host)\s*:\s*([A-Z][A-Za-z'\-]+(?:\s+[A-Z][A-Za-z'\-]+){1,2})(?:\s*[<(].*)?$",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+    )
+    for pat in patterns:
+        m = pat.search(desc[:900])
+        if not m:
+            continue
+        cand = clean_participant_display_name(m.group(1))
+        if cand and is_valid_human_speaker_name(cand):
+            return cand
+    return ""
 
 
 def deduplicate_participant_names(names: Iterable[str]) -> List[str]:
@@ -746,6 +789,19 @@ def _match_name_against_pool(
                     fuzzy_matches.append(cand)
         if len(fuzzy_matches) == 1:
             return fuzzy_matches[0]
+        if len(fuzzy_matches) > 1:
+            return None
+
+        # 4. Unique Indian-English / ASR phonetic-skeleton match (e.g. 'Ablash' -> 'Abhilash Mishra')
+        tok_skel = _phonetic_skeleton(tok_low)
+        phonetic_matches: List[str] = []
+        for cand in candidate_pool:
+            c_first = re.sub(r"[^a-z]", "", cand.lower().split()[0])
+            if len(c_first) >= 5 and c_first[0] == tok_low[0]:
+                if _phonetic_skeleton(c_first) == tok_skel and _levenshtein_bounded(tok_low, c_first, 2) <= 2:
+                    phonetic_matches.append(cand)
+        if len(phonetic_matches) == 1:
+            return phonetic_matches[0]
     return None
 
 
@@ -844,7 +900,8 @@ def _extract_transcript_speaker_clues(
         r"([A-Z][a-z]{2,18})(?:,|\s+(?i:are\s+you|can\s+you|do\s+you|did\s+you|what|how|any\s+update|could\s+you|would\s+you))"
     )
     addr_suffix_re = re.compile(
-        r"(?i:to\s+you|for\s+you|thank\s+you|thanks|go\s+ahead|over\s+to\s+you|right|correct),?\s+([A-Z][a-z]{2,18})[.!?]?\s*$"
+        r"(?i:to\s+you|for\s+you|thank\s+you|thanks|go\s+ahead|over\s+to\s+you|take\s+it\s+away|"
+        r"all\s+yours|floor\s+is\s+yours|hand\s+it\s+(?:over\s+)?to|pass\s+it\s+to|right|correct),?\s+([A-Z][a-z]{2,18})[.!?]?\s*$"
     )
 
     for idx, seg in enumerate(sorted_segs):
@@ -888,11 +945,11 @@ def _extract_transcript_speaker_clues(
         if len(addressed_names) == 1:
             target_person = addressed_names[0]
             cur_end = float(seg.get("end_time") or seg.get("start_time") or 0.0)
-            # Look at the immediately following remote reply within 6.5s
-            for nxt in sorted_segs[idx + 1 : idx + 3]:
+            # Look at the immediately following remote reply within 8.0s
+            for nxt in sorted_segs[idx + 1 : idx + 4]:
                 nxt_spk = str(nxt.get("speaker") or "").strip()
                 nxt_start = float(nxt.get("start_time") or 0.0)
-                if (nxt_start - cur_end) > 6.5:
+                if (nxt_start - cur_end) > 8.0:
                     break
                 if nxt_spk == spk or str(nxt.get("source_track") or "system") == "mic":
                     continue
@@ -919,6 +976,7 @@ def resolve_meeting_speakers(
     meeting_title: str = "",
     live_participants: Optional[List[str]] = None,
     live_speaker_timeline: Optional[List[Dict[str, Any]]] = None,
+    series_participants: Optional[List[str]] = None,
     known_contacts: Optional[List[str]] = None,
     local_user_name: str = "",
     local_user_email: str = "",
@@ -957,8 +1015,14 @@ def resolve_meeting_speakers(
     unified_roster = deduplicate_participant_names(cal_roster + clean_live_parts)
     roster_keys = {normalize_person_key(n): n for n in unified_roster}
     live_keys = {normalize_person_key(n): n for n in deduplicate_participant_names(clean_live_parts)}
+    clean_series_parts = [
+        clean_participant_display_name(p)
+        for p in (series_participants or [])
+        if is_valid_human_speaker_name(p, local_user_name=local_user_name, local_user_email=local_user_email)
+    ]
+    series_keys = {normalize_person_key(n): n for n in deduplicate_participant_names(clean_series_parts)}
 
-    # Collect known contacts (voiceprint names + DB known contacts + unified roster) for transcript cues
+    # Collect known contacts (voiceprint names + DB known contacts + unified roster + recurring series) for transcript cues
     vp_list = list(saved_voiceprints or []) if enable_voiceprints else []
     vp_entries: List[Tuple[str, np.ndarray, Dict[str, Any]]] = []
     vp_by_norm: Dict[str, np.ndarray] = {}
@@ -973,7 +1037,7 @@ def resolve_meeting_speakers(
         vp_by_norm[normalize_person_key(vname)] = vec
 
     candidate_pool = deduplicate_participant_names(
-        unified_roster + [v[0] for v in vp_entries] + list(known_contacts or [])
+        unified_roster + clean_series_parts + [v[0] for v in vp_entries] + list(known_contacts or [])
     )
 
     # 2. Collect all remote speaker labels present in segments / cluster_profiles
@@ -1105,13 +1169,27 @@ def resolve_meeting_speakers(
     for lbl, (best_p, share, aligned_sec, aligned_turns) in uia_scores.items():
         cluster_speech = float((raw_profiles.get(lbl) or {}).get("speech_sec") or 0.0)
         cov_ratio = (aligned_sec / max(1.0, cluster_speech)) if cluster_speech > 25.0 else 1.0
-        if share >= 0.65 and aligned_sec >= 4.0 and (aligned_turns >= 2 or aligned_sec >= 8.0) and cov_ratio >= 0.10:
-            conf = min(0.97, 0.84 + 0.12 * share)
-            auto_edges.append((conf, lbl, best_p, "uia_active_speaker", False))
-        elif share >= 0.50 and aligned_sec >= 2.0:
+        # Allow minimized/partially-observed Teams/Zoom calls with clean dominant turns to resolve reliably
+        is_clean_dominant = (
+            share >= 0.68
+            and aligned_sec >= 4.0
+            and (aligned_turns >= 2 or aligned_sec >= 6.0)
+            and (cov_ratio >= 0.04 or aligned_turns >= 3 or aligned_sec >= 15.0)
+        )
+        is_multiturn_majority = (
+            share >= 0.48
+            and aligned_sec >= 12.0
+            and aligned_turns >= 3
+        )
+        if is_clean_dominant or is_multiturn_majority:
+            eff_share = max(share, 0.72) if is_multiturn_majority else share
+            conf = min(0.97, 0.84 + 0.12 * eff_share)
+            allow_same_person = bool(share >= 0.85 and aligned_sec >= 8.0 and aligned_turns >= 2)
+            auto_edges.append((conf, lbl, best_p, "uia_active_speaker", allow_same_person))
+        elif share >= 0.45 and aligned_sec >= 2.0:
             _record_suggestion(lbl, best_p, "uia_active_speaker", round(0.65 + 0.15 * share, 3))
 
-    # Layer 1: WeSpeaker Cross-Meeting Voiceprint Matching (Boosted by Calendar & Live Roster)
+    # Layer 1: WeSpeaker Cross-Meeting Voiceprint Matching (Boosted by Calendar, Live Roster & Series History)
     if enable_voiceprints and vp_entries:
         for lbl in unresolved:
             prof = raw_profiles[lbl]
@@ -1119,7 +1197,7 @@ def resolve_meeting_speakers(
             emb = decode_embedding(prof.get("embedding") if prof.get("embedding") is not None else prof.get("embedding_b64"))
             if emb is None or speech_sec < 2.5:
                 continue
-            scored_vps: List[Tuple[float, float, str, bool, bool]] = []
+            scored_vps: List[Tuple[float, float, str, bool, bool, bool]] = []
             for vname, vvec, _vp_row in vp_entries:
                 sim = cosine_similarity(emb, vvec)
                 if sim < 0.38:
@@ -1127,14 +1205,15 @@ def resolve_meeting_speakers(
                 vnorm = normalize_person_key(vname)
                 in_roster = vnorm in roster_keys
                 in_live = vnorm in live_keys
-                # Use canonical roster spelling if present in meeting invite
-                disp_name = roster_keys.get(vnorm, vname)
-                eff_score = sim + (0.06 if in_roster else 0.0)
-                scored_vps.append((eff_score, sim, disp_name, in_roster, in_live))
+                in_series = vnorm in series_keys
+                # Use canonical roster/series spelling if present
+                disp_name = roster_keys.get(vnorm) or series_keys.get(vnorm) or vname
+                eff_score = sim + (0.06 if in_roster else (0.04 if in_series else 0.0))
+                scored_vps.append((eff_score, sim, disp_name, in_roster, in_live, in_series))
             if not scored_vps:
                 continue
             scored_vps.sort(key=lambda x: x[0], reverse=True)
-            best_eff, best_sim, best_name, best_in_roster, best_in_live = scored_vps[0]
+            best_eff, best_sim, best_name, best_in_roster, best_in_live, best_in_series = scored_vps[0]
             second_sim = scored_vps[1][1] if len(scored_vps) > 1 else 0.0
             margin = best_sim - second_sim
 
@@ -1143,10 +1222,12 @@ def resolve_meeting_speakers(
             if best_in_roster and best_sim >= 0.54 and margin >= 0.08 and speech_sec >= 3.0:
                 src = "voiceprint+uia" if best_in_live else "voiceprint+calendar"
                 auto_edges.append((min(0.98, best_sim + 0.16), lbl, best_name, src, best_sim >= 0.68))
+            elif best_in_series and best_sim >= 0.56 and margin >= 0.08 and speech_sec >= 3.0:
+                auto_edges.append((min(0.97, best_sim + 0.12), lbl, best_name, "voiceprint+calendar", best_sim >= 0.68))
             elif (not best_in_roster) and best_sim >= 0.62 and margin >= 0.10 and speech_sec >= 3.0:
                 auto_edges.append((min(0.96, best_sim + 0.10), lbl, best_name, "voiceprint", best_sim >= 0.68))
-            elif (best_in_roster and best_sim >= 0.46) or best_sim >= 0.52:
-                src = "voiceprint+calendar" if best_in_roster else "voiceprint"
+            elif (best_in_roster and best_sim >= 0.46) or (best_in_series and best_sim >= 0.48) or best_sim >= 0.52:
+                src = "voiceprint+calendar" if (best_in_roster or best_in_series) else "voiceprint"
                 _record_suggestion(lbl, best_name, src, round(best_sim, 3))
 
     # Layer 4: Transcript Self-Introduction & Direct-Address Turn-Taking
@@ -1184,12 +1265,19 @@ def resolve_meeting_speakers(
             _record_suggestion(lbl, top_p, "transcript_direct_address", 0.68)
 
     # Global 1-to-1 Conflict-Free Bipartite Assignment (highest confidence wins)
+    assigned_embs_by_person: Dict[str, List[np.ndarray]] = {}
     auto_edges.sort(key=lambda x: x[0], reverse=True)
     for score, lbl, person, src, allow_same_person_merge in auto_edges:
         if lbl in resolved:
             continue
         pnorm = normalize_person_key(person)
-        if pnorm in assigned_person_norms and not allow_same_person_merge:
+        emb_cur = decode_embedding(raw_profiles[lbl].get("embedding") if raw_profiles[lbl].get("embedding") is not None else raw_profiles[lbl].get("embedding_b64"))
+        can_merge_same = bool(allow_same_person_merge)
+        if not can_merge_same and pnorm in assigned_person_norms and src == "uia_active_speaker" and emb_cur is not None:
+            prev_vecs = assigned_embs_by_person.get(pnorm) or []
+            if any(cosine_similarity(emb_cur, pv) >= 0.44 for pv in prev_vecs):
+                can_merge_same = True
+        if pnorm in assigned_person_norms and not can_merge_same:
             # Person already claimed by a stronger cluster — demote to suggestion if helpful
             _record_suggestion(lbl, person, src, round(score * 0.85, 3))
             continue
@@ -1202,6 +1290,8 @@ def resolve_meeting_speakers(
             "suggested_confidence": 0.0,
         }
         assigned_person_norms.add(pnorm)
+        if emb_cur is not None:
+            assigned_embs_by_person.setdefault(pnorm, []).append(emb_cur)
 
     # Layer 2: 1:1 Calendar/Title Exact Resolution & Safe Process-of-Elimination
     remaining_labels = [l for l in remote_labels if l not in resolved]
@@ -1282,7 +1372,7 @@ def resolve_meeting_speakers(
                 and emb_bytes is not None
                 and speech_sec >= 8.0
                 and res_src in ("user_confirmed", "uia_1on1", "uia_active_speaker")
-                and res_conf >= 0.88
+                and res_conf >= 0.86
                 and is_valid_human_speaker_name(res_name, local_user_name=local_user_name, local_user_email=local_user_email)
             ):
                 auto_enroll.append(

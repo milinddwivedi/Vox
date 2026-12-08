@@ -3557,9 +3557,12 @@ class NotetakerPage(QWidget):
 
         # Build clean autocomplete candidate pool (calendar roster + live call + voiceprints + known colleagues)
         autocomplete_names: List[str] = []
+        show_ics_hint = False
         try:
             from voxlocal.engine.speaker_intelligence import (
+                clean_participant_display_name,
                 deduplicate_participant_names,
+                is_valid_human_speaker_name,
                 parse_calendar_participant_roster,
             )
 
@@ -3574,21 +3577,30 @@ class NotetakerPage(QWidget):
                 if hasattr(self.controller, "_resolve_local_user_emails")
                 else []
             )
+            self_em = local_uemails[0] if local_uemails else ""
             raw_atts_cal = m_obj.get("calendar_attendees_json") or m_obj.get("calendar_attendees") or ""
             if isinstance(raw_atts_cal, str) and raw_atts_cal.strip() in ("", "[]"):
                 raw_atts_cal = m_obj.get("calendar_attendees") or ""
+            raw_org_cal = str(m_obj.get("calendar_organizer") or "").strip()
             cal_names, _ = parse_calendar_participant_roster(
-                organizer=str(m_obj.get("calendar_organizer") or ""),
+                organizer=raw_org_cal,
                 attendees=raw_atts_cal,
                 meeting_title=str(m_obj.get("title") or ""),
                 local_user_name=local_uname,
-                local_user_email=local_uemails[0] if local_uemails else "",
+                local_user_email=self_em,
             )
+            cal_prov = str(m_obj.get("calendar_provider") or "").strip().lower()
+            if cal_prov == "ics" and not raw_org_cal and str(raw_atts_cal or "").strip() in ("", "[]"):
+                show_ics_hint = True
             live_names: List[str] = []
             try:
                 lp = json.loads(str(m_obj.get("live_participants_json") or "[]"))
                 if isinstance(lp, list):
-                    live_names = [str(x).strip() for x in lp if str(x).strip()]
+                    live_names = [
+                        clean_participant_display_name(str(x))
+                        for x in lp
+                        if is_valid_human_speaker_name(str(x), local_user_name=local_uname, local_user_email=self_em)
+                    ]
             except Exception:
                 pass
             known_names = (
@@ -3763,8 +3775,48 @@ class NotetakerPage(QWidget):
         chk_remember.setStyleSheet(f"font-size: 12.5px; color: {t['text_secondary']};")
         root.addWidget(chk_remember)
 
+        if show_ics_hint:
+            lbl_ics_tip = QLabel(
+                "Calendar .ics link hides invitees — VOX identifies speakers from live Teams/Zoom calls & voiceprints "
+                "(connect Outlook/Google OAuth for full invitee lists).",
+                dlg,
+            )
+            lbl_ics_tip.setObjectName("speakerIcsTip")
+            lbl_ics_tip.setWordWrap(True)
+            lbl_ics_tip.setStyleSheet(f"font-size: 11.5px; color: {t['text_muted']}; padding: 2px 0px;")
+            root.addWidget(lbl_ics_tip)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
+
+        has_unassigned = any(
+            str((profiles_by_name.get(r["speaker"]) or {}).get("resolution_source") or (
+                "unassigned" if re.fullmatch(r"Speaker\s*\d+", r["speaker"], re.I) else "user_confirmed"
+            )) == "unassigned"
+            for r in speaker_rows
+            if r["speaker"] != "You (Mic)"
+        )
+        btn_auto = QPushButton("Auto-Identify", dlg)
+        btn_auto.setObjectName("speakerAutoIdentifyBtn")
+        btn_auto.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_auto.setToolTip("Re-run local speaker identification using voiceprints, live call data & series history")
+        btn_auto.setStyleSheet(
+            f"QDialog QPushButton#speakerAutoIdentifyBtn, QPushButton#speakerAutoIdentifyBtn {{ "
+            f"background-color: {t['surface_container']}; color: {t['text_primary']}; "
+            f"border: 1px solid {t['outline_variant']}; border-radius: 16px; "
+            f"padding: 6px 16px; min-height: 18px; font-size: 12px; font-weight: 600; }}"
+            f"QDialog QPushButton#speakerAutoIdentifyBtn:hover, QPushButton#speakerAutoIdentifyBtn:hover {{ "
+            f"background-color: {t['surface_hover']}; }}"
+        )
+        btn_auto.setVisible(bool(has_unassigned and hasattr(self.controller, "reidentify_meeting_speakers")))
+
+        def _on_auto_identify_clicked() -> None:
+            dlg.setProperty("vox_auto_identify_requested", True)
+            dlg.done(2)
+
+        btn_auto.clicked.connect(_on_auto_identify_clicked)
+        btn_row.addWidget(btn_auto)
+
         btn_row.addStretch(1)
         btn_c = QPushButton("Cancel", dlg)
         btn_c.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3793,7 +3845,34 @@ class NotetakerPage(QWidget):
             self.status_toast.emit("Speakers", "No transcript speaker segments found yet.")
             return
         dlg, edits, chk_remember = built
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        res_code = dlg.exec()
+        if res_code == 2 or bool(dlg.property("vox_auto_identify_requested")):
+            if hasattr(self.controller, "reidentify_meeting_speakers"):
+                res = self.controller.reidentify_meeting_speakers(self._selected_meeting_id) or {}
+                upd_cnt = int(res.get("updated_segments") or 0)
+                resolved_cnt = int(res.get("resolved_count") or 0)
+                self.studio.load_meeting(self._selected_meeting_id)
+                if hasattr(self.studio, "tab_knowledge"):
+                    self.studio.tab_knowledge.refresh_items()
+                if upd_cnt > 0:
+                    self.status_toast.emit(
+                        "Speakers Identified",
+                        f"Resolved {resolved_cnt} speaker(s) and updated {upd_cnt} transcript segments.",
+                    )
+                else:
+                    self.status_toast.emit(
+                        "Auto-Identify",
+                        "No new confident matches yet. Rename any speaker once to teach VOX their voiceprint.",
+                    )
+                # Re-open refreshed dialog so user can inspect or confirm results immediately
+                refreshed = self._build_assign_speakers_dialog(self._selected_meeting_id)
+                if refreshed is None:
+                    return
+                dlg, edits, chk_remember = refreshed
+                res_code = dlg.exec()
+            else:
+                return
+        if res_code == QDialog.DialogCode.Accepted:
             changed = 0
             renamed_count = 0
             remember_vp = bool(chk_remember.isChecked())

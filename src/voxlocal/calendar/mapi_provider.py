@@ -118,8 +118,9 @@ class LocalMapiCalendarProvider(BaseCalendarProvider):
                     end = getattr(item, "End", None)
                     location = str(getattr(item, "Location", "") or "")
                     body = str(getattr(item, "Body", "") or "")
-                    organizer = str(getattr(item, "Organizer", "") or "")
+                    organizer = str(getattr(item, "Organizer", "") or "").strip()
                     req_attendees = str(getattr(item, "RequiredAttendees", "") or "")
+                    opt_attendees = str(getattr(item, "OptionalAttendees", "") or "")
                     entry_id = str(getattr(item, "EntryID", "") or f"mapi-{hash(subject)}")
                     is_recurring = bool(getattr(item, "IsRecurring", False))
 
@@ -130,7 +131,29 @@ class LocalMapiCalendarProvider(BaseCalendarProvider):
                     if et_dt.tzinfo is None:
                         et_dt = et_dt.replace(tzinfo=timezone.utc)
 
-                    attendees_list = [a.strip() for a in req_attendees.split(";") if a.strip()]
+                    attendees_list: List[str] = []
+                    attendees_detailed: List[Dict[str, Any]] = []
+                    seen_att: set[str] = set()
+                    for role_lbl, raw_group in (("required", req_attendees), ("optional", opt_attendees)):
+                        for raw_a in raw_group.split(";"):
+                            att_s = raw_a.strip()
+                            if not att_s:
+                                continue
+                            low_a = att_s.lower()
+                            if low_a in seen_att:
+                                continue
+                            seen_att.add(low_a)
+                            attendees_list.append(att_s)
+                            email_part = att_s if "@" in att_s and " " not in att_s else ""
+                            attendees_detailed.append({
+                                "name": att_s.split("<")[0].strip(),
+                                "email": email_part,
+                                "display": att_s,
+                                "response": "",
+                                "role": role_lbl,
+                                "is_resource": False,
+                                "is_self": False,
+                            })
                     join_url, platform = extract_meeting_links(f"{location}\n{body}")
 
                     meetings.append(
@@ -150,6 +173,7 @@ class LocalMapiCalendarProvider(BaseCalendarProvider):
                             provider_account="Outlook Desktop (MAPI)",
                             description=body[:500].strip(),
                             account_id=self._account_id,
+                            attendees_detailed=attendees_detailed,
                         )
                     )
                 except Exception as item_exc:

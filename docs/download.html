@@ -342,10 +342,10 @@
         <div>
           <div style="font-weight:700; font-size:20px; margin-bottom:4px; display:flex; align-items:center; gap:10px;">
             <span>VoxLocal-Setup.exe</span>
-            <span class="version-badge" id="relVersionBadge">Latest v2.16.1</span>
+            <span class="version-badge" id="relVersionBadge">Latest v2.16.2</span>
           </div>
           <div id="relMetaLine" style="font-size:13px; color:var(--text-muted);">
-            Windows 10 / 11 (64-bit x64) · 241.5 MB · Released 2026-12-08
+            Windows 10 / 11 (64-bit x64) · 241.6 MB · Released 2026-12-09
           </div>
         </div>
         <div id="platformWarnBadge" style="display:none; font-size:12px; color:#FBBF24; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.3); border-radius:999px; padding:4px 12px;">
@@ -412,7 +412,7 @@
       </div>
 
       <div class="checksum-bar">
-        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">a04fa9f6869977fc1ac2e5f8300c3b6f2389e305a0e8d8549cf585ac2c1df844</span>
+        <span>Installer SHA-256 Digest:</span><span id="relSha256" style="font-family:inherit; color:var(--text-dim); font-weight:400;">1ed90becd5ea1b189b91316b426433ae302cc26191c3f7dc29bf4c3e10ec168b</span>
       </div>
 
       <div class="meta-grid">
@@ -431,8 +431,9 @@
       </div>
 
       <div class="notes-box">
-        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.16.1</span></b>
+        <b style="color:var(--text);">What's New in <span id="relNotesVersion">v2.16.2</span></b>
         <ul id="relNotesList">
+          <li>Speaker Identification Hardening for Calendar-Scheduled Teams &amp; Zoom Calls (v2.16.2): Eliminated Microsoft Teams Chat/Activity hub leakage ('My Team', 'My Dev Team', 'Asana', 'You are speaking', presence suffixes like 'Available'/'Busy'/'In a meeting') that polluted live call rosters and broke 1:1 speaker naming; added throttled minimized-window Windows UI Automation polling so Teams/Zoom calls minimized to the background keep capturing participants and active speakers without stealing focus; upgraded Zoom Workplace 6.x live UIA capture (Pane control scanning, 350-item tree budget, multi-window Zoom/cpthost scanning, and split 'Talking: &lt;Name&gt;' active-speaker parsing) plus monotonic recording-elapsed tracking; added ICS invite description organizer extraction (e.g. Zoom 'X is inviting you...'), Outlook MAPI OptionalAttendees ingestion, recurring meeting-series participant memory (+voiceprint affinity &amp; phonetic spelling pool), cosine-guarded multi-cluster same-person merging, phonetic-skeleton name matching, and lowered UIA-to-cluster coverage gates for long minimized calls; cleaned Speakers autocomplete history; and added a 1-click Auto-Identify button inside the Speakers dialog (plus a calm tip when a published .ics feed omits invitees).</li>
           <li>Seamless Back-to-Back Call Switching, Active-Meeting Deduplication &amp; Floating Panel Polish (v2.16.1): Fixed the duplicate self-Switch bug in the Floating Bar contextual popover where the currently recording meeting appeared again below itself with a Switch button (strictly excludes the active recording while preserving tomorrow's recurring instances); upgraded the Floating Bar chevron popover during active calls to show up to 3 genuinely different upcoming or overlapping meetings under UP NEXT with working 1-click Join &amp; Switch / Switch actions; enabled non-disruptive back-to-back Switch notification cards during an active recording when a different scheduled meeting is &lt;=5 minutes away or starting now (staying quiet at 15m and during dictation while respecting Dominant Dismiss &amp; Snooze); added automatic post-stop imminent next-meeting detection plus just-started Live now visibility; fixed false Consecutive call self-switch alerts on Microsoft Teams Chat-to-Call-Stage HWND rebinds; prevented cross-platform Chat hub hijacking on Zoom/Teams calendar starts; and widened the contextual popover to 432px so Style chips and Scratchpad never clip.</li>
           <li>VOX Connect (MCP) — Your Personal Knowledge Layer for Claude, ChatGPT, Gemini &amp; Every MCP App (v2.16.0): Connect your local meeting notes, transcripts, summaries, decisions, action items, participants, and cross-meeting knowledge to Claude, ChatGPT, Gemini, Antigravity, Cursor, VS Code, Windsurf, or any MCP-compatible AI assistant without uploading your data to the cloud; bundles a lightweight Windows console stdio shim (vox-mcp.exe) alongside an authenticated loopback Streamable HTTP server (http://127.0.0.1:8765/mcp) and an opt-in zero-storage OAuth 2.1 + PKCE Remote HTTPS Bridge (Cloudflare Quick Tunnel or Tailscale Funnel / custom HTTPS URL) for ChatGPT Web and Claude.ai; exposes 9 core read-only tools plus opt-in calendar prep and 4 prompts; and adds a Google Material Design 3 Settings -&gt; MCP workspace with revocable per-client 256-bit tokens, folder toggles, per-meeting Exclude from External AI control, activity audit log, SQLite read-only enforcement, and permanent voice-dictation &amp; raw media quarantine.</li>
           <li>Intelligence Accuracy Audit, Complementary Options, Speaker Provenance Taxonomy &amp; Vulkan GPU Partial-Offload Upgrade (v2.15.1): Added Complementary and Alternative option statuses with a strict explicit-rejection guard so valid complementary capabilities (e.g., product-level lab-dip approvals alongside fabric-level approvals, custom/alternate color fields) are never falsely marked Rejected; balanced decision verification to capture genuine mutual agreements in Confirmed Decisions while keeping deferred validations strictly in Proposed Solutions &amp; Pending Validations; separated Scheduled Invitees from Verified, Inferred, and Unknown Observed Speakers across the canonical report model, UI chips/tooltips, and PDF headers; added cached Vulkan WDDM partial GPU offload probing (10-16 layers on 4 GB discrete GPUs such as GTX 1650 under WDDM memory pressure, ~4-6x faster than CPU), consecutive same-speaker turn compaction (-27% prompt tokens), 8,500-word direct 16K lossless context, live Stage 4 sub-step progress callbacks showing Local GPU vs Local CPU, hardened CSS/code negative guards in the domain glossary (0/25 false positives), and polished ReportLab PDF table column widths and Action Item condition formatting.</li>
@@ -486,7 +487,7 @@
 
   <script>
     let _currentUserSession = null;
-    let _latestManifest = { version: '2.16.1', artifact: 'releases/2.16.1/VoxLocal-Setup.exe' };
+    let _latestManifest = { version: '2.16.2', artifact: 'releases/2.16.2/VoxLocal-Setup.exe' };
 
     function handleGoogleSignIn() {
       const btn = document.getElementById('btnGoogleAuth');
@@ -535,7 +536,7 @@
       _setDownloadStatus('ok', 'Verifying Google account authorization...');
 
       try {
-        const artifact = 'releases/' + (_latestManifest.version || '2.16.1') + '/VoxLocal-Setup.exe';
+        const artifact = 'releases/' + (_latestManifest.version || '2.16.2') + '/VoxLocal-Setup.exe';
         const res = await fetch('/api/download/authorize', {
           method: 'POST',
           headers: {
@@ -556,7 +557,7 @@
           return;
         }
         if (btnText) btnText.textContent = 'Downloading VoxLocal-Setup.exe...';
-        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.16.1') + '). Starting browser download...');
+        _setDownloadStatus('ok', 'Authorized ticket issued (' + (data.version || '2.16.2') + '). Starting browser download...');
         window.location.href = data.download_url;
       } catch (err) {
         _setDownloadStatus('err', 'Network error authorizing download. Please check your connection and retry.');

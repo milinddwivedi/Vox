@@ -4416,6 +4416,14 @@ class AppController(QObject):
         live_events: List[Dict[str, Any]] = []
         if live_tracker is not None:
             try:
+                # Freeze elapsed_sec provider to the stopped recorder BEFORE reading final snapshot
+                if audio_recorder is not None and hasattr(audio_recorder, "elapsed_seconds"):
+                    try:
+                        final_el = float(getattr(audio_recorder, "elapsed_seconds", 0.0) or 0.0)
+                        if final_el > 0.0:
+                            live_tracker._elapsed_sec_provider = lambda el=final_el: el
+                    except Exception:
+                        pass
                 live_parts, live_timeline = live_tracker.stop()
                 if hasattr(live_tracker, "get_participant_events"):
                     live_events = list(live_tracker.get_participant_events() or [])
@@ -5299,6 +5307,8 @@ class AppController(QObject):
                     apply_participant_name_spelling_correction,
                     clean_participant_display_name,
                     deduplicate_participant_names,
+                    extract_organizer_from_calendar_description,
+                    is_valid_human_speaker_name,
                     parse_calendar_participant_roster,
                     resolve_meeting_speakers,
                 )
@@ -5313,29 +5323,43 @@ class AppController(QObject):
                 if isinstance(raw_atts, str) and raw_atts.strip() in ("", "[]"):
                     raw_atts = meeting_rec.get("calendar_attendees") or ""
 
-                # Retroactively bind calendar metadata (scheduled start/end + attendees) if calendar was synced after call start
-                if not str(meeting_rec.get("scheduled_start_at") or "").strip():
+                # Retroactively bind calendar metadata (scheduled start/end, attendees, & invite description organizer)
+                need_retro = (
+                    not str(meeting_rec.get("scheduled_start_at") or "").strip()
+                    or (not raw_org and (not raw_atts or str(raw_atts).strip() in ("", "[]")))
+                )
+                if need_retro:
                     try:
                         from voxlocal.calendar.meeting_linker import find_matching_calendar_event_for_meeting
                         matched_ev = find_matching_calendar_event_for_meeting(meeting_rec, self.db)
                         if matched_ev:
                             retro_upd: Dict[str, Any] = {}
-                            if matched_ev.get("start_time"):
+                            if not str(meeting_rec.get("scheduled_start_at") or "").strip() and matched_ev.get("start_time"):
                                 retro_upd["scheduled_start_at"] = str(matched_ev["start_time"])
-                            if matched_ev.get("end_time"):
+                            if not str(meeting_rec.get("scheduled_end_at") or "").strip() and matched_ev.get("end_time"):
                                 retro_upd["scheduled_end_at"] = str(matched_ev["end_time"])
                             if not meeting_rec.get("calendar_event_id") and matched_ev.get("id"):
                                 retro_upd["calendar_event_id"] = str(matched_ev["id"])
                             if not meeting_rec.get("calendar_join_url") and matched_ev.get("join_url"):
                                 retro_upd["calendar_join_url"] = str(matched_ev["join_url"])
-                            if not raw_org and matched_ev.get("organizer"):
-                                raw_org = str(matched_ev["organizer"])
+                            ev_org = str(matched_ev.get("organizer") or "").strip()
+                            if not ev_org and matched_ev.get("description"):
+                                ev_org = extract_organizer_from_calendar_description(str(matched_ev.get("description") or ""))
+                            if not raw_org and ev_org:
+                                raw_org = ev_org
                                 retro_upd["calendar_organizer"] = raw_org
                             if (not raw_atts or raw_atts == "[]") and matched_ev.get("attendees_detailed"):
                                 att_j = json.dumps(matched_ev["attendees_detailed"], ensure_ascii=False)
                                 raw_atts = att_j
                                 retro_upd["calendar_attendees_json"] = att_j
                                 retro_upd["calendar_attendees"] = ", ".join(matched_ev.get("attendees") or [])
+                            elif (not raw_atts or raw_atts == "[]") and matched_ev.get("attendees"):
+                                att_l = [str(a).strip() for a in (matched_ev.get("attendees") or []) if str(a).strip()]
+                                if att_l:
+                                    att_j = json.dumps([{"name": a} for a in att_l], ensure_ascii=False)
+                                    raw_atts = att_j
+                                    retro_upd["calendar_attendees_json"] = att_j
+                                    retro_upd["calendar_attendees"] = ", ".join(att_l)
                             if retro_upd:
                                 self.db.update_meeting(meeting_id, **retro_upd)
                                 meeting_rec.update(retro_upd)
@@ -5350,7 +5374,15 @@ class AppController(QObject):
                     if lp_raw.startswith("["):
                         parsed_lp = json.loads(lp_raw)
                         if isinstance(parsed_lp, list):
-                            live_participants_list = [str(x).strip() for x in parsed_lp if str(x).strip()]
+                            live_participants_list = deduplicate_participant_names(
+                                clean_participant_display_name(str(x))
+                                for x in parsed_lp
+                                if is_valid_human_speaker_name(
+                                    str(x),
+                                    local_user_name=local_user_name_fin,
+                                    local_user_email=self_email,
+                                )
+                            )
                 except Exception:
                     live_participants_list = []
                 try:
@@ -5361,6 +5393,23 @@ class AppController(QObject):
                             live_speaker_timeline_list = [x for x in parsed_lt if isinstance(x, dict)]
                 except Exception:
                     live_speaker_timeline_list = []
+
+                series_participants_list: List[str] = []
+                if hasattr(self.db, "list_series_participant_names"):
+                    try:
+                        series_participants_list = list(
+                            self.db.list_series_participant_names(
+                                meeting_id,
+                                calendar_event_id=str(meeting_rec.get("calendar_event_id") or ""),
+                                calendar_join_url=str(meeting_rec.get("calendar_join_url") or ""),
+                                title=m_title,
+                                local_user_name=local_user_name_fin,
+                                local_user_email=self_email,
+                            )
+                            or []
+                        )
+                    except Exception:
+                        series_participants_list = []
 
                 cal_roster, is_cal_1on1 = parse_calendar_participant_roster(
                     organizer=raw_org,
@@ -5683,6 +5732,7 @@ class AppController(QObject):
                                 meeting_title=m_title,
                                 live_participants=live_participants_list,
                                 live_speaker_timeline=live_speaker_timeline_list,
+                                series_participants=series_participants_list,
                                 known_contacts=known_contacts_list,
                                 local_user_name=local_user_name_fin,
                                 local_user_email=self_email,
@@ -5709,6 +5759,7 @@ class AppController(QObject):
                                     pass
                             correction_pool = deduplicate_participant_names(
                                 resolved_roster_names
+                                + series_participants_list
                                 + list(resolved_aliases.values())
                                 + ([local_user_name_fin] if local_user_name_fin else [])
                                 + known_contacts_list
@@ -7963,6 +8014,217 @@ class AppController(QObject):
                 logger.warning("Knowledge extraction during rebuild failed cleanly: %s", ex_err)
         self._safe_emit(self.knowledge_updated)
         return res
+
+    def reidentify_meeting_speakers(self, meeting_id: int) -> Dict[str, Any]:
+        """
+        Re-run 4-layer speaker identification on an already-recorded meeting using its stored
+        256-dim WeSpeaker cluster embeddings, transcripts, saved voiceprints, live Teams/Zoom UIA
+        roster + timeline, calendar invite metadata, and recurring series participant history.
+        """
+        from voxlocal.calendar.meeting_linker import find_matching_calendar_event_for_meeting
+        from voxlocal.engine.speaker_intelligence import (
+            clean_participant_display_name,
+            consolidate_1on1_oversplit_clusters,
+            deduplicate_participant_names,
+            extract_organizer_from_calendar_description,
+            is_valid_human_speaker_name,
+            parse_calendar_participant_roster,
+            resolve_meeting_speakers,
+        )
+
+        m_rec = self.db.get_meeting(meeting_id)
+        if not m_rec:
+            return {"resolved_count": 0, "updated_segments": 0, "aliases": {}}
+
+        m_title = str(m_rec.get("title") or "").strip()
+        local_uname = self._resolve_local_user_name()
+        local_emails = self._resolve_local_user_emails()
+        self_email = local_emails[0] if local_emails else ""
+        raw_org = str(m_rec.get("calendar_organizer") or "").strip()
+        raw_atts = m_rec.get("calendar_attendees_json") or m_rec.get("calendar_attendees") or ""
+        if isinstance(raw_atts, str) and raw_atts.strip() in ("", "[]"):
+            raw_atts = m_rec.get("calendar_attendees") or ""
+
+        if not raw_org and (not raw_atts or str(raw_atts).strip() in ("", "[]")):
+            try:
+                matched_ev = find_matching_calendar_event_for_meeting(m_rec, self.db)
+                if matched_ev:
+                    ev_org = str(matched_ev.get("organizer") or "").strip()
+                    if not ev_org and matched_ev.get("description"):
+                        ev_org = extract_organizer_from_calendar_description(str(matched_ev.get("description") or ""))
+                    upd_cal: Dict[str, Any] = {}
+                    if ev_org:
+                        raw_org = ev_org
+                        upd_cal["calendar_organizer"] = ev_org
+                    if matched_ev.get("attendees_detailed"):
+                        att_j = json.dumps(matched_ev["attendees_detailed"], ensure_ascii=False)
+                        raw_atts = att_j
+                        upd_cal["calendar_attendees_json"] = att_j
+                        upd_cal["calendar_attendees"] = ", ".join(matched_ev.get("attendees") or [])
+                    if upd_cal:
+                        self.db.update_meeting(meeting_id, **upd_cal)
+            except Exception as cal_exc:
+                logger.debug("Re-identify calendar enrichment note: %s", cal_exc)
+
+        live_parts: List[str] = []
+        live_timeline: List[Dict[str, Any]] = []
+        try:
+            lp_raw = str(m_rec.get("live_participants_json") or "").strip()
+            if lp_raw.startswith("["):
+                live_parts = deduplicate_participant_names(
+                    clean_participant_display_name(str(x))
+                    for x in json.loads(lp_raw)
+                    if is_valid_human_speaker_name(str(x), local_user_name=local_uname, local_user_email=self_email)
+                )
+        except Exception:
+            live_parts = []
+        try:
+            lt_raw = str(m_rec.get("live_speaker_timeline_json") or "").strip()
+            if lt_raw.startswith("["):
+                live_timeline = [x for x in json.loads(lt_raw) if isinstance(x, dict)]
+        except Exception:
+            live_timeline = []
+
+        series_parts: List[str] = []
+        if hasattr(self.db, "list_series_participant_names"):
+            try:
+                series_parts = list(
+                    self.db.list_series_participant_names(
+                        meeting_id,
+                        calendar_event_id=str(m_rec.get("calendar_event_id") or ""),
+                        calendar_join_url=str(m_rec.get("calendar_join_url") or ""),
+                        title=m_title,
+                        local_user_name=local_uname,
+                        local_user_email=self_email,
+                    )
+                    or []
+                )
+            except Exception:
+                series_parts = []
+
+        raw_segs = self.db.get_transcript_segments(meeting_id) or []
+        segs = [dict(s) for s in raw_segs]
+        if not segs:
+            return {"resolved_count": 0, "updated_segments": 0, "aliases": {}}
+
+        saved_profs = (
+            self.db.get_meeting_speaker_profiles(meeting_id)
+            if hasattr(self.db, "get_meeting_speaker_profiles")
+            else []
+        )
+        cluster_profs: Dict[str, Dict[str, Any]] = {}
+        for p in saved_profs:
+            rk = str(p.get("raw_label") or "").strip()
+            if not rk or rk == "You (Mic)":
+                continue
+            cluster_profs[rk] = {
+                "raw_label": rk,
+                "speech_sec": float(p.get("speech_sec") or 0.0),
+                "turn_count": sum(
+                    1
+                    for s in segs
+                    if str(s.get("source_track") or "system") != "mic"
+                    and (str(s.get("raw_speaker") or s.get("speaker") or "") == rk)
+                ),
+                "embedding_blob": p.get("embedding_blob"),
+                "embedding_dim": int(p.get("embedding_dim") or 256),
+            }
+
+        cal_roster, is_cal_1on1 = parse_calendar_participant_roster(
+            organizer=raw_org,
+            attendees=raw_atts,
+            meeting_title=m_title,
+            local_user_name=local_uname,
+            local_user_email=self_email,
+        )
+        expected_remote_count = 1 if (is_cal_1on1 and len(live_parts) <= 1) else None
+        if expected_remote_count == 1 and len(cluster_profs) == 2:
+            # Normalize seg speakers to raw_label before 1:1 guard check
+            remote_turns = [
+                dict(s, speaker=str(s.get("raw_speaker") or s.get("speaker") or ""))
+                for s in segs
+                if str(s.get("source_track") or "system") != "mic"
+            ]
+            merged_turns, merged_profs, did_merge = consolidate_1on1_oversplit_clusters(
+                remote_turns, cluster_profs, expected_remote_count=1
+            )
+            if did_merge:
+                cluster_profs = merged_profs
+                rem_idx = 0
+                for s in segs:
+                    if str(s.get("source_track") or "system") != "mic":
+                        s["speaker"] = merged_turns[rem_idx]["speaker"]
+                        s["raw_speaker"] = merged_turns[rem_idx]["speaker"]
+                        rem_idx += 1
+
+        existing_aliases = self.db.get_speaker_aliases(meeting_id) if hasattr(self.db, "get_speaker_aliases") else {}
+        vp_enabled = bool(getattr(self.config, "voiceprint_recognition_enabled", True))
+        saved_vps = (
+            self.db.list_speaker_voiceprints(limit=200)
+            if (vp_enabled and hasattr(self.db, "list_speaker_voiceprints"))
+            else []
+        )
+        known_contacts = (
+            self.db.list_known_participant_names(limit=150)
+            if hasattr(self.db, "list_known_participant_names")
+            else []
+        )
+
+        res = resolve_meeting_speakers(
+            segments=segs,
+            cluster_profiles=cluster_profs,
+            existing_aliases=existing_aliases,
+            saved_voiceprints=saved_vps,
+            calendar_organizer=raw_org,
+            calendar_attendees=raw_atts,
+            meeting_title=m_title,
+            live_participants=live_parts,
+            live_speaker_timeline=live_timeline,
+            series_participants=series_parts,
+            known_contacts=known_contacts,
+            local_user_name=local_uname,
+            local_user_email=self_email,
+            enable_voiceprints=vp_enabled,
+        )
+        aliases = dict(res.get("aliases") or {})
+        profiles = list(res.get("profiles") or [])
+        prof_by_raw = {str(p.get("raw_label") or ""): p for p in profiles if p.get("raw_label")}
+
+        if aliases and hasattr(self.db, "set_speaker_aliases"):
+            self.db.set_speaker_aliases(meeting_id, aliases)
+        if profiles and hasattr(self.db, "replace_meeting_speaker_profiles"):
+            self.db.replace_meeting_speaker_profiles(meeting_id, profiles)
+        updated_segs = 0
+        if aliases and hasattr(self.db, "update_meeting_segments_speakers"):
+            updated_segs = self.db.update_meeting_segments_speakers(
+                meeting_id, aliases, profiles_by_raw=prof_by_raw
+            )
+
+        if vp_enabled and hasattr(self.db, "upsert_speaker_voiceprint"):
+            for cand in res.get("auto_enroll_candidates") or []:
+                try:
+                    self.db.upsert_speaker_voiceprint(
+                        display_name=str(cand["display_name"]),
+                        embedding_bytes=bytes(cand["embedding_bytes"]),
+                        dim=int(cand.get("embedding_dim") or 256),
+                        speech_sec=float(cand.get("speech_sec") or 0.0),
+                        source=str(cand.get("source") or "auto"),
+                        confidence=float(cand.get("confidence") or 0.9),
+                        meeting_id=meeting_id,
+                    )
+                except Exception:
+                    pass
+
+        resolved_count = sum(1 for p in profiles if p.get("resolution_source") != "unassigned")
+        if updated_segs > 0 or resolved_count > 0:
+            self._safe_emit(self.history_updated)
+            self._safe_emit(self.knowledge_updated)
+        return {
+            "resolved_count": resolved_count,
+            "updated_segments": updated_segs,
+            "aliases": aliases,
+            "profiles": profiles,
+        }
 
     def rename_meeting_speaker_and_reindex(
         self,
